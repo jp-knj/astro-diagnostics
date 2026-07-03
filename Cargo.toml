@@ -1,0 +1,31 @@
+[workspace]
+members = ["crates/astro-diagnostics", "crates/astro-diagnostics-cli"]
+resolver = "2"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unreachable_pub = "deny"
+unused_qualifications = "deny"
+let_underscore_drop = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+rust_2018_idioms = { level = "deny", priority = -1 }
+
+[workspace.lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+# Targeted allows: noise > signal in this codebase.
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+return_self_not_must_use = "allow"
+wildcard_imports = "allow"
+redundant_pub_crate = "allow"
+format_push_string = "allow"
+missing_const_for_fn = "allow"
+option_if_let_else = "allow"
+cast_possible_truncation = "allow"

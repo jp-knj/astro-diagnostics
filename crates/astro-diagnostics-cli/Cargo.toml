@@ -1,0 +1,18 @@
+[package]
+name = "astro-diagnostics-cli"
+version = "0.0.1"
+edition = "2021"
+
+[[bin]]
+name = "astro-diagnostics"
+path = "src/main.rs"
+
+[dependencies]
+astro-diagnostics = { path = "../astro-diagnostics" }
+clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

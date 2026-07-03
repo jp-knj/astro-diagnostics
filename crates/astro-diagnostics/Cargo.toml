@@ -1,0 +1,18 @@
+[package]
+name = "astro-diagnostics"
+version = "0.0.1"
+edition = "2021"
+
+[dependencies]
+blake3 = "1.5"
+biome_js_parser = "=0.5.7"
+biome_js_syntax = "=0.5.7"
+biome_rowan = "=0.5.7"
+glob = "0.3"
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+[lints]
+workspace = true
