@@ -1,0 +1,1176 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use serde_json::Value;
+
+#[test]
+fn check_json_stdout_reports_warning_without_failing_default_error_threshold() {
+    let repo = AstroRepo::new("missing-title");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file("src/content/docs/page.mdx", "---\n---\n\n# Page\n");
+
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .arg("--json")
+        .arg("-")
+        .run();
+
+    assert_exit(&output, 0);
+    assert!(
+        output.stderr.is_empty(),
+        "stderr should stay quiet without --verbose: {}",
+        stderr(&output),
+    );
+
+    let json = stdout_json(&output);
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["diagnostics"][0]["rule"], "frontmatter-missing-title");
+    assert_eq!(json["diagnostics"][0]["severity"], "warning");
+}
+
+#[test]
+fn check_fail_on_warning_promotes_warning_diagnostics_to_exit_one() {
+    let repo = AstroRepo::new("missing-image-dimensions");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "src/pages/index.astro",
+        "---\n---\n<img src=\"/hero.png\" alt=\"Hero\">\n",
+    );
+
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .arg("--fail-on")
+        .arg("warning")
+        .run();
+
+    assert_exit(&output, 1);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("[image-missing-dimensions]"),
+        "without --json -, stdout carries the human-readable report: {text}"
+    );
+    assert!(
+        text.contains("1 warning"),
+        "summary line should tally severities: {text}"
+    );
+}
+
+#[test]
+fn diff_fails_only_for_new_or_worsened_diagnostics() {
+    let base = AstroRepo::new("diff-base");
+    base.file("astro.config.mjs", "export default {};\n");
+    base.file(
+        "src/content/docs/page.mdx",
+        "---\ntitle: Page\n---\n\n[missing](./missing.md)\n",
+    );
+
+    let head = AstroRepo::new("diff-head");
+    head.file("astro.config.mjs", "export default {};\n");
+    head.file(
+        "src/content/docs/page.mdx",
+        "---\ntitle: Page\n---\n\n[fixed](./target.md)\n",
+    );
+    head.file("src/content/docs/target.md", "---\ntitle: Target\n---\n");
+
+    let output = AstroDiagnosticsCli::new()
+        .arg("diff")
+        .arg("--base")
+        .arg(base.path())
+        .arg("--head")
+        .arg(head.path())
+        .arg("--json")
+        .arg("-")
+        .run();
+
+    assert_exit(&output, 0);
+    let json = stdout_json(&output);
+    assert_eq!(json["changes"][0]["kind"], "improved");
+    assert_eq!(
+        json["changes"][0]["diagnostic"]["rule"],
+        "broken-relative-link"
+    );
+}
+
+#[test]
+fn check_writes_html_and_json_artifacts_when_paths_are_provided() {
+    let repo = AstroRepo::new("artifact-output");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file("src/pages/index.astro", "---\n---\n<h1>Hello</h1>\n");
+    let html = repo.path().join("astro-diagnostics-report.html");
+    let json = repo.path().join("astro-diagnostics-report.json");
+
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .arg("--html")
+        .arg(&html)
+        .arg("--json")
+        .arg(&json)
+        .run();
+
+    assert_exit(&output, 0);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !text.contains("schema_version"),
+        "file output should not echo JSON to stdout: {text}"
+    );
+    assert!(
+        text.contains("no diagnostics"),
+        "human-readable summary still prints alongside file artifacts: {text}"
+    );
+    assert!(fs::read_to_string(&html)
+        .unwrap()
+        .contains("Astro Diagnostics Check Report"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&fs::read_to_string(&json).unwrap()).unwrap()
+            ["schema_version"],
+        1,
+    );
+}
+
+#[test]
+fn broken_internal_doc_link_matrix_from_real_docs_repos() {
+    struct Case {
+        name: &'static str,
+        source_path: &'static str,
+        source_body: &'static str,
+        target_path: &'static str,
+    }
+
+    let cases = [
+        Case {
+            name: "withastro_docs_locale_absolute_link",
+            source_path: "src/content/docs/en/install-and-setup.mdx",
+            source_body:
+                "[start the dev server](/en/develop-and-build/#start-the-astro-dev-server)",
+            target_path: "src/content/docs/en/develop-and-build.mdx",
+        },
+        Case {
+            name: "withastro_starlight_root_locale_link",
+            source_path: "src/content/docs/guides/overriding-components.mdx",
+            source_body: "[configuration options](/guides/customization/)",
+            target_path: "src/content/docs/guides/customization.mdx",
+        },
+        Case {
+            name: "cloudflare_partial_to_docs_route",
+            source_path: "src/content/partials/r2/link-to-workers-r2-api.mdx",
+            source_body: "[R2 Workers API reference](/r2/api/workers/workers-api-reference/)",
+            target_path: "src/content/docs/r2/api/workers/workers-api-reference.mdx",
+        },
+        Case {
+            name: "cloudflare_content_to_custom_page_route",
+            source_path: "src/content/docs/get-started/index.mdx",
+            source_body: "[agent setup](/agent-setup/)",
+            target_path: "src/pages/agent-setup/index.astro",
+        },
+        Case {
+            name: "directory_index_relative_link",
+            source_path: "src/content/docs/en/start.mdx",
+            source_body: "[Guide](./guides/install/)",
+            target_path: "src/content/docs/en/guides/install/index.mdx",
+        },
+        Case {
+            name: "dynamic_page_route_segment",
+            source_path: "src/content/docs/en/start.mdx",
+            source_body: "[404](/workers/404/)",
+            target_path: "src/pages/[product]/404.astro",
+        },
+        Case {
+            name: "catch_all_page_route",
+            source_path: "src/content/docs/en/start.mdx",
+            source_body: "[Generated](/generated/deep/path/)",
+            target_path: "src/pages/generated/[...slug].astro",
+        },
+        Case {
+            name: "public_asset_absolute_link",
+            source_path: "src/content/docs/en/start.mdx",
+            source_body: "[Logo](/images/logo.png)",
+            target_path: "public/images/logo.png",
+        },
+        Case {
+            name: "mdx_jsx_href_prop",
+            source_path: "src/content/docs/en/start.mdx",
+            source_body: "<LinkCard href=\"/en/guides/install/\" />",
+            target_path: "src/content/docs/en/guides/install.mdx",
+        },
+        Case {
+            name: "mdx_jsx_link_prop",
+            source_path: "src/content/docs/en/start.mdx",
+            source_body: "<Card link=\"/en/guides/install/\" />",
+            target_path: "src/content/docs/en/guides/install.mdx",
+        },
+    ];
+
+    assert!(
+        !cases.is_empty(),
+        "the route matrix must exercise at least one case"
+    );
+
+    for case in cases {
+        let repo = AstroRepo::new(case.name);
+        repo.file("astro.config.mjs", "export default {};\n");
+        repo.file(
+            case.source_path,
+            &format!("---\ntitle: Source\n---\n\n{}\n", case.source_body),
+        );
+        repo.file(case.target_path, "---\ntitle: Target\n---\n");
+
+        let json = check_json_for_rule(&repo, "broken-relative-link");
+        assert_eq!(
+            diagnostics_for_rule(&json, "broken-relative-link").len(),
+            0,
+            "{} should resolve without diagnostics: {json:#?}",
+            case.name,
+        );
+    }
+}
+
+#[test]
+fn absolute_links_are_not_reported_as_broken() {
+    // Root-absolute links resolve through Astro's build-time routing (redirects,
+    // generated routes, integrations) that static analysis can't see, so even a
+    // target with no source file must not be flagged — only relative links are.
+    let repo = AstroRepo::new("absolute-link-unverified");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "src/content/docs/en/install-and-setup.mdx",
+        "---\ntitle: Source\n---\n\n[missing](/en/not-real/#section)\n",
+    );
+
+    let json = check_json_for_rule(&repo, "broken-relative-link");
+    let diagnostics = diagnostics_for_rule(&json, "broken-relative-link");
+
+    assert!(diagnostics.is_empty(), "{json:#?}");
+}
+
+#[test]
+fn broken_internal_doc_link_resolves_routes_inside_monorepo_app_roots() {
+    let repo = AstroRepo::new("monorepo-app-route-index");
+    repo.file("apps/docs/astro.config.mjs", "export default {};\n");
+    repo.file(
+        "apps/docs/src/content/docs/start.mdx",
+        "---\ntitle: Source\n---\n\n[Guide](/guides/install/)\n[Logo](/images/logo.png)\n",
+    );
+    repo.file(
+        "apps/docs/src/content/docs/guides/install.mdx",
+        "---\ntitle: Target\n---\n",
+    );
+    repo.file("apps/docs/public/images/logo.png", "png");
+
+    let json = check_json_for_rule(&repo, "broken-relative-link");
+    assert_eq!(
+        diagnostics_for_rule(&json, "broken-relative-link").len(),
+        0,
+        "{json:#?}",
+    );
+}
+
+#[test]
+fn check_reports_oversized_frontmatter() {
+    let repo = AstroRepo::new("oversized-frontmatter");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "src/content/docs/page.mdx",
+        "---\ntitle: Page\nk01: v\nk02: v\nk03: v\nk04: v\nk05: v\nk06: v\nk07: v\nk08: v\nk09: v\nk10: v\nk11: v\nk12: v\nk13: v\nk14: v\nk15: v\nk16: v\nk17: v\nk18: v\nk19: v\nk20: v\n---\n\nBody\n",
+    );
+
+    let json = check_json_for_rule(&repo, "oversized-frontmatter");
+    let diagnostics = diagnostics_for_rule(&json, "oversized-frontmatter");
+
+    assert_eq!(diagnostics.len(), 1, "{json:#?}");
+    assert_eq!(diagnostics[0]["severity"], "warning");
+    assert_eq!(diagnostics[0]["path"], "src/content/docs/page.mdx");
+}
+
+#[test]
+fn check_reports_unused_local_import() {
+    let repo = AstroRepo::new("unused-local-import");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "src/pages/index.astro",
+        "---\nimport Used from './Used.astro';\nimport Unused from './Unused.astro';\n---\n<Used />\n",
+    );
+    repo.file("src/pages/Used.astro", "---\n---\n");
+    repo.file("src/pages/Unused.astro", "---\n---\n");
+
+    let json = check_json_for_rule(&repo, "unused-local-import");
+    let diagnostics = diagnostics_for_rule(&json, "unused-local-import");
+
+    assert_eq!(diagnostics.len(), 1, "{json:#?}");
+    assert_eq!(diagnostics[0]["severity"], "warning");
+    assert_eq!(
+        diagnostics[0]["message"],
+        "Local import `Unused` is never used."
+    );
+}
+
+#[test]
+fn island_without_client_directive_survives_complex_attribute_expressions() {
+    let repo = AstroRepo::new("island-complex-attrs");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "src/pages/index.astro",
+        "---\nimport { Foo, Bar, Baz } from '../components/islands.tsx';\n---\n<Foo code={\"a } b { c\"} />\n<Bar code={`x ${ obj.f({k: 1}) } y`} />\n<Baz code={/* } */ value} />\n",
+    );
+    repo.file(
+        "src/components/islands.tsx",
+        "import { useState } from 'react';\nexport function Foo() { const [x] = useState(0); return <button>{x}</button>; }\nexport function Bar() { return <button onClick={() => {}}>Bar</button>; }\nexport function Baz() { return <span>{window.location.href}</span>; }\n",
+    );
+
+    let json = check_json_for_rule_with_exit(&repo, "island-without-client-directive", 1);
+    let diagnostics = diagnostics_for_rule(&json, "island-without-client-directive");
+    let names = diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic["message"].as_str().unwrap())
+        .collect::<Vec<_>>();
+
+    assert_eq!(diagnostics.len(), 3, "{json:#?}");
+    assert!(names.iter().any(|message| message.contains("`Foo`")));
+    assert!(names.iter().any(|message| message.contains("`Bar`")));
+    assert!(names.iter().any(|message| message.contains("`Baz`")));
+}
+
+#[test]
+fn island_without_client_directive_accepts_all_client_directives() {
+    let repo = AstroRepo::new("island-client-directives");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "src/pages/index.astro",
+        "---\nimport { Load, Idle, Visible, Media, Only, Future } from '../components/islands.tsx';\n---\n<Load client:load />\n<Idle client:idle />\n<Visible client:visible />\n<Media client:media=\"(min-width: 40rem)\" />\n<Only client:only=\"react\" />\n<Future client:experimental />\n",
+    );
+
+    let json = check_json_for_rule(&repo, "island-without-client-directive");
+
+    assert!(
+        diagnostics_for_rule(&json, "island-without-client-directive").is_empty(),
+        "{json:#?}"
+    );
+}
+
+#[test]
+fn island_rules_count_nested_component_candidates_from_astro_and_mdx() {
+    let astro = AstroRepo::new("nested-astro-islands");
+    astro.file("astro.config.mjs", "export default {};\n");
+    astro.file(
+        "src/pages/index.astro",
+        "---\n---\n<Shell>\n  <A client:load />\n  <B client:load />\n  <C client:load />\n  <D client:load />\n</Shell>\n",
+    );
+
+    let astro_json = check_json_for_rule(&astro, "client-load-overuse");
+    assert_eq!(
+        diagnostics_for_rule(&astro_json, "client-load-overuse").len(),
+        1,
+        "{astro_json:#?}"
+    );
+
+    let mdx = AstroRepo::new("nested-mdx-islands");
+    mdx.file("astro.config.mjs", "export default {};\n");
+    mdx.file(
+        "src/content/docs/page.mdx",
+        "---\ntitle: Page\n---\n\n<Shell>\n  <A client:load />\n  <B client:load />\n  <C client:load />\n  <D client:load />\n</Shell>\n",
+    );
+
+    let mdx_json = check_json_for_rule(&mdx, "client-load-overuse");
+    assert_eq!(
+        diagnostics_for_rule(&mdx_json, "client-load-overuse").len(),
+        1,
+        "{mdx_json:#?}"
+    );
+}
+
+#[test]
+fn island_extraction_ignores_raw_text_bodies() {
+    let repo = AstroRepo::new("raw-text-islands");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "src/pages/index.astro",
+        "---\nimport Scripted from '../components/Scripted.tsx';\n---\n<script>\n  const html = '<Scripted />';\n</script>\n<style>\n  .x::before { content: '<Scripted />'; }\n</style>\n",
+    );
+
+    let json = check_json_for_rule(&repo, "island-without-client-directive");
+
+    assert!(
+        diagnostics_for_rule(&json, "island-without-client-directive").is_empty(),
+        "{json:#?}"
+    );
+}
+
+#[test]
+fn check_reports_heading_level_skipped() {
+    let repo = AstroRepo::new("heading-level-skipped");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "src/pages/index.astro",
+        "---\n---\n<h1>Top</h1>\n<h3>Skipped</h3>\n",
+    );
+
+    let json = check_json_for_rule(&repo, "heading-level-skipped");
+    let diagnostics = diagnostics_for_rule(&json, "heading-level-skipped");
+
+    assert_eq!(diagnostics.len(), 1, "{json:#?}");
+    assert_eq!(diagnostics[0]["severity"], "warning");
+    assert_eq!(
+        diagnostics[0]["message"],
+        "Heading level skips from h1 to h3."
+    );
+}
+
+#[test]
+fn check_reports_duplicate_frontmatter_title() {
+    let repo = AstroRepo::new("duplicate-frontmatter-title");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file("src/content/docs/a.mdx", "---\ntitle: Same Title\n---\nA\n");
+    repo.file("src/content/docs/b.mdx", "---\ntitle: Same Title\n---\nB\n");
+    repo.file("src/content/docs/c.mdx", "---\ntitle: Unique\n---\nC\n");
+
+    let json = check_json_for_rule(&repo, "duplicate-frontmatter-title");
+    let diagnostics = diagnostics_for_rule(&json, "duplicate-frontmatter-title");
+
+    assert_eq!(diagnostics.len(), 2, "{json:#?}");
+    let paths: Vec<&str> = diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic["path"].as_str().unwrap())
+        .collect();
+    assert!(paths.contains(&"src/content/docs/a.mdx"));
+    assert!(paths.contains(&"src/content/docs/b.mdx"));
+    assert!(diagnostics.iter().all(|diagnostic| diagnostic["message"]
+        .as_str()
+        .unwrap()
+        .contains("Same Title")));
+}
+
+#[test]
+fn check_reports_image_missing_alt_text() {
+    let repo = AstroRepo::new("image-missing-alt-text");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "src/pages/index.astro",
+        "---\n---\n<img src=\"/missing.png\" width=\"100\" height=\"100\">\n<img src=\"/empty.png\" alt=\"\" width=\"100\" height=\"100\">\n<img src=\"/good.png\" alt=\"Good\" width=\"100\" height=\"100\">\n",
+    );
+
+    let json = check_json_for_rule(&repo, "image-missing-alt-text");
+    let diagnostics = diagnostics_for_rule(&json, "image-missing-alt-text");
+
+    assert_eq!(diagnostics.len(), 2, "{json:#?}");
+    assert!(diagnostics
+        .iter()
+        .all(|diagnostic| diagnostic["severity"] == "warning"));
+}
+
+#[test]
+fn check_does_not_flag_duplicate_titles_across_directories() {
+    // The same title in separate directories — notably i18n locale trees —
+    // is expected, not a collision. Only sibling pages should be flagged.
+    let repo = AstroRepo::new("duplicate-title-i18n");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "src/content/docs/en/page.mdx",
+        "---\ntitle: Layouts\n---\nA\n",
+    );
+    repo.file(
+        "src/content/docs/de/page.mdx",
+        "---\ntitle: Layouts\n---\nB\n",
+    );
+
+    let json = check_json_for_rule(&repo, "duplicate-frontmatter-title");
+    let diagnostics = diagnostics_for_rule(&json, "duplicate-frontmatter-title");
+
+    assert!(
+        diagnostics.is_empty(),
+        "translations in separate locale dirs must not collide: {json:#?}"
+    );
+}
+
+#[test]
+fn check_ignores_markup_outside_src() {
+    // Repo-meta markdown (README, `.github/`, …) is not Astro content and must
+    // not be analyzed, even though it shares the `.md` extension.
+    let repo = AstroRepo::new("outside-src");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file("src/pages/index.astro", "---\n---\n<h1>Hi</h1>\n");
+    repo.file(
+        "README.md",
+        "---\ntitle: Readme\n---\n\n[broken](./does-not-exist.md)\n",
+    );
+    repo.file(".github/PULL_REQUEST_TEMPLATE.md", "[broken](./nope.md)\n");
+
+    let json = check_json_for_rule(&repo, "broken-relative-link");
+    let diagnostics = diagnostics_for_rule(&json, "broken-relative-link");
+
+    assert!(
+        diagnostics.is_empty(),
+        "markdown outside src/ must be ignored: {json:#?}"
+    );
+}
+
+#[test]
+fn heading_level_skip_reports_the_offending_heading_line() {
+    let repo = AstroRepo::new("heading-skip-line");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "src/pages/index.astro",
+        "---\n---\n<h1>One</h1>\n<h2>Two</h2>\n<h4>Four</h4>\n",
+    );
+
+    let json = check_json_for_rule(&repo, "heading-level-skipped");
+    let diagnostics = diagnostics_for_rule(&json, "heading-level-skipped");
+
+    assert_eq!(diagnostics.len(), 1, "{json:#?}");
+    // Line numbers are source-absolute: the `<h4>` sits on file line 5
+    // (after the two frontmatter delimiter lines).
+    assert_eq!(diagnostics[0]["line"], 5, "{json:#?}");
+}
+
+#[test]
+fn check_detects_unused_import_via_tsconfig_path_alias() {
+    // Local component imports in real Astro projects use tsconfig path aliases
+    // (`@/…`), not just `./…`. The rule must resolve aliases to flag them.
+    let repo = AstroRepo::new("unused-alias-import");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "tsconfig.json",
+        "{\n  \"compilerOptions\": {\n    \"paths\": { \"@/*\": [\"./src/*\"] }\n  }\n}\n",
+    );
+    repo.file(
+        "src/pages/index.astro",
+        "---\nimport Used from \"@/components/Used.astro\";\nimport Unused from \"@/components/Unused.astro\";\n---\n<Used />\n",
+    );
+    repo.file("src/components/Used.astro", "---\n---\n");
+    repo.file("src/components/Unused.astro", "---\n---\n");
+
+    let json = check_json_for_rule(&repo, "unused-local-import");
+    let diagnostics = diagnostics_for_rule(&json, "unused-local-import");
+
+    assert_eq!(diagnostics.len(), 1, "{json:#?}");
+    assert!(diagnostics[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Unused"));
+}
+
+#[test]
+fn unused_component_prop_reports_props_no_caller_passes() {
+    let repo = AstroRepo::new("unused-component-prop");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "src/components/Card.astro",
+        "---\ninterface Props {\n  title: string;\n  subtitle: string;\n}\nconst { title, subtitle } = Astro.props;\n---\n<div>{title}{subtitle}</div>\n",
+    );
+    repo.file(
+        "src/pages/index.astro",
+        "---\nimport Card from \"../components/Card.astro\";\n---\n<Card title=\"Hi\" />\n",
+    );
+
+    let json = check_json_for_rule(&repo, "unused-component-prop");
+    let diagnostics = diagnostics_for_rule(&json, "unused-component-prop");
+
+    assert_eq!(diagnostics.len(), 1, "{json:#?}");
+    assert_eq!(diagnostics[0]["path"], "src/components/Card.astro");
+    assert!(diagnostics[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("subtitle"));
+}
+
+#[test]
+fn unused_component_prop_bails_on_spread_call_site() {
+    let repo = AstroRepo::new("unused-component-prop-spread");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "src/components/Card.astro",
+        "---\ninterface Props {\n  title: string;\n  subtitle: string;\n}\n---\n<div></div>\n",
+    );
+    repo.file(
+        "src/pages/index.astro",
+        "---\nimport Card from \"../components/Card.astro\";\nconst rest = {};\n---\n<Card {...rest} title=\"Hi\" />\n",
+    );
+
+    let json = check_json_for_rule(&repo, "unused-component-prop");
+    assert!(
+        diagnostics_for_rule(&json, "unused-component-prop").is_empty(),
+        "{json:#?}"
+    );
+}
+
+#[test]
+fn unused_component_prop_skips_components_with_no_call_sites() {
+    let repo = AstroRepo::new("unused-component-prop-orphan");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "src/components/Card.astro",
+        "---\ninterface Props {\n  title: string;\n}\n---\n<div></div>\n",
+    );
+
+    let json = check_json_for_rule(&repo, "unused-component-prop");
+    assert!(
+        diagnostics_for_rule(&json, "unused-component-prop").is_empty(),
+        "{json:#?}"
+    );
+}
+
+#[test]
+fn unused_component_prop_collects_call_sites_across_excluded_files() {
+    // Soundness: a prop passed only from an --excluded file must NOT be reported
+    // as unused — call-site collection ignores include/exclude.
+    let repo = AstroRepo::new("unused-component-prop-exclude");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "src/components/Card.astro",
+        "---\ninterface Props {\n  title: string;\n  subtitle: string;\n}\n---\n<div></div>\n",
+    );
+    repo.file(
+        "src/pages/a.astro",
+        "---\nimport Card from \"../components/Card.astro\";\n---\n<Card title=\"x\" />\n",
+    );
+    repo.file(
+        "src/pages/b.astro",
+        "---\nimport Card from \"../components/Card.astro\";\n---\n<Card subtitle=\"y\" />\n",
+    );
+
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .arg("--rule")
+        .arg("unused-component-prop")
+        .arg("--exclude")
+        .arg("src/pages/b.astro")
+        .arg("--json")
+        .arg("-")
+        .run();
+
+    assert_exit(&output, 0);
+    let json = stdout_json(&output);
+    assert!(
+        diagnostics_for_rule(&json, "unused-component-prop").is_empty(),
+        "subtitle is passed from an excluded file and must not be flagged: {json:#?}"
+    );
+}
+
+#[test]
+fn island_without_directive_is_detected_through_tsconfig_alias_import() {
+    let repo = AstroRepo::new("alias-island");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "tsconfig.json",
+        "{\n  \"compilerOptions\": {\n    \"paths\": { \"@/*\": [\"./src/*\"] }\n  }\n}\n",
+    );
+    repo.file(
+        "src/components/Counter.tsx",
+        "import { useState } from \"react\";\nexport default function Counter() {\n  const [n, setN] = useState(0);\n  return <button onClick={() => setN(n + 1)}>{n}</button>;\n}\n",
+    );
+    repo.file(
+        "src/pages/index.astro",
+        "---\nimport Counter from \"@/components/Counter.tsx\";\n---\n<Counter />\n",
+    );
+
+    let json = check_json_for_rule_with_exit(&repo, "island-without-client-directive", 1);
+    let diagnostics = diagnostics_for_rule(&json, "island-without-client-directive");
+    assert_eq!(
+        diagnostics.len(),
+        1,
+        "alias-imported interactive island without a client directive must be flagged: {json:#?}"
+    );
+}
+
+#[test]
+fn baseline_saved_report_enables_diff_without_rechecking_base() {
+    let repo = AstroRepo::new("baseline-workflow");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "src/content/docs/page.mdx",
+        "---\ntitle: Page\n---\n\n[missing](./missing.md)\n",
+    );
+    let baseline = repo.path().join("baseline.json");
+
+    // Save the baseline; exit 1 is fine (the broken link is an error).
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .arg("--save-baseline")
+        .arg(&baseline)
+        .run();
+    assert_exit(&output, 1);
+    assert!(baseline.exists(), "baseline file must be written");
+
+    // Fix the link, introduce a new warning-level issue.
+    repo.file(
+        "src/content/docs/page.mdx",
+        "---\ntitle: Page\n---\n\n[fixed](./target.md)\n",
+    );
+    repo.file("src/content/docs/target.md", "---\ntitle: Target\n---\n");
+    repo.file("src/content/docs/untitled.md", "---\n---\nBody\n");
+
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .arg("--baseline")
+        .arg(&baseline)
+        .arg("--json")
+        .arg("-")
+        .run();
+    // New diagnostics are warnings; the default error threshold keeps exit 0.
+    assert_exit(&output, 0);
+    let json = stdout_json(&output);
+    let kinds = json["changes"]
+        .as_array()
+        .expect("diff changes should be an array")
+        .iter()
+        .map(|change| change["kind"].as_str().unwrap_or_default().to_owned())
+        .collect::<Vec<_>>();
+    assert!(
+        kinds.contains(&"improved".to_owned()),
+        "fixed broken link must show as improved: {json:#?}"
+    );
+    assert!(
+        kinds.contains(&"new".to_owned()),
+        "the added untitled page must show as new: {json:#?}"
+    );
+
+    // Promoting warnings to failures makes the regression fail the run.
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .arg("--baseline")
+        .arg(&baseline)
+        .arg("--fail-on")
+        .arg("warning")
+        .run();
+    assert_exit(&output, 1);
+}
+
+#[test]
+fn baseline_with_invalid_json_is_an_invocation_error() {
+    let repo = AstroRepo::new("baseline-invalid");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file("src/pages/index.astro", "---\n---\n<h1>Hi</h1>\n");
+    repo.file("stale.json", "{ not json }");
+
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .arg("--baseline")
+        .arg(repo.path().join("stale.json"))
+        .run();
+    assert_exit(&output, 2);
+    assert!(
+        stderr(&output).contains("Invalid baseline report"),
+        "corrupt baseline must be a loud invocation error"
+    );
+}
+
+#[test]
+fn astro_assets_image_components_are_checked_for_dimensions_and_alt() {
+    let repo = AstroRepo::new("astro-assets-image");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "src/pages/index.astro",
+        concat!(
+            "---\n",
+            "import { Image } from \"astro:assets\";\n",
+            "import hero from \"../assets/hero.png\";\n",
+            "---\n",
+            "<Image src=\"https://example.com/a.png\" alt=\"Remote without dims\" />\n",
+            "<Image src={hero} alt=\"Imported asset infers dims\" />\n",
+            "<Image src=\"https://example.com/b.png\" width=\"10\" height=\"5\" />\n",
+            "<Image src=\"https://example.com/c.png\" inferSize alt=\"inferSize opts out\" />\n",
+        ),
+    );
+
+    let json = check_json_for_rule(&repo, "image-missing-dimensions");
+    let dims = diagnostics_for_rule(&json, "image-missing-dimensions");
+    assert_eq!(
+        dims.len(),
+        1,
+        "only the remote string-src Image without dimensions may be flagged: {json:#?}"
+    );
+    assert_eq!(dims[0]["line"], 5);
+
+    let json = check_json_for_rule(&repo, "image-missing-alt-text");
+    let alts = diagnostics_for_rule(&json, "image-missing-alt-text");
+    assert_eq!(
+        alts.len(),
+        1,
+        "only the Image with no alt attribute may be flagged: {json:#?}"
+    );
+    assert_eq!(alts[0]["line"], 7);
+}
+
+#[test]
+fn astro_diagnostics_toml_fail_on_and_disabled_rules_apply_without_flags() {
+    let repo = AstroRepo::new("config-fail-on");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "src/pages/index.astro",
+        "---\n---\n<img src=\"/hero.png\" alt=\"Hero\">\n",
+    );
+
+    // fail-on = "warning" promotes the CLS warning to exit 1 without any flag.
+    repo.file("astro-diagnostics.toml", "fail-on = \"warning\"\n");
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .run();
+    assert_exit(&output, 1);
+
+    // An explicit CLI flag still wins over the config value.
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .arg("--fail-on")
+        .arg("error")
+        .run();
+    assert_exit(&output, 0);
+
+    // Disabling the rule removes the diagnostic entirely.
+    repo.file(
+        "astro-diagnostics.toml",
+        "fail-on = \"warning\"\ndisabled-rules = [\"image-missing-dimensions\"]\n",
+    );
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .arg("--json")
+        .arg("-")
+        .run();
+    assert_exit(&output, 0);
+    let json = stdout_json(&output);
+    assert!(
+        diagnostics_for_rule(&json, "image-missing-dimensions").is_empty(),
+        "disabled-rules must drop the rule from the default selection: {json:#?}"
+    );
+}
+
+#[test]
+fn astro_diagnostics_toml_unknown_disabled_rule_is_an_invocation_error() {
+    let repo = AstroRepo::new("config-unknown-rule");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file("src/pages/index.astro", "---\n---\n<h1>Hi</h1>\n");
+    repo.file(
+        "astro-diagnostics.toml",
+        "disabled-rules = [\"no-such-rule\"]\n",
+    );
+
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .run();
+    assert_exit(&output, 2);
+    assert!(
+        stderr(&output).contains("no-such-rule"),
+        "typo in disabled-rules must be reported, not silently ignored"
+    );
+}
+
+#[test]
+fn broken_absolute_link_detected_on_plain_pages_only_site() {
+    let repo = AstroRepo::new("absolute-links-plain");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file("src/pages/index.astro", "---\n---\n<h1>Home</h1>\n");
+    repo.file("src/pages/guides/setup.md", "---\ntitle: Setup\n---\nok\n");
+    repo.file("src/pages/blog/[slug].astro", "---\n---\n<h1>Post</h1>\n");
+    repo.file("public/robots.txt", "User-agent: *\n");
+    repo.file(
+        "src/pages/links.md",
+        concat!(
+            "---\ntitle: Links\n---\n\n",
+            "[home](/)\n",
+            "[setup](/guides/setup/)\n",
+            "[post](/blog/some-post/)\n",
+            "[robots](/robots.txt)\n",
+            "[missing](/guides/uninstall/)\n",
+        ),
+    );
+
+    let json = check_json_for_rule(&repo, "broken-absolute-link");
+    let broken = diagnostics_for_rule(&json, "broken-absolute-link");
+    assert_eq!(
+        broken.len(),
+        1,
+        "static route, dynamic prefix, and public file links resolve; only the \
+         missing route reports: {json:#?}"
+    );
+    assert!(broken[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("/guides/uninstall/"));
+}
+
+#[test]
+fn broken_absolute_link_stays_silent_when_routes_are_not_enumerable() {
+    // Content collections can generate routes statically invisible to astro-diagnostics,
+    // so the completeness gate must keep the rule silent.
+    let repo = AstroRepo::new("absolute-links-gated");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file("src/pages/index.astro", "---\n---\n<h1>Home</h1>\n");
+    repo.file(
+        "src/content/docs/guide.md",
+        "---\ntitle: Guide\n---\n\n[maybe-generated](/api/reference/)\n",
+    );
+
+    let json = check_json_for_rule(&repo, "broken-absolute-link");
+    assert!(
+        diagnostics_for_rule(&json, "broken-absolute-link").is_empty(),
+        "content collections must close the verification gate: {json:#?}"
+    );
+
+    // Same for a config that mentions redirects.
+    let repo = AstroRepo::new("absolute-links-redirects");
+    repo.file(
+        "astro.config.mjs",
+        "export default { redirects: { '/old/': '/new/' } };\n",
+    );
+    repo.file("src/pages/index.astro", "---\n---\n<h1>Home</h1>\n");
+    repo.file(
+        "src/pages/links.md",
+        "---\ntitle: Links\n---\n\n[old](/old/)\n",
+    );
+
+    let json = check_json_for_rule(&repo, "broken-absolute-link");
+    assert!(
+        diagnostics_for_rule(&json, "broken-absolute-link").is_empty(),
+        "a redirects config must close the verification gate: {json:#?}"
+    );
+}
+
+#[test]
+fn inline_ignore_comments_suppress_line_and_file_scoped_diagnostics() {
+    let repo = AstroRepo::new("inline-ignore");
+    repo.file("astro.config.mjs", "export default {};\n");
+    // Line-scoped: the ignored broken link is silent, the other one reports.
+    repo.file(
+        "src/content/docs/page.md",
+        "---\ntitle: Page\n---\n\n<!-- astro-diagnostics-ignore broken-relative-link -->\n[gone](./gone.md)\n\n[also-gone](./also-gone.md)\n",
+    );
+    // File-scoped: every heading skip in the file is silent.
+    repo.file(
+        "src/content/docs/other.md",
+        "---\ntitle: Other\n---\n<!-- astro-diagnostics-ignore-file heading-level-skipped -->\n\n# One\n\n### Three\n",
+    );
+
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .arg("--json")
+        .arg("-")
+        .run();
+    let json = stdout_json(&output);
+
+    let broken = diagnostics_for_rule(&json, "broken-relative-link");
+    assert_eq!(
+        broken.len(),
+        1,
+        "only the un-ignored broken link may report: {json:#?}"
+    );
+    assert_eq!(broken[0]["line"], 8);
+    assert!(
+        diagnostics_for_rule(&json, "heading-level-skipped").is_empty(),
+        "astro-diagnostics-ignore-file must silence the whole file: {json:#?}"
+    );
+}
+
+#[test]
+fn inline_ignore_inside_code_fence_does_not_suppress() {
+    let repo = AstroRepo::new("inline-ignore-fenced");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "src/content/docs/page.md",
+        "---\ntitle: Page\n---\n\n```md\n<!-- astro-diagnostics-ignore-file broken-relative-link -->\n```\n\n[gone](./gone.md)\n",
+    );
+
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .arg("--json")
+        .arg("-")
+        .run();
+    let json = stdout_json(&output);
+    assert_eq!(
+        diagnostics_for_rule(&json, "broken-relative-link").len(),
+        1,
+        "an ignore comment shown as a code example must not suppress: {json:#?}"
+    );
+}
+
+#[test]
+fn astro_diagnostics_toml_overrides_suppress_rules_per_path_glob() {
+    let repo = AstroRepo::new("config-overrides");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "astro-diagnostics.toml",
+        "[[overrides]]\npaths = [\"src/content/docs/legacy/**\"]\ndisabled-rules = [\"broken-relative-link\"]\n",
+    );
+    repo.file(
+        "src/content/docs/legacy/old.md",
+        "---\ntitle: Old\n---\n\n[gone](./gone.md)\n",
+    );
+    repo.file(
+        "src/content/docs/current.md",
+        "---\ntitle: Current\n---\n\n[gone](./gone.md)\n",
+    );
+
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .arg("--json")
+        .arg("-")
+        .run();
+    let json = stdout_json(&output);
+    let broken = diagnostics_for_rule(&json, "broken-relative-link");
+    assert_eq!(
+        broken.len(),
+        1,
+        "the override must only silence the legacy path: {json:#?}"
+    );
+    assert_eq!(broken[0]["path"], "src/content/docs/current.md");
+}
+
+#[test]
+fn astro_diagnostics_toml_thresholds_override_rule_defaults() {
+    let repo = AstroRepo::new("config-thresholds");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "src/pages/index.astro",
+        "---\n---\n<Counter client:load />\n<Timer client:load />\n",
+    );
+    repo.file(
+        "astro-diagnostics.toml",
+        "[thresholds]\nclient-load-warning = 1\nclient-load-error = 10\n",
+    );
+
+    let json = check_json_for_rule(&repo, "client-load-overuse");
+    let diagnostics = diagnostics_for_rule(&json, "client-load-overuse");
+    assert_eq!(
+        diagnostics.len(),
+        1,
+        "two client:load islands must exceed the configured threshold of 1: {json:#?}"
+    );
+    assert_eq!(diagnostics[0]["severity"], "warning");
+}
+
+struct AstroDiagnosticsCli {
+    command: Command,
+}
+
+impl AstroDiagnosticsCli {
+    fn new() -> Self {
+        Self {
+            command: Command::new(env!("CARGO_BIN_EXE_astro-diagnostics")),
+        }
+    }
+
+    fn arg(mut self, arg: impl AsRef<std::ffi::OsStr>) -> Self {
+        self.command.arg(arg);
+        self
+    }
+
+    fn run(mut self) -> Output {
+        self.command
+            .output()
+            .expect("astro-diagnostics command should run")
+    }
+}
+
+struct AstroRepo {
+    root: PathBuf,
+}
+
+impl AstroRepo {
+    fn new(name: &str) -> Self {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "astro-diagnostics-cli-harness-{name}-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).expect("temp repo root should be created");
+        Self { root }
+    }
+
+    fn path(&self) -> &Path {
+        &self.root
+    }
+
+    fn file(&self, relative_path: &str, content: &str) {
+        let path = self.root.join(relative_path);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("fixture parent dir should be created");
+        }
+        fs::write(path, content).expect("fixture file should be written");
+    }
+}
+
+impl Drop for AstroRepo {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.root));
+    }
+}
+
+fn assert_exit(output: &Output, code: i32) {
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(output),
+        stderr(output),
+    );
+}
+
+fn stdout_json(output: &Output) -> Value {
+    serde_json::from_str(&stdout(output)).expect("stdout should be JSON")
+}
+
+fn check_json_for_rule(repo: &AstroRepo, rule: &str) -> Value {
+    check_json_for_rule_with_exit(repo, rule, 0)
+}
+
+fn check_json_for_rule_with_exit(repo: &AstroRepo, rule: &str, exit_code: i32) -> Value {
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .arg("--rule")
+        .arg(rule)
+        .arg("--json")
+        .arg("-")
+        .run();
+
+    assert_exit(&output, exit_code);
+    let json = stdout_json(&output);
+
+    let leaked = json["diagnostics"]
+        .as_array()
+        .expect("diagnostics should be an array")
+        .iter()
+        .filter(|diagnostic| diagnostic["rule"] != rule)
+        .collect::<Vec<_>>();
+    assert!(
+        leaked.is_empty(),
+        "`--rule {rule}` must scope output to that rule, but other rules leaked: {leaked:#?}",
+    );
+
+    json
+}
+
+fn diagnostics_for_rule<'a>(json: &'a Value, rule: &str) -> Vec<&'a Value> {
+    json["diagnostics"]
+        .as_array()
+        .expect("diagnostics should be an array")
+        .iter()
+        .filter(|diagnostic| diagnostic["rule"] == rule)
+        .collect()
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}

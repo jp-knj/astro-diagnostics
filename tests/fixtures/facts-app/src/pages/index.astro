@@ -1,0 +1,15 @@
+---
+import DocsLayout from "../components/DocsLayout.astro";
+import HeroIsland from "../components/HeroIsland.tsx";
+const title = "Home";
+---
+
+<html>
+  <body>
+    <h1>Welcome Home</h1>
+    <HeroIsland client:load />
+    <DocsLayout />
+    <PromoCard />
+    <h2><span>Launch</span> Checklist</h2>
+  </body>
+</html>
