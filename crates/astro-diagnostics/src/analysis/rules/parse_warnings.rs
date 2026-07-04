@@ -71,6 +71,9 @@ fn stable_key(warning: &ParseWarning) -> String {
             format!("unclosed-raw-text-element:{name}")
         }
         ParseWarning::StrayCloseTag { name } => format!("stray-close-tag:{name}"),
+        // Deliberately excludes the OS/decoder error text: it varies across
+        // platforms and would churn the fingerprint.
+        ParseWarning::UnreadableSource { .. } => "unreadable-source".to_owned(),
     }
 }
 
@@ -87,6 +90,17 @@ mod tests {
         let b = ParseWarning::InvalidFrontmatterEntry {
             line: 40,
             content: "bad: [".into(),
+        };
+        assert_eq!(stable_key(&a), stable_key(&b));
+    }
+
+    #[test]
+    fn stable_key_for_unreadable_source_ignores_error_text() {
+        let a = ParseWarning::UnreadableSource {
+            message: "invalid utf-8 sequence of 1 bytes from index 0".into(),
+        };
+        let b = ParseWarning::UnreadableSource {
+            message: "permission denied".into(),
         };
         assert_eq!(stable_key(&a), stable_key(&b));
     }

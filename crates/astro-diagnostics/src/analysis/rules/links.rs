@@ -1,5 +1,5 @@
 use crate::{
-    analysis::{AnalysisContext, Rule, RuleKind},
+    analysis::{has_file_derived_route, AnalysisContext, Rule, RuleKind},
     astro::{LinkFact, LinkTarget},
     fingerprint,
     repo::{WorkspaceFile, WorkspaceFileKind},
@@ -21,10 +21,9 @@ impl Rule for BrokenRelativeLinkRule {
         let mut diagnostics = Vec::new();
 
         for entry in context.analyzed_files() {
-            if !matches!(
-                entry.file.kind,
-                WorkspaceFileKind::Markdown | WorkspaceFileKind::Mdx
-            ) {
+            // Relative links resolve against the file tree, which only mirrors
+            // the site's routes for files whose route derives from their path.
+            if !has_file_derived_route(entry.file) {
                 continue;
             }
 

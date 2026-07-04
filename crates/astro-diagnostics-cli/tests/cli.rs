@@ -34,6 +34,183 @@ fn check_json_stdout_reports_warning_without_failing_default_error_threshold() {
 }
 
 #[test]
+fn check_survives_non_utf8_file_and_reports_parse_warning() {
+    let repo = AstroRepo::new("non-utf8-page");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "src/content/docs/good.mdx",
+        "---\n---\n\n# Good page without a title\n",
+    );
+    repo.file_bytes(
+        "src/content/docs/broken.md",
+        &[0xFF, 0xFE, 0x00, 0x41, 0x0A],
+    );
+
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .arg("--json")
+        .arg("-")
+        .run();
+
+    assert_exit(&output, 0);
+    let json = stdout_json(&output);
+
+    let unreadable = diagnostics_for_rule(&json, "parse-warning");
+    assert_eq!(
+        unreadable.len(),
+        1,
+        "the unreadable file must surface as a parse-warning: {json:#?}"
+    );
+    assert_eq!(unreadable[0]["path"], "src/content/docs/broken.md");
+    assert!(
+        unreadable[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("could not be read as UTF-8"),
+        "message should explain the skip: {:?}",
+        unreadable[0]["message"]
+    );
+
+    let missing_title = diagnostics_for_rule(&json, "frontmatter-missing-title");
+    assert_eq!(
+        missing_title.len(),
+        1,
+        "diagnostics from readable files must still be produced, and the \
+         unreadable file must not be flagged for a missing title: {json:#?}"
+    );
+    assert_eq!(missing_title[0]["path"], "src/content/docs/good.mdx");
+}
+
+#[test]
+fn check_survives_non_utf8_component_file() {
+    let repo = AstroRepo::new("non-utf8-component");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "src/pages/index.astro",
+        "---\nimport Widget from '../components/Widget.tsx';\n---\n<Widget />\n",
+    );
+    repo.file_bytes("src/components/Widget.tsx", &[0xC3, 0x28, 0x0A]);
+
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .arg("--json")
+        .arg("-")
+        .run();
+
+    assert_exit(&output, 0);
+    let json = stdout_json(&output);
+    // Unreadable component reads as empty source: non-interactive, so the
+    // island rule stays silent (sound-first) and nothing crashes.
+    let islands = diagnostics_for_rule(&json, "island-without-client-directive");
+    assert!(
+        islands.is_empty(),
+        "an unreadable component must be treated as non-interactive: {json:#?}"
+    );
+}
+
+#[test]
+fn check_discovers_app_with_mts_config() {
+    let repo = AstroRepo::new("mts-config");
+    repo.file("astro.config.mts", "export default {};\n");
+    repo.file("src/content/docs/page.mdx", "---\n---\n\n# Page\n");
+
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .arg("--json")
+        .arg("-")
+        .run();
+
+    assert_exit(&output, 0);
+    let json = stdout_json(&output);
+    assert_eq!(
+        json["diagnostics"][0]["rule"], "frontmatter-missing-title",
+        "an app with only astro.config.mts must be discovered and analyzed: {json:#?}"
+    );
+}
+
+#[test]
+fn check_without_astro_config_reports_what_was_searched() {
+    let repo = AstroRepo::new("no-config");
+    repo.file("src/pages/index.astro", "---\n---\n<h1>Hello</h1>\n");
+
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .run();
+
+    assert_exit(&output, 2);
+    let err = stderr(&output);
+    assert!(
+        err.contains("astro.config.mjs") && err.contains("node_modules"),
+        "the error must say what was searched and what is ignored: {err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn check_skips_symlinked_directories_without_panicking() {
+    let outside = AstroRepo::new("symlink-target");
+    outside.file(
+        "linked.md",
+        "---\ntitle: Linked\n---\n\n[gone](./gone.md)\n",
+    );
+
+    let repo = AstroRepo::new("symlinked-dir");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file("src/pages/index.astro", "---\n---\n<h1>Home</h1>\n");
+    std::os::unix::fs::symlink(outside.path(), repo.path().join("src/pages/linked"))
+        .expect("symlink should be created");
+
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .arg("--json")
+        .arg("-")
+        .run();
+
+    assert_exit(&output, 0);
+    assert!(
+        !stderr(&output).contains("panicked"),
+        "symlinked dirs must not panic the walker: {}",
+        stderr(&output)
+    );
+    let json = stdout_json(&output);
+    let paths = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["path"].as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        paths.iter().all(|path| !path.contains("linked")),
+        "content behind a symlink must not be analyzed: {paths:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn check_survives_symlink_cycle() {
+    let repo = AstroRepo::new("symlink-cycle");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file("src/pages/index.astro", "---\n---\n<h1>Home</h1>\n");
+    std::os::unix::fs::symlink(
+        repo.path().join("src/pages"),
+        repo.path().join("src/pages/loop"),
+    )
+    .expect("symlink should be created");
+
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .run();
+
+    assert_exit(&output, 0);
+}
+
+#[test]
 fn check_fail_on_warning_promotes_warning_diagnostics_to_exit_one() {
     let repo = AstroRepo::new("missing-image-dimensions");
     repo.file("astro.config.mjs", "export default {};\n");
@@ -868,6 +1045,103 @@ fn astro_diagnostics_toml_unknown_disabled_rule_is_an_invocation_error() {
 }
 
 #[test]
+fn broken_relative_link_skips_content_outside_pages_and_content_dirs() {
+    // Modeled on astrowind: posts live in `src/data/post/` and are served
+    // through a `[...blog]` catch-all with custom permalinks, so the file
+    // tree says nothing about where their relative links land at runtime.
+    let repo = AstroRepo::new("relative-links-data-dir");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "src/pages/[...blog]/index.astro",
+        "---\n---\n<h1>Post</h1>\n",
+    );
+    repo.file(
+        "src/pages/landing/lead-generation.astro",
+        "---\n---\n<h1>LP</h1>\n",
+    );
+    repo.file(
+        "src/data/post/landing.md",
+        "---\ntitle: Landing pages\n---\n\n[lead gen](landing/lead-generation)\n",
+    );
+    // A file with a file-derived route must still be checked.
+    repo.file(
+        "src/content/docs/guide.md",
+        "---\ntitle: Guide\n---\n\n[gone](./gone.md)\n",
+    );
+
+    let json = check_json_for_rule_with_exit(&repo, "broken-relative-link", 1);
+    let broken = diagnostics_for_rule(&json, "broken-relative-link");
+    assert_eq!(
+        broken.len(),
+        1,
+        "only the src/content file may report; src/data must be skipped: {json:#?}"
+    );
+    assert_eq!(broken[0]["path"], "src/content/docs/guide.md");
+}
+
+#[test]
+fn broken_relative_link_resolves_sibling_page_via_directory_urls() {
+    // Modeled on tauri-docs: with directory-format URLs, `../opener/` from
+    // `plugin/shell.mdx` (served at /plugin/shell/) is the sibling page
+    // `plugin/opener.mdx`, not a `plugin/`-parent path.
+    let repo = AstroRepo::new("relative-links-sibling");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "src/content/docs/plugin/shell.mdx",
+        "---\ntitle: Shell\n---\n\n[opener](../opener/)\n\n[gone](../gone/)\n",
+    );
+    repo.file(
+        "src/content/docs/plugin/opener.mdx",
+        "---\ntitle: Opener\n---\n\nok\n",
+    );
+
+    let json = check_json_for_rule_with_exit(&repo, "broken-relative-link", 1);
+    let broken = diagnostics_for_rule(&json, "broken-relative-link");
+    assert_eq!(
+        broken.len(),
+        1,
+        "the sibling page resolves via the page-as-directory base; only the \
+         truly missing target reports: {json:#?}"
+    );
+    assert!(broken[0]["message"].as_str().unwrap().contains("../gone/"));
+}
+
+#[test]
+fn frontmatter_with_regex_literal_or_leading_blank_line_parses_cleanly() {
+    let repo = AstroRepo::new("frontmatter-edge-cases");
+    repo.file("astro.config.mjs", "export default {};\n");
+    // Regex literal with quotes inside .astro frontmatter (astro.build's
+    // StripWidth.astro pattern).
+    repo.file(
+        "src/pages/strip.astro",
+        "---\nlet html = await Astro.slots.render('default');\nhtml = html.replace(/width=\"[^\"]+\"/, '');\n---\n<Fragment set:html={html} />\n",
+    );
+    // Leading blank line before the fence (biome-website pattern).
+    repo.file(
+        "src/content/docs/guide.mdx",
+        "\n---\ntitle: Getting Started\n---\n\n# Guide\n",
+    );
+
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .arg("--json")
+        .arg("-")
+        .run();
+
+    assert_exit(&output, 0);
+    let json = stdout_json(&output);
+    assert!(
+        diagnostics_for_rule(&json, "parse-warning").is_empty(),
+        "regex literal must not trigger unterminated-frontmatter: {json:#?}"
+    );
+    assert!(
+        diagnostics_for_rule(&json, "frontmatter-missing-title").is_empty(),
+        "title after a leading blank line must be recognized: {json:#?}"
+    );
+}
+
+#[test]
 fn broken_absolute_link_detected_on_plain_pages_only_site() {
     let repo = AstroRepo::new("absolute-links-plain");
     repo.file("astro.config.mjs", "export default {};\n");
@@ -899,6 +1173,35 @@ fn broken_absolute_link_detected_on_plain_pages_only_site() {
         .as_str()
         .unwrap()
         .contains("/guides/uninstall/"));
+}
+
+#[test]
+fn broken_absolute_link_fires_when_config_only_mentions_base_like_identifiers() {
+    // `baseUrl`/`basePath`/`database` contain the keyword `base` as a
+    // substring but are not the route-shaping `base` option: the verification
+    // gate must stay open.
+    let repo = AstroRepo::new("absolute-links-base-like");
+    repo.file(
+        "astro.config.mjs",
+        concat!(
+            "// basePath and baseUrl are documented in the README\n",
+            "const database = null;\n",
+            "export default { site: 'https://example.com' };\n",
+        ),
+    );
+    repo.file("src/pages/index.astro", "---\n---\n<h1>Home</h1>\n");
+    repo.file(
+        "src/pages/links.md",
+        "---\ntitle: Links\n---\n\n[missing](/guides/uninstall/)\n",
+    );
+
+    let json = check_json_for_rule(&repo, "broken-absolute-link");
+    let broken = diagnostics_for_rule(&json, "broken-absolute-link");
+    assert_eq!(
+        broken.len(),
+        1,
+        "base-like identifiers must not close the route verification gate: {json:#?}"
+    );
 }
 
 #[test]
@@ -935,6 +1238,21 @@ fn broken_absolute_link_stays_silent_when_routes_are_not_enumerable() {
     assert!(
         diagnostics_for_rule(&json, "broken-absolute-link").is_empty(),
         "a redirects config must close the verification gate: {json:#?}"
+    );
+
+    // Same for a config that sets the route-shaping `base` option.
+    let repo = AstroRepo::new("absolute-links-base");
+    repo.file("astro.config.mjs", "export default { base: '/docs' };\n");
+    repo.file("src/pages/index.astro", "---\n---\n<h1>Home</h1>\n");
+    repo.file(
+        "src/pages/links.md",
+        "---\ntitle: Links\n---\n\n[somewhere](/docs/somewhere/)\n",
+    );
+
+    let json = check_json_for_rule(&repo, "broken-absolute-link");
+    assert!(
+        diagnostics_for_rule(&json, "broken-absolute-link").is_empty(),
+        "a `base` config must close the verification gate: {json:#?}"
     );
 }
 
@@ -1099,11 +1417,15 @@ impl AstroRepo {
     }
 
     fn file(&self, relative_path: &str, content: &str) {
+        self.file_bytes(relative_path, content.as_bytes());
+    }
+
+    fn file_bytes(&self, relative_path: &str, bytes: &[u8]) {
         let path = self.root.join(relative_path);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).expect("fixture parent dir should be created");
         }
-        fs::write(path, content).expect("fixture file should be written");
+        fs::write(path, bytes).expect("fixture file should be written");
     }
 }
 

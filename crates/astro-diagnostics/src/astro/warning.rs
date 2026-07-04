@@ -11,6 +11,7 @@ pub(crate) enum ParseWarning {
     UnclosedElement { name: Box<str> },
     UnclosedRawTextElement { name: Box<str> },
     StrayCloseTag { name: Box<str> },
+    UnreadableSource { message: Box<str> },
 }
 
 impl fmt::Display for ParseWarning {
@@ -34,6 +35,12 @@ impl fmt::Display for ParseWarning {
             }
             Self::StrayCloseTag { name } => {
                 write!(f, "Stray closing tag `</{name}>`; dropped.")
+            }
+            Self::UnreadableSource { message } => {
+                write!(
+                    f,
+                    "File could not be read as UTF-8 text ({message}); skipped."
+                )
             }
         }
     }
