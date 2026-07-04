@@ -44,19 +44,38 @@ use suppress::extract_suppressions;
 
 use crate::span::Span;
 
-fn collect_file_facts(app: &App, file: &WorkspaceFile) -> Result<(Facts, Box<str>), Error> {
-    let source = read_source_file(&file.absolute_path)?;
-
-    let facts = match file.kind {
-        WorkspaceFileKind::Astro => parse_astro_file(app, file, &source),
-        WorkspaceFileKind::Markdown => parse_markdown_file(app, file, &source),
-        WorkspaceFileKind::Mdx => parse_mdx_file(app, file, &source),
+fn collect_file_facts(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
+    match file.kind {
+        WorkspaceFileKind::Astro => parse_astro_file(app, file, source),
+        WorkspaceFileKind::Markdown => parse_markdown_file(app, file, source),
+        WorkspaceFileKind::Mdx => parse_mdx_file(app, file, source),
         WorkspaceFileKind::PublicAsset | WorkspaceFileKind::Component => {
             unreachable!("assets and framework components do not produce page facts")
         }
-    };
+    }
+}
 
-    Ok((facts, source.into_boxed_str()))
+/// Placeholder facts for a page file that could not be read (missing, IO
+/// error, non-UTF-8). Every collection is empty so no content rule can fire;
+/// the single `UnreadableSource` warning is what surfaces the problem.
+fn unreadable_file_facts(app: &App, file: &WorkspaceFile, message: &str) -> Facts {
+    Facts {
+        frontmatter: BTreeMap::new(),
+        frontmatter_non_empty_lines: 0,
+        imports: Vec::new(),
+        headings: Vec::new(),
+        islands: Vec::new(),
+        links: Vec::new(),
+        images: Vec::new(),
+        component_images: Vec::new(),
+        tree: Vec::new(),
+        prop_declarations: PropDeclarations::default(),
+        slug: derive_slug(app, file),
+        parse_warnings: vec![ParseWarning::UnreadableSource {
+            message: message.into(),
+        }],
+        suppressions: Vec::new(),
+    }
 }
 
 fn read_source_file(path: &Path) -> Result<String, Error> {

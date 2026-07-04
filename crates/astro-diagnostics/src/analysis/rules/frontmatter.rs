@@ -29,6 +29,11 @@ impl Rule for FrontmatterMissingTitleRule {
             if !is_content_markdown_file(entry.file) {
                 continue;
             }
+            // Nothing was extracted from an unreadable file, so a missing
+            // title proves nothing.
+            if entry.facts.is_unreadable() {
+                continue;
+            }
 
             let has_title = entry
                 .facts

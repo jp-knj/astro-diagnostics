@@ -302,24 +302,40 @@ fn route_for_page(page_path: &Path) -> PageRoute {
 }
 
 /// Whether the app's `astro.config.*` is free of features that create or
-/// reshape routes invisibly to static analysis. Token presence anywhere in the
-/// config counts (sound-first: a comment mentioning `redirects` closes the
-/// gate rather than risking false positives).
+/// reshape routes invisibly to static analysis. Keyword presence anywhere in
+/// the config counts, but only as a standalone identifier token (sound-first:
+/// a comment mentioning `redirects` still closes the gate rather than risking
+/// false positives, while `baseUrl`/`database` no longer close it over the
+/// substring `base`).
 fn config_permits_route_enumeration(app_root: &Path) -> bool {
     const ROUTE_SHAPING_KEYWORDS: &[&str] = &["redirects", "integrations", "i18n", "base"];
-    for name in [
-        "astro.config.ts",
-        "astro.config.js",
-        "astro.config.mjs",
-        "astro.config.cjs",
-    ] {
+    for name in crate::repo::ASTRO_CONFIG_NAMES {
         if let Ok(text) = std::fs::read_to_string(app_root.join(name)) {
             return !ROUTE_SHAPING_KEYWORDS
                 .iter()
-                .any(|keyword| text.contains(keyword));
+                .any(|keyword| contains_identifier_token(&text, keyword));
         }
     }
     false
+}
+
+/// Whether `text` contains `token` as a standalone identifier — not as a
+/// substring of a longer identifier like `baseUrl` or `database`.
+pub(crate) fn contains_identifier_token(text: &str, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+
+    text.match_indices(token).any(|(start, _)| {
+        let end = start + token.len();
+        let before = text[..start].chars().next_back();
+        let after = text[end..].chars().next();
+        !before.is_some_and(is_identifier_char) && !after.is_some_and(is_identifier_char)
+    })
+}
+
+fn is_identifier_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'
 }
 
 fn compile_overrides(overrides: &[crate::Override]) -> Result<Vec<CompiledOverride>, Error> {
@@ -567,11 +583,27 @@ impl<'a> AnalysisContext<'a> {
             return true;
         };
 
-        let base_dir = source_path.parent().unwrap_or_else(|| Path::new(""));
-        let joined = normalize_relative_path(&base_dir.join(clean_target));
-        link_resolution_candidates(&joined)
-            .iter()
-            .any(|candidate| self.file_exists(candidate))
+        let parent_base = source_path
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .to_path_buf();
+        let mut bases = vec![parent_base];
+        // With directory-format URLs the page itself is a path segment
+        // (`plugin/shell.mdx` serves `/plugin/shell/`), so `../opener/` names
+        // the sibling page `plugin/opener.mdx`. The trailing-slash convention
+        // is invisible to static analysis, so accept either interpretation
+        // (sound-first). An `index.*` file's URL is its parent directory,
+        // which the first base already covers.
+        if source_path.file_stem().is_some_and(|stem| stem != "index") {
+            bases.push(source_path.with_extension(""));
+        }
+
+        bases.iter().any(|base| {
+            let joined = normalize_relative_path(&base.join(clean_target));
+            link_resolution_candidates(&joined)
+                .iter()
+                .any(|candidate| self.file_exists(candidate))
+        })
     }
 
     /// Resolves a component `import` specifier to the workspace file it refers
@@ -689,6 +721,34 @@ fn selected_rules(filter: &RuleFilter) -> Result<Vec<&'static dyn Rule>, Error> 
 fn known_rule_kind(rule_id: &RuleId) -> Result<RuleKind, Error> {
     RuleKind::from_id(rule_id.as_str())
         .ok_or_else(|| Error::Analysis(format!("Unknown rule id `{rule_id}`.")))
+}
+
+/// Whether a markdown file's location gives it a file-derived route: under
+/// `src/pages/` (file-based routing) or `src/content/` (content collections,
+/// whose directory tree conventionally mirrors the generated routes).
+/// Markdown anywhere else under `src/` (e.g. `src/data/`) reaches the site
+/// through `getStaticPaths` with arbitrary permalinks, so resolving its
+/// relative links against the file tree proves nothing (sound-first: skip).
+pub(crate) fn has_file_derived_route(file: &WorkspaceFile) -> bool {
+    if !matches!(
+        file.kind,
+        WorkspaceFileKind::Markdown | WorkspaceFileKind::Mdx
+    ) {
+        return false;
+    }
+
+    let mut previous_was_src = false;
+    for component in file.relative_path.components() {
+        let Some(name) = component.as_os_str().to_str() else {
+            continue;
+        };
+        if previous_was_src && (name == "pages" || name == "content") {
+            return true;
+        }
+        previous_was_src = name == "src";
+    }
+
+    false
 }
 
 pub(crate) fn is_content_markdown_file(file: &WorkspaceFile) -> bool {
@@ -983,6 +1043,67 @@ mod tests {
         assert!(!is_content_markdown_file(&content_file(
             "src/content/docs/_fragment.mdx"
         )));
+    }
+
+    #[test]
+    fn file_derived_routes_require_src_pages_or_src_content() {
+        for path in [
+            "src/pages/guide.md",
+            "src/content/docs/guide.mdx",
+            "apps/web/src/pages/index.md",
+        ] {
+            assert!(
+                has_file_derived_route(&content_file(path)),
+                "{path} should have a file-derived route"
+            );
+        }
+        for path in [
+            "src/data/post/landing.md",
+            "src/snippets/note.mdx",
+            "content/outside-src.md",
+            "docs/src-less/pages/x.md",
+        ] {
+            assert!(
+                !has_file_derived_route(&content_file(path)),
+                "{path} must not have a file-derived route"
+            );
+        }
+    }
+
+    #[test]
+    fn identifier_token_matching_requires_word_boundaries() {
+        // Route-shaping keywords must close the gate…
+        for text in [
+            "base: '/docs'",
+            "'base': x",
+            "// mentions base here",
+            "i18n: {}",
+        ] {
+            let keyword = if text.contains("i18n") {
+                "i18n"
+            } else {
+                "base"
+            };
+            assert!(
+                contains_identifier_token(text, keyword),
+                "`{text}` should match `{keyword}` as a token"
+            );
+        }
+        // …but longer identifiers that merely contain them must not.
+        for text in [
+            "baseUrl: '/'",
+            "basePath",
+            "database",
+            "my_base",
+            "rebase",
+            "$base2",
+        ] {
+            assert!(
+                !contains_identifier_token(text, "base"),
+                "`{text}` must not match `base`"
+            );
+        }
+        assert!(!contains_identifier_token("anything", ""));
     }
 
     #[test]

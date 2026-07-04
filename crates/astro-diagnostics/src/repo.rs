@@ -9,11 +9,13 @@ use std::{
 
 use crate::Error;
 
-const ASTRO_CONFIG_NAMES: &[&str] = &[
+pub(crate) const ASTRO_CONFIG_NAMES: &[&str] = &[
     "astro.config.ts",
     "astro.config.js",
     "astro.config.mjs",
     "astro.config.cjs",
+    "astro.config.mts",
+    "astro.config.cts",
 ];
 
 const IGNORED_DIR_NAMES: &[&str] = &[".astro", ".git", "dist", "node_modules", "target"];
@@ -56,8 +58,10 @@ pub fn load_workspace(root: &Path) -> Result<Workspace, Error> {
 
     if app_roots.is_empty() {
         return Err(Error::Repo(format!(
-            "No Astro app roots found under {}",
-            workspace_root.display()
+            "No Astro app roots found under {} (looked for {} in every directory except {})",
+            workspace_root.display(),
+            ASTRO_CONFIG_NAMES.join(", "),
+            IGNORED_DIR_NAMES.join(", "),
         )));
     }
 
@@ -133,6 +137,9 @@ fn visit_directories(
             message: error.to_string(),
         })?;
 
+        // Symlinks are deliberately not followed (`file_type` is the link
+        // itself): following them risks cycles and escaping the workspace
+        // root, whose canonical prefix every collected path must share.
         if file_type.is_dir() && !is_ignored_dir(&path) {
             visit_directories(&path, visitor)?;
         }
@@ -173,7 +180,7 @@ fn collect_app(
 
     Ok(App {
         root: app_root.to_path_buf(),
-        relative_root: relative_path(workspace_root, app_root),
+        relative_root: relative_path(workspace_root, app_root)?,
         files,
     })
 }
@@ -192,6 +199,11 @@ fn collect_candidate_files(
             message: error.to_string(),
         })?;
 
+        // Symlinks are deliberately skipped, mirroring `visit_directories`.
+        if file_type.is_symlink() {
+            continue;
+        }
+
         if file_type.is_dir() {
             if is_ignored_dir(&path) || is_nested_app_root(&path, app_root, app_root_set) {
                 continue;
@@ -208,7 +220,7 @@ fn collect_candidate_files(
         if let Some(kind) = WorkspaceFileKind::from_app_path(app_root, &path) {
             files.push(WorkspaceFile {
                 absolute_path: path.clone(),
-                relative_path: relative_path(workspace_root, &path),
+                relative_path: relative_path(workspace_root, &path)?,
                 kind,
             });
         }
@@ -233,15 +245,19 @@ fn read_dir_sorted(dir: &Path) -> Result<Vec<fs::DirEntry>, Error> {
     Ok(entries)
 }
 
-fn relative_path(root: &Path, path: &Path) -> PathBuf {
-    let relative = path
-        .strip_prefix(root)
-        .expect("path must live under workspace root");
+fn relative_path(root: &Path, path: &Path) -> Result<PathBuf, Error> {
+    let relative = path.strip_prefix(root).map_err(|_| {
+        Error::Repo(format!(
+            "path {} is not under the workspace root {}",
+            path.display(),
+            root.display()
+        ))
+    })?;
 
     if relative.as_os_str().is_empty() {
-        PathBuf::from(".")
+        Ok(PathBuf::from("."))
     } else {
-        relative.to_path_buf()
+        Ok(relative.to_path_buf())
     }
 }
 

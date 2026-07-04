@@ -5,13 +5,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{
-    repo::{Workspace, WorkspaceFileKind},
-    Error,
-};
+use crate::repo::{Workspace, WorkspaceFileKind};
 
 use super::{
-    collect_file_facts,
     headings::HeadingFact,
     images::{ComponentImageFact, ImageTagFact},
     imports::ImportFact,
@@ -47,7 +43,7 @@ pub(crate) struct Facts {
     pub(crate) suppressions: Vec<Suppression>,
 }
 
-pub(crate) fn collect_facts(workspace: &Workspace) -> Result<FactsStore, Error> {
+pub(crate) fn collect_facts(workspace: &Workspace) -> FactsStore {
     use rayon::prelude::*;
 
     let files = workspace
@@ -62,17 +58,41 @@ pub(crate) fn collect_facts(workspace: &Workspace) -> Result<FactsStore, Error> 
     // regardless of scheduling.
     let extracted = files
         .into_par_iter()
-        .map(|(app, file)| {
-            // Components aren't pages: keep the source in memory (island
-            // interactivity parses it) but produce no page facts.
-            if file.kind == WorkspaceFileKind::Component {
-                let source = super::read_source_file(&file.absolute_path)?;
-                return Ok((file.relative_path.clone(), None, source.into_boxed_str()));
-            }
-            let (facts, source) = collect_file_facts(app, file)?;
-            Ok((file.relative_path.clone(), Some(facts), source))
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
+        .map(
+            |(app, file)| match super::read_source_file(&file.absolute_path) {
+                // Components aren't pages: keep the source in memory (island
+                // interactivity parses it) but produce no page facts.
+                Ok(source) if file.kind == WorkspaceFileKind::Component => {
+                    (file.relative_path.clone(), None, source.into_boxed_str())
+                }
+                Ok(source) => {
+                    let facts = super::collect_file_facts(app, file, &source);
+                    (
+                        file.relative_path.clone(),
+                        Some(facts),
+                        source.into_boxed_str(),
+                    )
+                }
+                // An unreadable file (deleted mid-run, IO error, non-UTF-8) must
+                // not abort the whole check. An unreadable component reads as
+                // empty source, so island rules treat it as non-interactive; an
+                // unreadable page carries an `UnreadableSource` warning instead
+                // of facts.
+                Err(error) => {
+                    // Only the cause: the diagnostic already carries the path.
+                    let message = match &error {
+                        crate::Error::Io { message, .. } | crate::Error::Parse { message, .. } => {
+                            message.clone()
+                        }
+                        other => other.to_string(),
+                    };
+                    let facts = (file.kind != WorkspaceFileKind::Component)
+                        .then(|| super::unreadable_file_facts(app, file, &message));
+                    (file.relative_path.clone(), facts, "".into())
+                }
+            },
+        )
+        .collect::<Vec<_>>();
 
     let mut by_path = BTreeMap::new();
     let mut sources = BTreeMap::new();
@@ -83,7 +103,19 @@ pub(crate) fn collect_facts(workspace: &Workspace) -> Result<FactsStore, Error> 
         sources.insert(path, source);
     }
 
-    Ok(FactsStore { by_path, sources })
+    FactsStore { by_path, sources }
+}
+
+impl Facts {
+    /// Whether these are placeholder facts for a file that could not be read.
+    /// Rules that fire on the *absence* of facts (e.g. a missing frontmatter
+    /// title) must skip such files: nothing was extracted, so absence proves
+    /// nothing.
+    pub(crate) fn is_unreadable(&self) -> bool {
+        self.parse_warnings
+            .iter()
+            .any(|warning| matches!(warning, ParseWarning::UnreadableSource { .. }))
+    }
 }
 
 impl FactsStore {
@@ -107,7 +139,7 @@ mod tests {
     #[test]
     fn collect_facts_extracts_expected_snapshot() {
         let workspace = load_workspace(&fixture_root("facts-app")).expect("workspace should load");
-        let facts = collect_facts(&workspace).expect("facts should collect");
+        let facts = collect_facts(&workspace);
 
         assert_eq!(facts.by_path.len(), 4);
         assert_eq!(render_snapshot(&facts), expected_snapshot());

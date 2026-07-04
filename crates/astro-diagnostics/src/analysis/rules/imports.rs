@@ -74,18 +74,5 @@ fn import_statement_text_complete(line: &str) -> bool {
 }
 
 fn identifier_is_used(source: &str, identifier: &str) -> bool {
-    if identifier.is_empty() {
-        return false;
-    }
-
-    source.match_indices(identifier).any(|(start, _)| {
-        let end = start + identifier.len();
-        let before = source[..start].chars().next_back();
-        let after = source[end..].chars().next();
-        !before.is_some_and(is_identifier_char) && !after.is_some_and(is_identifier_char)
-    })
-}
-
-fn is_identifier_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'
+    crate::analysis::contains_identifier_token(source, identifier)
 }
