@@ -1,7 +1,7 @@
 use crate::{
     analysis::{AnalysisContext, Rule, RuleKind},
-    astro::{ComponentImageFact, ComponentImageSrc},
-    fingerprint, Diagnostic, Severity,
+    astro::ComponentImageSrc,
+    Diagnostic, Severity,
 };
 
 pub(crate) struct ImageMissingDimensionsRule;
@@ -32,28 +32,19 @@ impl Rule for ImageMissingDimensionsRule {
                     (true, true) => unreachable!(),
                 };
 
-                diagnostics.push(Diagnostic {
-                    rule: self.id().into(),
-                    severity: Severity::Warning,
-                    path: Some(entry.file.relative_path.clone()),
-                    line: image.line,
-                    message: format!(
+                diagnostics.push(entry.diagnostic(
+                    self.id(),
+                    Severity::Warning,
+                    image.line,
+                    image.span,
+                    format!(
                         "`<img>` is missing {missing}; the browser cannot reserve \
                          layout space and the page will shift when the image loads (CLS)."
                     ),
-                    help: Some(
-                        "Add explicit `width` and `height` attributes in pixels \
-                         (e.g. `width=\"640\" height=\"480\"`) so the browser can \
-                         reserve the correct slot before the image arrives."
-                            .into(),
-                    ),
-                    fingerprint: fingerprint::compute(
-                        self.id(),
-                        &entry.file.relative_path,
-                        entry.source,
-                        image.span,
-                    ),
-                });
+                    "Add explicit `width` and `height` attributes in pixels \
+                     (e.g. `width=\"640\" height=\"480\"`) so the browser can \
+                     reserve the correct slot before the image arrives.",
+                ));
             }
 
             for image in &entry.facts.component_images {
@@ -68,29 +59,20 @@ impl Rule for ImageMissingDimensionsRule {
                     continue;
                 };
 
-                diagnostics.push(Diagnostic {
-                    rule: self.id().into(),
-                    severity: Severity::Warning,
-                    path: Some(entry.file.relative_path.clone()),
-                    line: image.line,
-                    message: format!(
+                diagnostics.push(entry.diagnostic(
+                    self.id(),
+                    Severity::Warning,
+                    image.line,
+                    image.span,
+                    format!(
                         "`<{}>` with a string `src` (\"{src}\") cannot infer dimensions; \
                          add explicit `width`/`height` (or `inferSize` for remote images).",
                         image.component
                     ),
-                    help: Some(
-                        "astro:assets only infers dimensions for imported assets. For \
-                         `public/` paths or remote URLs, set `width` and `height`, or use \
-                         `inferSize` on remote images."
-                            .into(),
-                    ),
-                    fingerprint: fingerprint::compute(
-                        self.id(),
-                        &entry.file.relative_path,
-                        entry.source,
-                        image.span,
-                    ),
-                });
+                    "astro:assets only infers dimensions for imported assets. For \
+                     `public/` paths or remote URLs, set `width` and `height`, or use \
+                     `inferSize` on remote images.",
+                ));
             }
         }
 
@@ -116,24 +98,15 @@ impl Rule for ImageMissingAltTextRule {
                     continue;
                 }
 
-                diagnostics.push(Diagnostic {
-                    rule: self.id().into(),
-                    severity: Severity::Warning,
-                    path: Some(entry.file.relative_path.clone()),
-                    line: image.line,
-                    message: "`<img>` is missing non-empty alt text.".into(),
-                    help: Some(
-                        "Add descriptive `alt` text for meaningful images; decorative image \
-                         handling is not modeled yet."
-                            .into(),
-                    ),
-                    fingerprint: fingerprint::compute(
-                        self.id(),
-                        &entry.file.relative_path,
-                        entry.source,
-                        image.span,
-                    ),
-                });
+                diagnostics.push(entry.diagnostic(
+                    self.id(),
+                    Severity::Warning,
+                    image.line,
+                    image.span,
+                    "`<img>` is missing non-empty alt text.",
+                    "Add descriptive `alt` text for meaningful images; decorative image \
+                     handling is not modeled yet.",
+                ));
             }
 
             for image in &entry.facts.component_images {
@@ -143,35 +116,21 @@ impl Rule for ImageMissingAltTextRule {
                     continue;
                 }
 
-                diagnostics.push(component_image_missing_alt(self.id(), &entry, image));
+                diagnostics.push(entry.diagnostic(
+                    self.id(),
+                    Severity::Warning,
+                    image.line,
+                    image.span,
+                    format!(
+                        "`<{}>` is missing the required `alt` attribute (astro:assets fails \
+                         the build without it).",
+                        image.component
+                    ),
+                    "Add descriptive `alt` text, or `alt=\"\"` for a decorative image.",
+                ));
             }
         }
 
         diagnostics
-    }
-}
-
-fn component_image_missing_alt(
-    rule_id: &'static str,
-    entry: &crate::analysis::AnalyzedFile<'_>,
-    image: &ComponentImageFact,
-) -> Diagnostic {
-    Diagnostic {
-        rule: rule_id.into(),
-        severity: Severity::Warning,
-        path: Some(entry.file.relative_path.clone()),
-        line: image.line,
-        message: format!(
-            "`<{}>` is missing the required `alt` attribute (astro:assets fails \
-             the build without it).",
-            image.component
-        ),
-        help: Some("Add descriptive `alt` text, or `alt=\"\"` for a decorative image.".into()),
-        fingerprint: fingerprint::compute(
-            rule_id,
-            &entry.file.relative_path,
-            entry.source,
-            image.span,
-        ),
     }
 }

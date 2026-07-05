@@ -12,46 +12,55 @@ pub(crate) struct HeadingFact {
     pub(crate) line: Option<NonZeroU32>,
 }
 
-pub(super) fn extract_markdown_headings(source: &str) -> Vec<HeadingFact> {
+/// Detects headings on the masked source (so code fences can't fake them) but
+/// slices the heading text from the raw source at the same byte range —
+/// masking blanks inline-code content, and anchor slugs need the real text.
+/// The two inputs are byte-length-equal by construction.
+pub(super) fn extract_markdown_headings(masked: &str, raw: &str) -> Vec<HeadingFact> {
+    debug_assert_eq!(masked.len(), raw.len());
     let mut headings = Vec::new();
+    let mut offset = 0;
 
-    for (index, line) in source.lines().enumerate() {
-        let trimmed = line.trim_start();
+    for (index, line) in masked.split_inclusive('\n').enumerate() {
+        let line_len = line.len();
+        let line = line.trim_end_matches(['\n', '\r']);
+        let indent = line.len() - line.trim_start().len();
+        let trimmed = &line[indent..];
         let level = trimmed.chars().take_while(|ch| *ch == '#').count();
-        if !(1..=6).contains(&level) {
-            continue;
-        }
 
-        let Some(rest) = trimmed.get(level..) else {
-            continue;
-        };
-
-        if !rest.starts_with(' ') {
-            continue;
-        }
-
-        let text = rest.trim();
-        if text.is_empty() {
-            continue;
-        }
-
-        headings.push(HeadingFact {
+        let heading_at = |text: &str| HeadingFact {
             level: level as u8,
             text: text.into(),
             line: NonZeroU32::new((index + 1) as u32),
-        });
+        };
+
+        if (1..=6).contains(&level)
+            && trimmed
+                .get(level..)
+                .is_some_and(|rest| rest.starts_with(' '))
+        {
+            let raw_rest = &raw[offset + indent + level..offset + indent + trimmed.len()];
+            let text = raw_rest.trim();
+            if !text.is_empty() {
+                headings.push(heading_at(text));
+            }
+        }
+
+        offset += line_len;
     }
 
     headings
 }
 
-pub(super) fn extract_html_headings(source: &str) -> Vec<HeadingFact> {
+/// Same masked-detect / raw-slice split as [`extract_markdown_headings`].
+pub(super) fn extract_html_headings(masked: &str, raw: &str) -> Vec<HeadingFact> {
+    debug_assert_eq!(masked.len(), raw.len());
     let mut headings = Vec::new();
     let mut cursor = 0;
 
-    while let Some(offset) = source[cursor..].find("<h") {
+    while let Some(offset) = masked[cursor..].find("<h") {
         let start = cursor + offset;
-        let Some(level_char) = source[start + 2..].chars().next() else {
+        let Some(level_char) = masked[start + 2..].chars().next() else {
             break;
         };
 
@@ -66,7 +75,7 @@ pub(super) fn extract_html_headings(source: &str) -> Vec<HeadingFact> {
         }
 
         let after_level = start + 2 + level_char.len_utf8();
-        let Some(next_char) = source[after_level..].chars().next() else {
+        let Some(next_char) = masked[after_level..].chars().next() else {
             break;
         };
 
@@ -75,23 +84,23 @@ pub(super) fn extract_html_headings(source: &str) -> Vec<HeadingFact> {
             continue;
         }
 
-        let Some(open_tag_end_offset) = source[after_level..].find('>') else {
+        let Some(open_tag_end_offset) = masked[after_level..].find('>') else {
             break;
         };
         let content_start = after_level + open_tag_end_offset + 1;
         let close_tag = format!("</h{level}>");
-        let Some(close_offset) = source[content_start..].find(&close_tag) else {
+        let Some(close_offset) = masked[content_start..].find(&close_tag) else {
             cursor = content_start;
             continue;
         };
 
-        let raw_text = &source[content_start..content_start + close_offset];
+        let raw_text = &raw[content_start..content_start + close_offset];
         let text = normalize_whitespace(&strip_markup(raw_text));
         if !text.is_empty() {
             headings.push(HeadingFact {
                 level: level as u8,
                 text: text.into(),
-                line: line_number(source, start),
+                line: line_number(masked, start),
             });
         }
 

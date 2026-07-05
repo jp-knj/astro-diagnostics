@@ -1,6 +1,6 @@
 use crate::{
     analysis::{AnalysisContext, Rule, RuleKind},
-    fingerprint, Diagnostic, Severity,
+    Diagnostic, Severity,
 };
 
 pub(crate) struct UnusedLocalImportRule;
@@ -27,20 +27,14 @@ impl Rule for UnusedLocalImportRule {
                         continue;
                     }
 
-                    diagnostics.push(Diagnostic {
-                        rule: self.id().into(),
-                        severity: Severity::Warning,
-                        path: Some(entry.file.relative_path.clone()),
-                        line: import.line,
-                        message: format!("Local import `{local_name}` is never used."),
-                        help: Some("Remove the unused import or use it in the template.".into()),
-                        fingerprint: fingerprint::compute(
-                            self.id(),
-                            &entry.file.relative_path,
-                            entry.source,
-                            import.span,
-                        ),
-                    });
+                    diagnostics.push(entry.diagnostic(
+                        self.id(),
+                        Severity::Warning,
+                        import.line,
+                        import.span,
+                        format!("Local import `{local_name}` is never used."),
+                        "Remove the unused import or use it in the template.",
+                    ));
                 }
             }
         }

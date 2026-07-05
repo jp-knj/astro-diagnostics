@@ -3,7 +3,6 @@ use std::{collections::BTreeSet, num::NonZeroU32};
 use crate::{
     analysis::{AnalysisContext, Rule, RuleKind},
     astro::ClientDirective,
-    fingerprint,
     span::Span,
     Diagnostic, Severity,
 };
@@ -53,26 +52,17 @@ impl Rule for IslandWithoutClientDirectiveRule {
                     continue;
                 }
 
-                diagnostics.push(Diagnostic {
-                    rule: self.id().into(),
-                    severity: Severity::Error,
-                    path: Some(entry.file.relative_path.clone()),
-                    line: island.line,
-                    message: format!(
+                diagnostics.push(entry.diagnostic(
+                    self.id(),
+                    Severity::Error,
+                    island.line,
+                    island.span,
+                    format!(
                         "Imported island `{}` is used without a `client:*` directive.",
                         island.component_name
                     ),
-                    help: Some(
-                        "Add a `client:*` directive such as `client:load` or `client:visible`."
-                            .into(),
-                    ),
-                    fingerprint: fingerprint::compute(
-                        self.id(),
-                        &entry.file.relative_path,
-                        entry.source,
-                        island.span,
-                    ),
-                });
+                    "Add a `client:*` directive such as `client:load` or `client:visible`.",
+                ));
             }
         }
 
@@ -106,28 +96,19 @@ impl Rule for TooManyHydratedIslandsRule {
                 continue;
             };
 
-            diagnostics.push(Diagnostic {
-                rule: self.id().into(),
+            diagnostics.push(entry.diagnostic(
+                self.id(),
                 severity,
-                path: Some(entry.file.relative_path.clone()),
-                line: NonZeroU32::new(1),
-                message: format!(
+                NonZeroU32::new(1),
+                Span::empty(0),
+                format!(
                     "Page hydrates {hydrated} islands (threshold: {threshold}). Each \
                      `client:*` component ships its own JS bundle and runs on page load."
                 ),
-                help: Some(
-                    "Reduce hydration by consolidating islands, switching \
-                     non-critical ones to `client:idle` / `client:visible`, \
-                     or extracting static parts to SSR-only Astro components."
-                        .into(),
-                ),
-                fingerprint: fingerprint::compute(
-                    self.id(),
-                    &entry.file.relative_path,
-                    entry.source,
-                    Span::empty(0),
-                ),
-            });
+                "Reduce hydration by consolidating islands, switching \
+                 non-critical ones to `client:idle` / `client:visible`, \
+                 or extracting static parts to SSR-only Astro components.",
+            ));
         }
 
         diagnostics
@@ -165,28 +146,19 @@ impl Rule for ClientLoadOveruseRule {
                 continue;
             };
 
-            diagnostics.push(Diagnostic {
-                rule: self.id().into(),
+            diagnostics.push(entry.diagnostic(
+                self.id(),
                 severity,
-                path: Some(entry.file.relative_path.clone()),
-                line: NonZeroU32::new(1),
-                message: format!(
+                NonZeroU32::new(1),
+                Span::empty(0),
+                format!(
                     "Page uses `client:load` on {count} components (threshold: {threshold}). \
                      `client:load` hydrates immediately on page load and blocks the main thread."
                 ),
-                help: Some(
-                    "Switch non-critical components to `client:idle` (defers until \
-                     the browser is idle) or `client:visible` (defers until the \
-                     component scrolls into view)."
-                        .into(),
-                ),
-                fingerprint: fingerprint::compute(
-                    self.id(),
-                    &entry.file.relative_path,
-                    entry.source,
-                    Span::empty(0),
-                ),
-            });
+                "Switch non-critical components to `client:idle` (defers until \
+                 the browser is idle) or `client:visible` (defers until the \
+                 component scrolls into view).",
+            ));
         }
 
         diagnostics

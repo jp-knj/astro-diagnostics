@@ -3,7 +3,6 @@ use std::num::NonZeroU32;
 use crate::{
     analysis::{AnalysisContext, Rule, RuleKind},
     astro::HeadingFact,
-    fingerprint,
     span::Span,
     Diagnostic, Severity,
 };
@@ -25,23 +24,14 @@ impl Rule for HeadingLevelSkippedRule {
                 continue;
             };
 
-            diagnostics.push(Diagnostic {
-                rule: self.id().into(),
-                severity: Severity::Warning,
-                path: Some(entry.file.relative_path.clone()),
+            diagnostics.push(entry.diagnostic(
+                self.id(),
+                Severity::Warning,
                 line,
-                message: format!("Heading level skips from h{prev} to h{curr}."),
-                help: Some(
-                    "Use consecutive heading levels so screen readers can follow the hierarchy."
-                        .into(),
-                ),
-                fingerprint: fingerprint::compute(
-                    self.id(),
-                    &entry.file.relative_path,
-                    entry.source,
-                    Span::empty(0),
-                ),
-            });
+                Span::empty(0),
+                format!("Heading level skips from h{prev} to h{curr}."),
+                "Use consecutive heading levels so screen readers can follow the hierarchy.",
+            ));
         }
 
         diagnostics
