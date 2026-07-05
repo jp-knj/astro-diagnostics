@@ -15,7 +15,6 @@ use std::{
 use crate::{
     analysis::{AnalysisContext, Rule, RuleKind},
     astro::tree,
-    fingerprint,
     repo::WorkspaceFileKind,
     span::Span,
     Diagnostic, Severity,
@@ -74,26 +73,17 @@ impl Rule for UnusedComponentPropRule {
                 if usage.names.contains(&prop.name) {
                     continue;
                 }
-                diagnostics.push(Diagnostic {
-                    rule: self.id().into(),
-                    severity: Severity::Warning,
-                    path: Some(entry.file.relative_path.clone()),
-                    line: prop.line,
-                    message: format!(
+                diagnostics.push(entry.diagnostic(
+                    self.id(),
+                    Severity::Warning,
+                    prop.line,
+                    Span::empty(0),
+                    format!(
                         "Prop `{}` is declared but never passed by any of its {} call site(s) (dead prop).",
                         prop.name, usage.call_sites
                     ),
-                    help: Some(
-                        "Remove the unused prop from the component, or pass it where intended."
-                            .into(),
-                    ),
-                    fingerprint: fingerprint::compute(
-                        self.id(),
-                        &entry.file.relative_path,
-                        entry.source,
-                        Span::empty(0),
-                    ),
-                });
+                    "Remove the unused prop from the component, or pass it where intended.",
+                ));
             }
         }
 

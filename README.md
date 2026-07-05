@@ -2,14 +2,15 @@
 
 Astro-specific site checks and PR regression reports.
 
-astro-diagnostics checks Astro workspaces (`.astro`, `.md`, `.mdx`) for issues
-that are awkward to catch with a general-purpose linter:
+astro-diagnostics checks Astro workspaces (`.astro`, `.md`, `.mdx`) for
+issues that general-purpose linters often miss:
 
 - 🏝️ missing `client:*` directives
-- 🖼️ `astro:assets` image mistakes
-- 🔗 broken docs links and frontmatter problems
-- 🧱 heading jumps
-- 🧹 unused local component wiring
+- 🖼️ `astro:assets` image issues
+- 🔗 broken documentation links
+- 📝 invalid or incomplete frontmatter
+- 🧱 skipped heading levels
+- 🧹 unused local component imports
 
 It can also compare diagnostics between two checkouts. That lets CI fail on
 new or worsened issues without blocking a PR because of older problems already
@@ -19,25 +20,18 @@ It deliberately does not lint JavaScript, format code, or serve an LSP:
 other tools already cover those jobs. This CLI focuses on cross-file,
 Astro-aware checks and PR diffing.
 
-## ✨ Why use astro-diagnostics?
+## 🧩 How it fits with other tools
 
-Use it with your existing tools, not instead of them:
+astro-diagnostics runs alongside your existing tools rather than replacing
+them:
 
 - 🧪 `astro check` handles Astro and type errors
 - 🧹 ESLint / Biome handle JS, TS, JSX, and formatting
 - 📝 markdownlint / remark-lint handle Markdown style
-- 🔗 Link checkers find broken links
+- 🔗 link checkers find broken links
 - 🔌 Astro plugins extend the build pipeline
 
-astro-diagnostics covers the Astro-specific gaps:
-
-- 🏝️ island hydration and `client:*` usage
-- 🖼️ `astro:assets` image issues
-- 🔎 workspace-wide checks across `.astro`, `.md`, and `.mdx`
-- 🚦 PR checks that fail only on new or worsened issues
-- 📊 JSON / HTML reports for CI
-
-A typical CI setup can run:
+It covers what those leave out. A typical CI setup runs them together:
 
 ```sh
 astro check
@@ -77,6 +71,7 @@ only **new or worsened** ones), `2` invocation error.
 | `image-missing-alt-text` | `<img>` / astro:assets `<Image>` without alt text |
 | `broken-relative-link` | Relative doc link to a nonexistent page |
 | `broken-absolute-link` | Absolute link matching no page route (only on fully enumerable sites) |
+| `broken-link-fragment` | Link `#fragment` matching no heading slug or anchor id in the target page |
 | `frontmatter-missing-title` | Content page without a `title` |
 | `duplicate-frontmatter-title` | Sibling pages sharing a `title` |
 | `oversized-frontmatter` | Frontmatter grown past the size budget |

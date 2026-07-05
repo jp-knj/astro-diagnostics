@@ -1,8 +1,7 @@
 use std::{collections::BTreeMap, num::NonZeroU32, path::Path};
 
 use crate::{
-    analysis::{is_content_markdown_file, AnalysisContext, Rule, RuleKind},
-    fingerprint,
+    analysis::{AnalysisContext, Rule, RuleKind},
     span::Span,
     Diagnostic, Severity,
 };
@@ -25,10 +24,7 @@ impl Rule for FrontmatterMissingTitleRule {
     fn run(&self, context: &AnalysisContext<'_>) -> Vec<Diagnostic> {
         let mut diagnostics = Vec::new();
 
-        for entry in context.analyzed_files() {
-            if !is_content_markdown_file(entry.file) {
-                continue;
-            }
+        for entry in context.content_markdown_files() {
             // Nothing was extracted from an unreadable file, so a missing
             // title proves nothing.
             if entry.facts.is_unreadable() {
@@ -45,20 +41,14 @@ impl Rule for FrontmatterMissingTitleRule {
                 continue;
             }
 
-            diagnostics.push(Diagnostic {
-                rule: self.id().into(),
-                severity: Severity::Warning,
-                path: Some(entry.file.relative_path.clone()),
-                line: NonZeroU32::new(1),
-                message: "Missing `title` in frontmatter.".into(),
-                help: Some("Add `title: \"…\"` to the page frontmatter.".into()),
-                fingerprint: fingerprint::compute(
-                    self.id(),
-                    &entry.file.relative_path,
-                    entry.source,
-                    Span::empty(0),
-                ),
-            });
+            diagnostics.push(entry.diagnostic(
+                self.id(),
+                Severity::Warning,
+                NonZeroU32::new(1),
+                Span::empty(0),
+                "Missing `title` in frontmatter.",
+                "Add `title: \"…\"` to the page frontmatter.",
+            ));
         }
 
         diagnostics
@@ -78,10 +68,7 @@ impl Rule for DuplicateFrontmatterTitleRule {
         // must not be flagged.
         let mut by_dir_title: BTreeMap<(&Path, &str), Vec<_>> = BTreeMap::new();
 
-        for entry in context.analyzed_files() {
-            if !is_content_markdown_file(entry.file) {
-                continue;
-            }
+        for entry in context.content_markdown_files() {
             let Some(title) = entry.facts.frontmatter.get("title") else {
                 continue;
             };
@@ -104,20 +91,14 @@ impl Rule for DuplicateFrontmatterTitleRule {
             }
             let count = entries.len();
             for entry in entries {
-                diagnostics.push(Diagnostic {
-                    rule: self.id().into(),
-                    severity: Severity::Warning,
-                    path: Some(entry.file.relative_path.clone()),
-                    line: NonZeroU32::new(1),
-                    message: format!("Title \"{title}\" is duplicated across {count} pages."),
-                    help: Some("Give each page a unique `title` for SEO and navigation.".into()),
-                    fingerprint: fingerprint::compute(
-                        self.id(),
-                        &entry.file.relative_path,
-                        entry.source,
-                        Span::empty(0),
-                    ),
-                });
+                diagnostics.push(entry.diagnostic(
+                    self.id(),
+                    Severity::Warning,
+                    NonZeroU32::new(1),
+                    Span::empty(0),
+                    format!("Title \"{title}\" is duplicated across {count} pages."),
+                    "Give each page a unique `title` for SEO and navigation.",
+                ));
             }
         }
 
@@ -134,35 +115,20 @@ impl Rule for OversizedFrontmatterRule {
         let mut diagnostics = Vec::new();
         let max_lines = context.thresholds().frontmatter_max_lines;
 
-        for entry in context.analyzed_files() {
-            if !is_content_markdown_file(entry.file) {
-                continue;
-            }
-
+        for entry in context.content_markdown_files() {
             let count = entry.facts.frontmatter_non_empty_lines;
             if count <= max_lines {
                 continue;
             }
 
-            diagnostics.push(Diagnostic {
-                rule: self.id().into(),
-                severity: Severity::Warning,
-                path: Some(entry.file.relative_path.clone()),
-                line: NonZeroU32::new(1),
-                message: format!(
-                    "Frontmatter has {count} non-empty lines (threshold: {max_lines})."
-                ),
-                help: Some(
-                    "Move long prose or repeated structured data out of frontmatter when possible."
-                        .into(),
-                ),
-                fingerprint: fingerprint::compute(
-                    self.id(),
-                    &entry.file.relative_path,
-                    entry.source,
-                    Span::empty(0),
-                ),
-            });
+            diagnostics.push(entry.diagnostic(
+                self.id(),
+                Severity::Warning,
+                NonZeroU32::new(1),
+                Span::empty(0),
+                format!("Frontmatter has {count} non-empty lines (threshold: {max_lines})."),
+                "Move long prose or repeated structured data out of frontmatter when possible.",
+            ));
         }
 
         diagnostics

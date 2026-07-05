@@ -1,5 +1,6 @@
 //! Astro and Markdown fact extraction.
 
+mod anchors;
 mod facts;
 mod frontmatter;
 mod headings;
@@ -23,9 +24,10 @@ use crate::{
     Error,
 };
 
+pub(crate) use anchors::{percent_decode, AnchorSet, AnchorVerdict};
 pub(crate) use facts::{collect_facts, Facts, FactsStore};
 pub(crate) use headings::HeadingFact;
-pub(crate) use images::{ComponentImageFact, ComponentImageSrc};
+pub(crate) use images::ComponentImageSrc;
 pub(crate) use islands::ClientDirective;
 pub(crate) use links::{LinkFact, LinkTarget};
 pub(crate) use props::PropDeclarations;
@@ -97,8 +99,8 @@ fn parse_astro_file(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
     // source-absolute (the frontmatter region is blanked).
     let masked = splice_masked_body(source, &body_masked);
 
-    let mut headings = extract_markdown_headings(&masked);
-    headings.extend(extract_html_headings(&masked));
+    let mut headings = extract_markdown_headings(&masked, source);
+    headings.extend(extract_html_headings(&masked, source));
 
     let (tree, tree_warnings) = tree::parse_template(&masked);
     parse_warnings.extend(tree_warnings);
@@ -160,7 +162,7 @@ fn parse_markdown_file(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
         frontmatter: parsed.frontmatter,
         frontmatter_non_empty_lines: parsed.frontmatter_non_empty_lines,
         imports: Vec::new(),
-        headings: extract_markdown_headings(&masked),
+        headings: extract_markdown_headings(&masked, source),
         islands: Vec::new(),
         links: extract_markdown_links(&masked, 0),
         images: extract_image_tags(&masked, 0),
@@ -178,8 +180,8 @@ fn parse_mdx_file(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
     let body_masked = mask_fenced_code_blocks(parsed.body);
     let masked = splice_masked_body(source, &body_masked);
 
-    let mut headings = extract_markdown_headings(&masked);
-    headings.extend(extract_html_headings(&masked));
+    let mut headings = extract_markdown_headings(&masked, source);
+    headings.extend(extract_html_headings(&masked, source));
 
     let mut parse_warnings = parsed.parse_warnings;
     let (tree, tree_warnings) = tree::parse_template(&masked);

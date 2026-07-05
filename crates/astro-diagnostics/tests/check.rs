@@ -187,6 +187,44 @@ fn too_many_hydrated_islands_fires_at_warn_and_error_thresholds() {
     );
 }
 
+#[test]
+fn broken_link_fragment_reports_missing_anchors_only() {
+    let report = astro_diagnostics::check(&CheckRequest {
+        root: fixture_root("anchors-app"),
+        options: options(RuleFilter::Only(vec![RuleId::new("broken-link-fragment")])),
+    })
+    .expect("workspace should check");
+
+    let messages: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect();
+
+    // Resolved anchors (duplicate counters, {#custom-id}, inline-code heading,
+    // explicit HTML id), a case-only mismatch, and a recovered-parse target
+    // must all stay silent; only the two truly missing fragments fire.
+    assert_eq!(
+        report.diagnostics.len(),
+        2,
+        "expected exactly the two broken fragments, got: {messages:?}",
+    );
+    assert!(messages.iter().any(|m| m.contains("#missing-section")));
+    assert!(messages.iter().any(|m| m.contains("#nowhere")));
+    for diagnostic in &report.diagnostics {
+        assert_eq!(diagnostic.rule.as_str(), "broken-link-fragment");
+        assert_eq!(diagnostic.severity, Severity::Warning);
+        assert!(
+            diagnostic
+                .path
+                .as_ref()
+                .is_some_and(|p| p.ends_with("index.md")),
+            "diagnostics should belong to index.md, got: {:?}",
+            diagnostic.path
+        );
+    }
+}
+
 fn fixture_root(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures")

@@ -31,7 +31,7 @@ astro-diagnostics-cli (clap, exit codes, astro-diagnostics.toml merge)
        astro:     fact extraction — per-file Facts (imports, headings, islands,
                   links, images, component_images, props, tree, parse_warnings)
        analysis:  AnalysisContext (path/alias resolution, thresholds,
-                  route index, suppression, interactivity memo) + 14 rules
+                  route index, suppression, interactivity memo) + 15 rules
        diff:      fingerprint-indexed comparison of two CheckReports
        report:    text / JSON (schema v1, stable) / HTML renderers
        config:    astro-diagnostics.toml (fail-on, disabled-rules, thresholds)
@@ -107,6 +107,26 @@ gate and the rule stays silent (those features create or reshape routes
 invisibly). This is deliberately narrow; on typical Starlight sites the rule
 never fires, which is the sound behaviour.
 
+### Anchor slugs and link fragments
+
+`broken-link-fragment` verifies a link's `#fragment` against the target markdown
+page's anchor set (`astro/anchors.rs`), built once per target and cached across
+the source files that link into it. The set collects heading slugs using
+github-slugger semantics (Astro's default `rehypeHeadingIds`) with `-1`/`-2`
+duplicate counters, `{#custom-id}` suffixes (which replace the auto-slug), and
+explicit `id=`/`name=` attributes scraped from raw HTML. Slug reconstruction
+keeps non-ASCII characters unless they fall in punctuation/symbol/emoji Unicode
+blocks — Rust's `is_alphanumeric()` drops combining marks that github-slugger
+keeps (Devanagari viramas/matras, Arabic diacritics), which false-positived
+every Hindi anchor on withastro/docs.
+
+The rule is sound-first (Warning severity): it stays silent on a case-only
+mismatch, duplicate-counter ambiguity beyond the headings seen, any heading
+whose rendered text can't be confidently slugged (embedded links, HTML/JSX, or
+entities), a target the parser had to recover, and non-markdown targets
+(`.astro` headings get no generated ids). A missing path is
+`broken-relative-link`'s finding, not this rule's.
+
 ### Suppression
 
 Two layers, both display-level post-filters (rules still analyze the full
@@ -131,7 +151,8 @@ sequential (cheap relative to extraction). Measured on cloudflare-docs
 When the analysis cannot *prove* a diagnostic, it stays silent. Concrete
 bails: root-absolute links (build-time routing is invisible statically),
 interpolated link targets, spread attributes, unresolvable/bare import
-specifiers, `interface Props extends …`, rest props, `inferSize` images.
+specifiers, `interface Props extends …`, rest props, `inferSize` images,
+link fragments whose target heading can't be confidently slugged.
 False negatives are acceptable; false positives erode trust in a CI gate.
 
 ## Known gaps (accepted for now)
