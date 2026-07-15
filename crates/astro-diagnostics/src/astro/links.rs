@@ -200,11 +200,29 @@ fn expect_optional_title_then_paren(rest: &str, mut i: usize) -> Option<usize> {
 
 pub(super) fn extract_attribute_links(nodes: &[tree::Node], source: &str) -> Vec<LinkFact> {
     let mut links = Vec::new();
-    collect_link_attributes(nodes, source, &mut links);
+    collect_link_attributes(nodes, source, &mut links, is_source_link_attribute_name);
     links
 }
 
-fn collect_link_attributes(nodes: &[tree::Node], source: &str, links: &mut Vec<LinkFact>) {
+/// Extracts concrete URL-bearing attributes from rendered HTML. Unlike source
+/// extraction this includes resource URLs (`src`, `poster`) and form actions:
+/// once Astro has rendered the page these are all plain internal links whose
+/// targets can be checked against the build output.
+pub(super) fn extract_rendered_attribute_links(
+    nodes: &[tree::Node],
+    source: &str,
+) -> Vec<LinkFact> {
+    let mut links = Vec::new();
+    collect_link_attributes(nodes, source, &mut links, is_rendered_link_attribute_name);
+    links
+}
+
+fn collect_link_attributes(
+    nodes: &[tree::Node],
+    source: &str,
+    links: &mut Vec<LinkFact>,
+    is_link_attribute: fn(&str) -> bool,
+) {
     for node in nodes {
         let tree::Node::Element(element) = node else {
             continue;
@@ -214,7 +232,7 @@ fn collect_link_attributes(nodes: &[tree::Node], source: &str, links: &mut Vec<L
             let tree::AttributeOrSpread::Attribute(attr) = attr else {
                 continue;
             };
-            if !is_link_attribute_name(attr.name.as_ref()) {
+            if !is_link_attribute(attr.name.as_ref()) {
                 continue;
             }
             let tree::AttrValue::StringLit { content, .. } = &attr.value else {
@@ -232,12 +250,18 @@ fn collect_link_attributes(nodes: &[tree::Node], source: &str, links: &mut Vec<L
             });
         }
 
-        collect_link_attributes(&element.children, source, links);
+        collect_link_attributes(&element.children, source, links, is_link_attribute);
     }
 }
 
-fn is_link_attribute_name(name: &str) -> bool {
+fn is_source_link_attribute_name(name: &str) -> bool {
     matches!(name, "href" | "link")
+}
+
+fn is_rendered_link_attribute_name(name: &str) -> bool {
+    ["href", "src", "poster", "action", "formaction"]
+        .iter()
+        .any(|candidate| name.eq_ignore_ascii_case(candidate))
 }
 
 #[cfg(test)]

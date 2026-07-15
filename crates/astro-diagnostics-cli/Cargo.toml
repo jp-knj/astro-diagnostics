@@ -1,14 +1,20 @@
 [package]
 name = "astro-diagnostics-cli"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2021"
+description = "Command-line interface for Astro-specific site diagnostics and PR regression reports"
+license = "MIT"
+repository = "https://github.com/jp-knj/astro-diagnostics"
+readme = "README.md"
+keywords = ["astro", "diagnostics", "ci", "markdown"]
+categories = ["command-line-utilities", "development-tools", "web-programming"]
 
 [[bin]]
 name = "astro-diagnostics"
 path = "src/main.rs"
 
 [dependencies]
-astro-diagnostics = { path = "../astro-diagnostics" }
+astro-diagnostics = { path = "../astro-diagnostics", version = "0.0.2" }
 clap = { version = "4", features = ["derive"] }
 
 [dev-dependencies]

@@ -1,7 +1,13 @@
 [package]
 name = "astro-diagnostics"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2021"
+description = "Astro-specific site diagnostics and PR regression reports"
+license = "MIT"
+repository = "https://github.com/jp-knj/astro-diagnostics"
+readme = "README.md"
+keywords = ["astro", "diagnostics", "ci", "markdown"]
+categories = ["development-tools", "web-programming"]
 
 [dependencies]
 blake3 = "1.5"

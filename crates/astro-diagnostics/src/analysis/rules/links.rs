@@ -12,10 +12,12 @@ use crate::{
 pub(crate) struct BrokenRelativeLinkRule;
 pub(crate) struct BrokenAbsoluteLinkRule;
 pub(crate) struct BrokenLinkFragmentRule;
+pub(crate) struct BrokenBuiltLinkRule;
 
 pub(crate) static BROKEN_RELATIVE_LINK_RULE: BrokenRelativeLinkRule = BrokenRelativeLinkRule;
 pub(crate) static BROKEN_ABSOLUTE_LINK_RULE: BrokenAbsoluteLinkRule = BrokenAbsoluteLinkRule;
 pub(crate) static BROKEN_LINK_FRAGMENT_RULE: BrokenLinkFragmentRule = BrokenLinkFragmentRule;
+pub(crate) static BROKEN_BUILT_LINK_RULE: BrokenBuiltLinkRule = BrokenBuiltLinkRule;
 
 impl Rule for BrokenRelativeLinkRule {
     fn kind(&self) -> RuleKind {
@@ -141,6 +143,26 @@ impl Rule for BrokenLinkFragmentRule {
         }
 
         diagnostics
+    }
+}
+
+impl Rule for BrokenBuiltLinkRule {
+    fn kind(&self) -> RuleKind {
+        RuleKind::BrokenBuiltLink
+    }
+
+    fn run(&self, context: &AnalysisContext<'_>) -> Vec<Diagnostic> {
+        context
+            .built_sites()
+            .iter()
+            .flat_map(|site| site.diagnostics(self.id()))
+            .filter(|diagnostic| {
+                diagnostic
+                    .path
+                    .as_deref()
+                    .is_none_or(|path| context.path_is_included(path))
+            })
+            .collect()
     }
 }
 

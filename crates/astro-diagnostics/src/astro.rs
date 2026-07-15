@@ -17,7 +17,11 @@ mod suppress;
 pub(crate) mod tree;
 mod warning;
 
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
 use crate::{
     repo::{App, WorkspaceFile, WorkspaceFileKind},
@@ -38,13 +42,52 @@ use headings::{extract_html_headings, extract_markdown_headings};
 use images::{extract_component_images, extract_image_tags};
 use imports::{extract_imports, ImportFact};
 use islands::extract_islands_from_tree;
-use links::{extract_attribute_links, extract_markdown_links};
+use links::{extract_attribute_links, extract_markdown_links, extract_rendered_attribute_links};
 use masking::{mask_fenced_code_blocks, splice_masked_body};
 use props::extract_prop_declarations;
 use slug::derive_slug;
 use suppress::extract_suppressions;
 
 use crate::span::Span;
+
+pub(crate) struct RenderedHtmlFacts {
+    pub(crate) links: Vec<LinkFact>,
+    pub(crate) ids: BTreeSet<Box<str>>,
+}
+
+/// Parses final HTML emitted by Astro. This deliberately uses the same
+/// recovery-capable tree as source analysis, but collects only facts that are
+/// meaningful after rendering: concrete URL attributes and element IDs.
+pub(crate) fn parse_rendered_html(source: &str) -> RenderedHtmlFacts {
+    let (tree, _) = tree::parse_template(source);
+    let links = extract_rendered_attribute_links(&tree, source);
+    let mut ids = BTreeSet::new();
+    collect_rendered_ids(&tree, &mut ids);
+    RenderedHtmlFacts { links, ids }
+}
+
+fn collect_rendered_ids(nodes: &[tree::Node], ids: &mut BTreeSet<Box<str>>) {
+    for node in nodes {
+        let tree::Node::Element(element) = node else {
+            continue;
+        };
+        for attribute in &element.attributes {
+            let tree::AttributeOrSpread::Attribute(attribute) = attribute else {
+                continue;
+            };
+            if !attribute.name.eq_ignore_ascii_case("id") {
+                continue;
+            }
+            let tree::AttrValue::StringLit { content, .. } = &attribute.value else {
+                continue;
+            };
+            if !content.is_empty() {
+                ids.insert(content.clone());
+            }
+        }
+        collect_rendered_ids(&element.children, ids);
+    }
+}
 
 fn collect_file_facts(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
     match file.kind {

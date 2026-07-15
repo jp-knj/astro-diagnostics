@@ -79,6 +79,8 @@ declare_rule_kinds! {
         "Link fragment (`#…`) does not match any heading slug or explicit \
          anchor id in the target markdown page. Only reported when every \
          heading in the target could be confidently slugged.";
+    BrokenBuiltLink => "broken-built-link",
+        "Rendered internal link does not match a page, asset, or fragment in fresh Astro build output.";
     ParseRecoveryWarning => "parse-warning",
         "The parser recovered from malformed syntax (unclosed element, stray \
          closing tag, or invalid frontmatter); analysis of this file may be \
@@ -108,6 +110,7 @@ fn rule_instance(kind: RuleKind) -> &'static dyn Rule {
         RuleKind::UnusedComponentProp => &rules::UNUSED_COMPONENT_PROP_RULE,
         RuleKind::BrokenAbsoluteLink => &rules::BROKEN_ABSOLUTE_LINK_RULE,
         RuleKind::BrokenLinkFragment => &rules::BROKEN_LINK_FRAGMENT_RULE,
+        RuleKind::BrokenBuiltLink => &rules::BROKEN_BUILT_LINK_RULE,
         RuleKind::ParseRecoveryWarning => &rules::PARSE_RECOVERY_WARNING_RULE,
     }
 }

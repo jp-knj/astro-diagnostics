@@ -12,6 +12,7 @@ use glob::Pattern;
 
 use crate::{
     astro::{Facts, FactsStore},
+    built_site::BuiltSiteCheck,
     config::Thresholds,
     fingerprint,
     repo::{App, Workspace, WorkspaceFile, WorkspaceFileKind},
@@ -21,9 +22,10 @@ use crate::{
 
 use super::{
     paths::{is_content_markdown_file, posix_path},
-    registry::known_rule_kind,
+    registry::{known_rule_kind, selected_rules},
     resolve::{collect_import_aliases, ImportAlias},
     routes::{build_route_indexes, RouteIndex},
+    RuleKind,
 };
 
 pub(crate) struct AnalysisContext<'a> {
@@ -42,6 +44,9 @@ pub(crate) struct AnalysisContext<'a> {
     overrides: Vec<CompiledOverride>,
     /// Per-app statically-known routes, keyed by the app's relative root.
     pub(super) route_indexes: Vec<(PathBuf, RouteIndex)>,
+    /// Fresh `dist/` output discovered for each app. Rendered-link validation
+    /// is automatic and stays silent when no build output exists.
+    built_sites: Vec<BuiltSiteCheck>,
     /// Shared per-run memo of "is this JSX/TSX component interactive?"
     /// (biome-parses the component source once per workspace, not per rule).
     pub(super) interactivity: Mutex<BTreeMap<PathBuf, bool>>,
@@ -98,6 +103,21 @@ pub(crate) fn build_context<'a>(
     let import_aliases = collect_import_aliases(workspace);
     let overrides = compile_overrides(&options.overrides)?;
     let route_indexes = build_route_indexes(workspace);
+    let built_sites = if selected_rules(&options.rules)?
+        .iter()
+        .any(|rule| rule.kind() == RuleKind::BrokenBuiltLink)
+    {
+        workspace
+            .apps
+            .iter()
+            .map(|app| BuiltSiteCheck::discover(workspace, app))
+            .collect::<Result<Vec<_>, Error>>()?
+            .into_iter()
+            .flatten()
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     Ok(AnalysisContext {
         workspace,
@@ -110,6 +130,7 @@ pub(crate) fn build_context<'a>(
         thresholds: options.thresholds,
         overrides,
         route_indexes,
+        built_sites,
         interactivity: Mutex::new(BTreeMap::new()),
     })
 }
@@ -249,6 +270,14 @@ impl<'a> AnalysisContext<'a> {
 
     pub(crate) fn thresholds(&self) -> &Thresholds {
         &self.thresholds
+    }
+
+    pub(crate) fn built_sites(&self) -> &[BuiltSiteCheck] {
+        &self.built_sites
+    }
+
+    pub(crate) fn path_is_included(&self, path: &Path) -> bool {
+        self.is_included(path)
     }
 
     /// Whether a diagnostic is silenced by an `[[overrides]]` entry or an

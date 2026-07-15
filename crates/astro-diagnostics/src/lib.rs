@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) mod analysis;
 pub(crate) mod astro;
+pub(crate) mod built_site;
 pub mod config;
 pub(crate) mod diff;
 pub mod fingerprint;

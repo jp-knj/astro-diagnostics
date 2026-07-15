@@ -2,7 +2,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::Value;
@@ -1369,6 +1369,128 @@ fn astro_diagnostics_toml_thresholds_override_rule_defaults() {
         "two client:load islands must exceed the configured threshold of 1: {json:#?}"
     );
     assert_eq!(diagnostics[0]["severity"], "warning");
+}
+
+#[test]
+fn check_automatically_validates_links_in_fresh_build_output() {
+    let repo = AstroRepo::new("built-link-validation");
+    repo.file("astro.config.mjs", "export default { base: '/docs' };\n");
+    repo.file("src/pages/index.astro", "---\n---\n<h1>Home</h1>\n");
+
+    // Build files are intentionally written after source files: automatic
+    // rendered-link validation only trusts fresh output.
+    repo.file(
+        "dist/index.html",
+        "<!doctype html>\n<a href=\"/docs/guides/\">Guide</a>\n<a href=\"/docs/missing/\">Missing</a>\n<a href=\"/docs/guides/#overview\">Overview</a>\n<a href=\"/docs/guides/#unknown\">Unknown section</a>\n<a href=\"https://example.com/\">External</a>\n<img src=\"/docs/assets/good.png\" alt=\"\">\n<img src=\"/docs/assets/missing.png\" alt=\"\">\n",
+    );
+    repo.file(
+        "dist/guides/index.html",
+        "<!doctype html><h1 id=\"overview\">Overview</h1>",
+    );
+    repo.file("dist/assets/good.png", "png");
+
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .arg("--rule")
+        .arg("broken-built-link")
+        .arg("--json")
+        .arg("-")
+        .run();
+
+    assert_exit(&output, 1);
+    let json = stdout_json(&output);
+    let diagnostics = diagnostics_for_rule(&json, "broken-built-link");
+    assert_eq!(diagnostics.len(), 3, "{json:#?}");
+    assert!(diagnostics
+        .iter()
+        .all(|diagnostic| diagnostic["path"] == "dist/index.html"));
+    let messages = diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic["message"].as_str().unwrap_or_default())
+        .collect::<Vec<_>>();
+    assert!(messages.iter().any(|message| message.contains("/missing")));
+    assert!(messages.iter().any(|message| message.contains("#unknown")));
+    assert!(messages
+        .iter()
+        .any(|message| message.contains("assets/missing.png")));
+}
+
+#[test]
+fn check_ignores_placeholder_anchor_links_in_build_output() {
+    let repo = AstroRepo::new("placeholder-anchor-built-link");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file("src/pages/index.astro", "---\n---\n<h1>Home</h1>\n");
+
+    // `#_` and bare `#` are idiomatic no-op placeholders (interactive/demo
+    // components emit them); only the genuinely missing `#missing` fragment
+    // should be reported.
+    repo.file(
+        "dist/index.html",
+        "<!doctype html>\n<a href=\"#_\">Placeholder</a>\n<a href=\"#\">Top</a>\n<a href=\"#missing\">Broken</a>\n",
+    );
+
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .arg("--rule")
+        .arg("broken-built-link")
+        .arg("--json")
+        .arg("-")
+        .run();
+
+    assert_exit(&output, 1);
+    let json = stdout_json(&output);
+    let diagnostics = diagnostics_for_rule(&json, "broken-built-link");
+    assert_eq!(diagnostics.len(), 1, "{json:#?}");
+    let message = diagnostics[0]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("#missing"), "{message}");
+    assert!(
+        !diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("`#_`")),
+        "placeholder `#_` must not be reported: {json:#?}"
+    );
+}
+
+#[test]
+fn check_does_not_trust_stale_build_output() {
+    let repo = AstroRepo::new("stale-built-link-validation");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file("src/pages/index.astro", "---\n---\n<h1>Home</h1>\n");
+    repo.file(
+        "dist/index.html",
+        "<!doctype html><a href=\"/missing/\">Old link</a>",
+    );
+
+    // Make the write ordering observable on the test filesystem.
+    std::thread::sleep(Duration::from_millis(20));
+    repo.file(
+        "src/pages/index.astro",
+        "---\n---\n<h1>Updated after the build</h1>\n",
+    );
+
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .arg("--rule")
+        .arg("broken-built-link")
+        .arg("--json")
+        .arg("-")
+        .run();
+
+    assert_exit(&output, 0);
+    let json = stdout_json(&output);
+    let diagnostics = diagnostics_for_rule(&json, "broken-built-link");
+    assert_eq!(diagnostics.len(), 1, "{json:#?}");
+    assert_eq!(diagnostics[0]["severity"], "info");
+    assert!(diagnostics[0]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("older than the Astro source"));
 }
 
 struct AstroDiagnosticsCli {
