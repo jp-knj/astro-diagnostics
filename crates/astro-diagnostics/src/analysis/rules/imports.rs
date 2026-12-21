@@ -1,5 +1,5 @@
 use crate::{
-    analysis::{AnalysisContext, Rule, RuleKind},
+    analysis::{contains_identifier_token, AnalysisContext, AnalyzedFile, Rule, RuleKind},
     Diagnostic, Severity,
 };
 
@@ -16,14 +16,13 @@ impl Rule for UnusedLocalImportRule {
         let mut diagnostics = Vec::new();
 
         for entry in context.analyzed_files() {
-            let usage = source_without_import_statements(entry.source);
             for import in &entry.facts.imports {
                 if !context.is_local_import(&import.source) {
                     continue;
                 }
 
                 for local_name in &import.local_names {
-                    if identifier_is_used(&usage, local_name) {
+                    if identifier_is_used(&entry, local_name) {
                         continue;
                     }
 
@@ -43,30 +42,15 @@ impl Rule for UnusedLocalImportRule {
     }
 }
 
-fn source_without_import_statements(source: &str) -> String {
-    let mut output = String::with_capacity(source.len());
-    let mut inside_import = false;
-
-    for line in source.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        if inside_import || trimmed.starts_with("import ") {
-            inside_import = !import_statement_text_complete(trimmed);
-            output.extend(
-                line.chars()
-                    .map(|ch| if ch == '\n' || ch == '\r' { ch } else { ' ' }),
-            );
-        } else {
-            output.push_str(line);
+fn identifier_is_used(entry: &AnalyzedFile<'_>, identifier: &str) -> bool {
+    // Import spans are source-absolute and ordered. Skip only those ranges:
+    // a side-effect import can end without a semicolon or a "from" clause.
+    let mut start = 0;
+    for import in &entry.facts.imports {
+        if contains_identifier_token(&entry.source[start..import.span.start], identifier) {
+            return true;
         }
+        start = import.span.end;
     }
-
-    output
-}
-
-fn import_statement_text_complete(line: &str) -> bool {
-    line.contains(';') || line.contains(" from ") && line.matches(['"', '\'']).count() >= 2
-}
-
-fn identifier_is_used(source: &str, identifier: &str) -> bool {
-    crate::analysis::contains_identifier_token(source, identifier)
+    contains_identifier_token(&entry.source[start..], identifier)
 }
