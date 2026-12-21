@@ -515,6 +515,114 @@ fn check_reports_unused_local_import() {
 }
 
 #[test]
+fn unused_import_resolves_bindings_instead_of_matching_text() {
+    let repo = AstroRepo::new("astro-bindings");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file(
+        "src/pages/index.astro",
+        r#"---
+import { label, title, count, Card, value } from './lib';
+const text = 'label'; // title
+const object = { count: 42 };
+function echo(value: string) { return value; }
+---
+<!-- Card -->
+<p title="title">label {object.count} {['x'].map(value => value)}</p>
+<script>console.log(Card)</script>
+"#,
+    );
+
+    let json = check_json_for_rule(&repo, "unused-local-import");
+    let diagnostics = diagnostics_for_rule(&json, "unused-local-import");
+    assert_eq!(diagnostics.len(), 5, "{json:#?}");
+    for name in ["label", "title", "count", "Card", "value"] {
+        assert!(diagnostics
+            .iter()
+            .any(|d| d["message"] == format!("Local import `{name}` is never used.")));
+    }
+}
+
+#[test]
+fn unused_import_tracks_exact_statements_and_template_expressions() {
+    let repo = AstroRepo::new("astro-references");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file(
+        "src/pages/index.astro",
+        r"---
+import { name as label, /* note */ type Props } from './data'; const text: Props = label;
+import Card from './Card.astro'; import { ignored } from './more';
+import * as UI from './ui';
+import { props, title, color, Icon, items, child } from './view';
+export { child };
+---
+<Card {...props} {title} class:list={[color]} data-label=`prefix-${label}`>
+  <UI.Button />{items.map(item => <Icon name={item} />)}
+</Card>
+",
+    );
+
+    let json = check_json_for_rule(&repo, "unused-local-import");
+    let diagnostics = diagnostics_for_rule(&json, "unused-local-import");
+    assert_eq!(diagnostics.len(), 1, "{json:#?}");
+    assert_eq!(diagnostics[0]["line"], 3);
+    assert_eq!(
+        diagnostics[0]["message"],
+        "Local import `ignored` is never used."
+    );
+}
+
+#[test]
+fn unused_import_ignores_commented_imports_and_handles_compact_syntax() {
+    let repo = AstroRepo::new("compact-import");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file(
+        "src/pages/index.astro",
+        "---\r\n/*\r\nimport Fake from './fake';\r\n*/\r\nimport{名前 as local}from'./real';\r\n---\r\n",
+    );
+
+    let json = check_json_for_rule(&repo, "unused-local-import");
+    let diagnostics = diagnostics_for_rule(&json, "unused-local-import");
+    assert_eq!(diagnostics.len(), 1, "{json:#?}");
+    assert_eq!(diagnostics[0]["line"], 5);
+    assert_eq!(
+        diagnostics[0]["message"],
+        "Local import `local` is never used."
+    );
+}
+
+#[test]
+fn unused_import_keeps_references_when_script_or_template_syntax_is_unsupported() {
+    let repo = AstroRepo::new("astro-recovery");
+    repo.file("astro.config.mjs", "export default {};");
+    for (name, source) in [
+        (
+            "script",
+            "---\nimport Card from './card';\nconst x = ;\n---\n<Card />",
+        ),
+        (
+            "unicode",
+            "---\nimport 日本語 from './card';\n---\n<日本語 />",
+        ),
+        (
+            "attribute",
+            "---\nimport Card from './card';\n---\n<Card @click='go' />",
+        ),
+        (
+            "fragment",
+            "---\nimport Fragment from './card';\n---\n<Fragment />",
+        ),
+    ] {
+        repo.file(&format!("src/pages/{name}.astro"), source);
+    }
+
+    let json = check_json_for_rule(&repo, "unused-local-import");
+    assert!(
+        diagnostics_for_rule(&json, "unused-local-import").is_empty(),
+        "{json:#?}"
+    );
+}
+
+#[test]
 fn unused_import_keeps_references_after_semicolonless_side_effect_imports() {
     let repo = AstroRepo::new("side-effect-imports");
     repo.file("astro.config.mjs", "export default {};\n");

@@ -108,6 +108,7 @@ fn unreadable_file_facts(app: &App, file: &WorkspaceFile, message: &str) -> Fact
         frontmatter: BTreeMap::new(),
         frontmatter_non_empty_lines: 0,
         imports: Vec::new(),
+        unused_imports: None,
         headings: Vec::new(),
         islands: Vec::new(),
         links: Vec::new(),
@@ -150,7 +151,16 @@ fn parse_astro_file(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
 
     let links = extract_attribute_links(&tree, source);
     // The script is a sub-slice, so its facts need shifting to source coords.
-    let imports = shift_import_facts(extract_imports(script), script_offset, source);
+    let resolved = if script.contains("import") && parse_warnings.is_empty() {
+        imports::semantic::analyze(script, source, &tree)
+    } else {
+        None
+    };
+    let (imports, unused_imports) = match resolved {
+        Some(module) => (module.imports, Some(module.unused)),
+        None => (extract_imports(script), None),
+    };
+    let imports = shift_import_facts(imports, script_offset, source);
     let component_images = extract_component_images(&tree, &imports, source);
     let mut prop_declarations = extract_prop_declarations(script);
     shift_prop_lines(&mut prop_declarations, script_offset, source);
@@ -159,6 +169,7 @@ fn parse_astro_file(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
         frontmatter: BTreeMap::new(),
         frontmatter_non_empty_lines: 0,
         imports,
+        unused_imports,
         headings,
         islands: extract_islands_from_tree(&tree, source),
         links,
@@ -205,6 +216,7 @@ fn parse_markdown_file(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
         frontmatter: parsed.frontmatter,
         frontmatter_non_empty_lines: parsed.frontmatter_non_empty_lines,
         imports: Vec::new(),
+        unused_imports: None,
         headings: extract_markdown_headings(&masked, source),
         islands: Vec::new(),
         links: extract_markdown_links(&masked, 0),
@@ -239,6 +251,7 @@ fn parse_mdx_file(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
         frontmatter: parsed.frontmatter,
         frontmatter_non_empty_lines: parsed.frontmatter_non_empty_lines,
         imports,
+        unused_imports: None,
         headings,
         islands: extract_islands_from_tree(&tree, source),
         links,

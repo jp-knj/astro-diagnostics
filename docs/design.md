@@ -15,11 +15,6 @@ Out of scope, permanently:
 - **Exposing a public AST** — the parser is an internal implementation detail,
   not a toolchain surface.
 
-Note (2026-07-03): earlier design notes described astro-diagnostics as "oxc-orthogonal".
-That branding is retired. The implementation uses Biome's JS parser (pinned)
-in exactly one place — island interactivity analysis — and the tool's identity
-is its diagnostics and diff model, not a parser-ecosystem affiliation.
-
 ## Architecture
 
 ```
@@ -37,24 +32,26 @@ astro-diagnostics-cli (clap, exit codes, astro-diagnostics.toml merge)
        config:    astro-diagnostics.toml (fail-on, disabled-rules, thresholds)
 ```
 
-### Parser layers (intentionally two)
+### Parsing and import usage
 
-1. **Tree parser** (`astro/tree/`): recursive-descent template parser with
-   recovery (`ParseWarning`s), producing elements with typed attributes and
-   absolute spans. Used for islands, attribute links, and astro:assets image
-   components.
-2. **String-scanning extractors** (`astro/images.rs`, `imports.rs`,
-   `props.rs`, …): targeted scanners over the (code-fence-masked) body.
+The template parser in `astro/tree/` recovers from incomplete markup and
+records absolute byte ranges for elements, attributes and expressions.
+Targeted scanners still handle Markdown, images and props. A component
+inside a `.map()` expression has no element node in the template tree.
 
-These are **not redundant**: the tree treats `{…}` expressions as opaque, so
-components rendered inside `.map()` calls or conditionals never appear as tree
-elements. The scanners are load-bearing for exactly those cases. A
-consolidation of the islands scanner into the tree was tried and reverted.
+For Astro files with imports, `astro/imports/semantic.rs` builds a temporary
+TSX module from the original frontmatter and the template's component names
+and expressions. Biome resolves references in this shared scope, including
+nested callbacks. Text, comments and client script bodies cannot mark imports
+as used. The analysis keeps only import facts and unused names. Diagnostic
+ranges come from the original script.
 
-Biome (`biome_js_parser`, pinned) is used only by
-`analysis/rules/component_interactivity.rs` to decide whether an imported
-JSX/TSX component hydrates browser behaviour (hooks / event props / browser
-globals). No other analysis depends on a JS parser.
+MDX, recovered templates and unsupported TSX syntax use the existing
+scanner and identifier checks. These checks can miss unused imports when
+the name also occurs in text or an unrelated scope.
+
+The island interactivity check separately uses Biome's JSX/TSX parser for
+hooks, event props and browser globals in imported components.
 
 ### Rule registry
 

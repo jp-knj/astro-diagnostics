@@ -1,5 +1,7 @@
 //! ES import statement extraction from script / frontmatter source.
 
+pub(super) mod semantic;
+
 use std::num::NonZeroU32;
 
 use crate::span::Span;
