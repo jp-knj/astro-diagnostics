@@ -1,6 +1,6 @@
 [package]
 name = "astro-diagnostics-cli"
-version = "0.0.2"
+version = "0.0.3"
 edition = "2021"
 description = "Command-line interface for Astro-specific site diagnostics and PR regression reports"
 license = "MIT"
@@ -14,7 +14,7 @@ name = "astro-diagnostics"
 path = "src/main.rs"
 
 [dependencies]
-astro-diagnostics = { path = "../astro-diagnostics", version = "0.0.2" }
+astro-diagnostics = { path = "../astro-diagnostics", version = "0.0.3" }
 clap = { version = "4", features = ["derive"] }
 
 [dev-dependencies]
