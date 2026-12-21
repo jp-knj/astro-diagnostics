@@ -1,0 +1,8 @@
+name = "facts"
+defaultTargets = ["Presence"]
+
+[leanOptions]
+warningAsError = true
+
+[[lean_lib]]
+name = "Presence"

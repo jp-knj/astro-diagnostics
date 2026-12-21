@@ -1,5 +1,5 @@
 //! Map browser-dependent code to its exported component, including local aliases.
-use oxc_allocator::Allocator;
+use crate::facts::{extract::range, Interaction, InteractionKind};
 use oxc_ast::{
     ast::{
         Declaration, ExportDefaultDeclarationKind, Expression, IdentifierReference,
@@ -7,33 +7,65 @@ use oxc_ast::{
     },
     AstKind,
 };
-use oxc_parser::Parser;
-use oxc_semantic::{Scoping, SemanticBuilder};
-use oxc_span::{GetSpan, SourceType, Span};
+
+use oxc_semantic::Scoping;
+use oxc_span::GetSpan;
 use oxc_syntax::symbol::SymbolId;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use std::collections::BTreeSet;
+#[cfg(test)]
+use std::path::Path;
 
 pub(crate) fn is_jsx_component_source(source: &str) -> bool {
     matches!(source.rsplit_once('.'), Some((_, "tsx" | "jsx")))
 }
 
-pub(crate) fn interactive_exports(source: &str, path: &Path) -> BTreeSet<String> {
-    let arena = Allocator::default();
-    let Ok(kind) = SourceType::from_path(path) else {
-        return BTreeSet::new();
-    };
-    let parsed = Parser::new(&arena, source, kind).parse();
-    if parsed.panicked {
-        return BTreeSet::new();
+pub(crate) fn interactions(
+    program: &Program<'_>,
+    semantic: &oxc_semantic::Semantic<'_>,
+) -> Vec<Interaction> {
+    let mut owners = Vec::new();
+    for stmt in &program.body {
+        let decl = match stmt {
+            Statement::ExportNamedDeclaration(e) => e.declaration.as_ref(),
+            Statement::ExportDefaultDeclaration(e) => {
+                let span = match &e.declaration {
+                    ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                        f.id.as_ref().map(|id| id.span)
+                    }
+                    ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                        c.id.as_ref().map(|id| id.span)
+                    }
+                    _ => None,
+                };
+                owners.push((e.span, span.unwrap_or(e.span)));
+                continue;
+            }
+            _ => stmt.as_declaration(),
+        };
+        match decl {
+            Some(Declaration::FunctionDeclaration(f)) => {
+                if let Some(id) = &f.id {
+                    owners.push((f.span, id.span));
+                }
+            }
+            Some(Declaration::ClassDeclaration(c)) => {
+                if let Some(id) = &c.id {
+                    owners.push((c.span, id.span));
+                }
+            }
+            Some(Declaration::VariableDeclaration(v)) => {
+                for d in &v.declarations {
+                    if let Some(id) = d.id.get_binding_identifier() {
+                        owners.push((d.span, id.span));
+                    }
+                }
+            }
+            _ => {}
+        }
     }
-    let semantics = SemanticBuilder::new().build(&parsed.program);
-    let semantic = &semantics.semantic;
     let scopes = semantic.scoping();
-    let hooks = imported_hooks(&parsed.program);
-    let valid = parsed.errors.is_empty();
+    let hooks = imported_hooks(program);
+
     let mut signals = Vec::new();
     for node in semantic.nodes().iter() {
         let active = match node.kind() {
@@ -41,30 +73,51 @@ pub(crate) fn interactive_exports(source: &str, path: &Path) -> BTreeSet<String>
                 attr.value.is_some()
                     && matches!(&attr.name, JSXAttributeName::Identifier(id) if is_jsx_event_attribute(&id.name))
             }
-            AstKind::IdentifierReference(id) if valid => id.reference_id.get().is_some_and(|rid| {
+            AstKind::IdentifierReference(id) => id.reference_id.get().is_some_and(|rid| {
                 let reference = scopes.get_reference(rid);
                 reference.symbol_id().is_none()
                     && reference.is_value()
                     && is_browser_global(&id.name)
             }),
-            AstKind::StaticMemberExpression(member)
-                if valid && is_browser_global(&member.property.name) =>
-            {
+            AstKind::StaticMemberExpression(member) if is_browser_global(&member.property.name) => {
                 member
                     .object
                     .get_identifier_reference()
                     .is_some_and(|obj| obj.name == "globalThis" && symbol(obj, scopes).is_none())
             }
-            AstKind::CallExpression(call) if valid => {
+            AstKind::CallExpression(call) => {
                 interactive_call(call.callee.get_inner_expression(), scopes, &hooks)
             }
             _ => false,
         };
         if active {
-            signals.push(node.kind().span());
+            let site = node.kind().span();
+            let i = owners.partition_point(|(span, _)| span.end <= site.start);
+            if let Some((_, id)) = owners
+                .get(i)
+                .filter(|(span, _)| span.contains_inclusive(site))
+            {
+                let kind = match node.kind() {
+                    AstKind::JSXAttribute(_) => InteractionKind::Event,
+                    AstKind::CallExpression(call) => match call.callee.get_inner_expression() {
+                        Expression::StaticMemberExpression(m)
+                            if m.property.name == "addEventListener" =>
+                        {
+                            InteractionKind::Browser
+                        }
+                        _ => InteractionKind::Hook,
+                    },
+                    _ => InteractionKind::Browser,
+                };
+                signals.push(Interaction {
+                    kind,
+                    span: range(site),
+                    declaration: range(*id),
+                });
+            }
         }
     }
-    exports(&parsed.program, &signals)
+    signals
 }
 
 fn symbol(id: &IdentifierReference<'_>, scopes: &Scoping) -> Option<SymbolId> {
@@ -77,9 +130,12 @@ fn imported_hooks(program: &Program<'_>) -> BTreeSet<SymbolId> {
         let Statement::ImportDeclaration(decl) = stmt else {
             continue;
         };
+        if decl.import_kind.is_type() {
+            continue;
+        }
         for spec in decl.specifiers.iter().flatten() {
             if let ImportDeclarationSpecifier::ImportSpecifier(s) = spec {
-                if is_hook_name(&s.imported.name()) {
+                if !s.import_kind.is_type() && is_hook_name(&s.imported.name()) {
                     hooks.extend(s.local.symbol_id.get());
                 }
             }
@@ -105,76 +161,13 @@ fn interactive_call(callee: &Expression<'_>, scopes: &Scoping, hooks: &BTreeSet<
     }
 }
 
-fn exports(program: &Program<'_>, signals: &[Span]) -> BTreeSet<String> {
-    let mut locals = BTreeSet::new();
-    let mut aliases = BTreeMap::new();
-    let mut result = BTreeSet::new();
-    let contains = |span: Span| signals.iter().any(|&site| span.contains_inclusive(site));
-    for stmt in &program.body {
-        let (declaration, public) = match stmt {
-            Statement::ExportNamedDeclaration(export)
-                if export.source.is_none() && !export.export_kind.is_type() =>
-            {
-                for spec in &export.specifiers {
-                    if !spec.export_kind.is_type() {
-                        aliases.insert(
-                            spec.exported.name().to_string(),
-                            spec.local.name().to_string(),
-                        );
-                    }
-                }
-                (export.declaration.as_ref(), true)
-            }
-            Statement::ExportDefaultDeclaration(export) => {
-                if let ExportDefaultDeclarationKind::Identifier(id) = &export.declaration {
-                    aliases.insert("default".to_owned(), id.name.to_string());
-                } else if contains(export.span) {
-                    result.insert("default".to_owned());
-                }
-                continue;
-            }
-            _ => (stmt.as_declaration(), false),
-        };
-        let mut register = |name: &str, span: Span| {
-            if contains(span) {
-                locals.insert(name.to_owned());
-                if public {
-                    result.insert(name.to_owned());
-                }
-            }
-        };
-        match declaration {
-            Some(Declaration::FunctionDeclaration(def)) => {
-                if let Some(id) = &def.id {
-                    register(&id.name, def.span);
-                }
-            }
-            Some(Declaration::ClassDeclaration(def)) => {
-                if let Some(id) = &def.id {
-                    register(&id.name, def.span);
-                }
-            }
-            Some(Declaration::VariableDeclaration(vars)) => {
-                for var in &vars.declarations {
-                    if let Some(id) = var.id.get_binding_identifier() {
-                        register(&id.name, var.span);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    for (exported, local) in aliases {
-        if locals.contains(&local) {
-            result.insert(exported);
-        }
-    }
-    result
-}
-
 #[cfg(test)]
 fn component_source_is_interactive(source: &str, path: &Path) -> bool {
-    !interactive_exports(source, path).is_empty()
+    !crate::analyze_file(path, source)
+        .unwrap()
+        .component
+        .interactions
+        .is_empty()
 }
 fn is_hook_name(token: &str) -> bool {
     matches!(

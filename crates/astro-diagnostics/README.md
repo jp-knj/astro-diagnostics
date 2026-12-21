@@ -3,7 +3,7 @@
 Analyze Astro, Markdown, and MDX files from Rust. For the command-line tool,
 install [astro-diagnostics-cli](https://crates.io/crates/astro-diagnostics-cli).
 
-```rust
+```rust,no_run
 use astro_diagnostics::{check, render_text, CheckRequest, Error};
 
 fn main() -> Result<(), Error> {
@@ -17,5 +17,59 @@ fn main() -> Result<(), Error> {
 ```
 
 Use `diff` to compare two workspaces or `diff_reports` to compare saved results.
+
+## Inspect file facts
+
+`analyze_file` accepts an in-memory source string and uses the extension to
+select Astro, JS, MJS, TS, JSX or TSX. It performs no filesystem lookup.
+Inspect `issues` for syntax errors, including those the parser recovered from.
+
+```rust
+use astro_diagnostics::{analyze_file, facts::{Presence, StaticValue}, Error};
+use std::path::Path;
+
+fn main() -> Result<(), Error> {
+    let source = r#"<img {...props} width={320} />"#;
+    let file = analyze_file(Path::new("Photo.astro"), source)?;
+    let image = &file.elements[0];
+    assert_eq!(image.opening.slice(source), source);
+    assert_eq!(image.presence("width"), Presence::Present);
+    assert!(matches!(image.presence("alt"), Presence::Unknown(_)));
+    assert!(matches!(image.value("width"), Some(StaticValue::Unknown(_))));
+    Ok(())
+}
+```
+
+An earlier spread could supply the first HTML `width` attribute. Put
+`width={320}` before the spread to make its value known. Component props
+use the last supplied value.
+
+Use `analyze_workspace` to follow bindings and constants through imports and
+re-exports. Paths in the snapshot are relative to the workspace root.
+
+```rust,no_run
+use astro_diagnostics::{analyze_workspace, Error};
+use std::path::Path;
+
+fn main() -> Result<(), Error> {
+    let workspace = analyze_workspace(Path::new("."))?;
+    for file in workspace.files() {
+        for element in &file.elements {
+            if let Ok(target) = workspace.resolve(&file.path, element.name_span) {
+                let definition = &target.definition;
+                println!("{} -> {} ({} callers)", element.name,
+                    definition.path.display(), workspace.callers(definition).count());
+            }
+        }
+    }
+    Ok(())
+}
+```
+
+`Resolution::via` lists import and re-export locations. Use `references_to`
+for other resolved uses and `value(path, span)` for a static value. Locations
+and element IDs belong to one snapshot. Source spans are half-open UTF-8 byte
+ranges. `FileFacts::line` gives the one-based line at a byte offset.
+The synthetic default export of an Astro component uses `Span::empty(0)`.
 
 [API documentation](https://docs.rs/astro-diagnostics/) · [Rules](https://github.com/jp-knj/astro-diagnostics/blob/main/docs/cli.md#rules)

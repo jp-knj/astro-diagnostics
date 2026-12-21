@@ -69,11 +69,7 @@ pub(crate) fn image_missing_alt_text(
 ) {
     for entry in context.analyzed_files() {
         for image in &entry.facts.images {
-            if image
-                .alt
-                .as_deref()
-                .is_some_and(|alt| !alt.trim().is_empty())
-            {
+            if !image.nonempty_alt.report_missing(true) {
                 continue;
             }
 

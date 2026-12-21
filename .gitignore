@@ -42,3 +42,8 @@ next-env.d.ts
 # claude code skills (project-local, not source)
 /.agents/
 /skills-lock.json
+
+/tests/astro-build/node_modules/
+/tests/astro-build/dist/
+/tests/astro-build/.astro/
+/proofs/.lake/

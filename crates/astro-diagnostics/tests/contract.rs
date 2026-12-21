@@ -60,27 +60,24 @@ fn contract_filtered_workspace_counts_only_apps_with_matching_files() {
 
 #[test]
 fn contract_public_api_keeps_json_schema_v1_stable_and_plain_to_parse() {
-    let parsed = fixture("facts-app")
+    let parsed = fixture("single-app")
         .only_rule("frontmatter-missing-title")
         .check_json();
 
     assert_eq!(parsed["schema_version"], 1);
     assert!(parsed["workspace"]["root"].is_string());
-    assert_eq!(parsed["workspace"]["file_count"], 4);
+    assert_eq!(parsed["workspace"]["file_count"], 3);
     assert_eq!(parsed["diagnostics"].as_array().unwrap().len(), 1);
 
     let diagnostic = &parsed["diagnostics"][0];
     assert_eq!(diagnostic["rule"], "frontmatter-missing-title");
     assert_eq!(diagnostic["severity"], "warning");
-    assert_eq!(
-        diagnostic["path"],
-        "src/content/docs/broken-frontmatter.mdx",
-    );
+    assert_eq!(diagnostic["path"], "src/content/docs/getting-started.mdx",);
     assert!(
         diagnostic["fingerprint"]
             .as_str()
             .unwrap()
-            .starts_with("frontmatter-missing-title::src/content/docs/broken-frontmatter.mdx::"),
+            .starts_with("frontmatter-missing-title::src/content/docs/getting-started.mdx::"),
         "fingerprints are the downstream identity contract",
     );
 }
@@ -99,7 +96,6 @@ fn contract_diff_classifies_regressions_without_requiring_git_access() {
         vec![
             DiagnosticChangeKind::New,
             DiagnosticChangeKind::New,
-            DiagnosticChangeKind::New,
             DiagnosticChangeKind::Improved,
         ],
         "diff reports the regression surface from two directories; cloning/fetching is a CI concern",
@@ -110,8 +106,7 @@ fn contract_diff_classifies_regressions_without_requiring_git_access() {
         .diff_json();
     assert_eq!(json["changes"][0]["kind"], "new");
     assert_eq!(json["changes"][1]["kind"], "new");
-    assert_eq!(json["changes"][2]["kind"], "new");
-    assert_eq!(json["changes"][3]["kind"], "improved");
+    assert_eq!(json["changes"][2]["kind"], "improved");
 }
 
 #[test]
@@ -145,7 +140,7 @@ fn contract_rule_selection_and_path_filters_define_the_narrow_cli_surface() {
     );
 
     let content_without_reference_page = fixture("facts-app")
-        .only_rule("frontmatter-missing-title")
+        .only_rule("parse-warning")
         .include("src/content/**")
         .exclude("**/getting-started.mdx")
         .check();

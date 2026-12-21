@@ -12,7 +12,7 @@ mod links;
 mod masking;
 mod native;
 mod offset;
-mod props;
+pub(crate) mod props;
 mod slug;
 mod suppress;
 pub(crate) mod tree;
@@ -25,12 +25,12 @@ use std::{
 };
 
 use crate::{
-    repo::{App, WorkspaceFile, WorkspaceFileKind},
+    repo::{App, WorkspaceFile},
     Error,
 };
 
 pub(crate) use anchors::{percent_decode, AnchorSet, AnchorVerdict};
-pub(crate) use facts::{collect_facts, Facts, FactsStore};
+pub(crate) use facts::{collect_facts, collect_source_facts, Facts, FactsStore};
 pub(crate) use headings::HeadingFact;
 pub(crate) use images::ComponentImageSrc;
 pub(crate) use islands::ClientDirective;
@@ -38,18 +38,16 @@ pub(crate) use links::{LinkFact, LinkTarget};
 pub(crate) use props::PropDeclarations;
 pub(crate) use warning::ParseWarning;
 
-use frontmatter::{parse_markdown_like, split_astro_frontmatter};
+use frontmatter::parse_markdown_like;
 use headings::{extract_html_headings, extract_markdown_headings};
 use images::{extract_component_images, extract_image_tags};
-use imports::{extract_imports, ImportFact};
+use imports::extract_imports;
 use islands::extract_islands_from_tree;
 use links::{extract_attribute_links, extract_markdown_links, extract_rendered_attribute_links};
 use masking::{mask_fenced_code_blocks, splice_masked_body};
 
 use slug::derive_slug;
 use suppress::extract_suppressions;
-
-use crate::span::Span;
 
 pub(crate) struct RenderedHtmlFacts {
     pub(crate) links: Vec<LinkFact>,
@@ -90,17 +88,6 @@ fn collect_rendered_ids(nodes: &[tree::Node], ids: &mut BTreeSet<Box<str>>) {
     }
 }
 
-fn collect_file_facts(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
-    match file.kind {
-        WorkspaceFileKind::Astro => parse_astro_file(app, file, source),
-        WorkspaceFileKind::Markdown => parse_markdown_file(app, file, source),
-        WorkspaceFileKind::Mdx => parse_mdx_file(app, file, source),
-        WorkspaceFileKind::PublicAsset | WorkspaceFileKind::Component => {
-            unreachable!("assets and framework components do not produce page facts")
-        }
-    }
-}
-
 /// Placeholder facts for a page file that could not be read (missing, IO
 /// error, non-UTF-8). Every collection is empty so no content rule can fire;
 /// the single `UnreadableSource` warning is what surfaces the problem.
@@ -137,82 +124,10 @@ fn read_source_file(path: &Path) -> Result<String, Error> {
     })
 }
 
+#[cfg(test)]
 fn parse_astro_file(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
-    let (
-        tree,
-        imports,
-        unused_imports,
-        prop_declarations,
-        headings,
-        images,
-        suppressions,
-        parse_warnings,
-    ) = match native::parse(source) {
-        Ok(module) => {
-            let headings = headings::native_headings(&module.elements, source);
-            let images = images::native_images(&module.elements, source);
-            (
-                module.elements,
-                module.imports,
-                Some(module.unused),
-                module.props,
-                headings,
-                images,
-                module.suppressions,
-                Vec::new(),
-            )
-        }
-        Err(warning) => {
-            let (script, offset, body, mut warnings) = split_astro_frontmatter(source);
-            let masked = splice_masked_body(source, &mask_fenced_code_blocks(body));
-            let (tree, recovered) = tree::parse_template(&masked);
-            warnings.extend(recovered);
-            if warnings.is_empty() {
-                warnings.push(warning);
-            }
-            (
-                tree,
-                shift_import_facts(extract_imports(script), offset, source),
-                None,
-                PropDeclarations::default(),
-                extract_html_headings(&masked, source),
-                extract_image_tags(&masked, 0),
-                extract_suppressions(&masked),
-                warnings,
-            )
-        }
-    };
-    let links = extract_attribute_links(&tree, source);
-    let component_images = extract_component_images(&tree, &imports, source);
-
-    Facts {
-        frontmatter: BTreeMap::new(),
-        frontmatter_non_empty_lines: 0,
-        imports,
-        unused_imports,
-        headings,
-        islands: extract_islands_from_tree(&tree, source),
-        links,
-        images,
-        component_images,
-        tree,
-        prop_declarations,
-        slug: derive_slug(app, file),
-        parse_warnings,
-        suppressions,
-    }
-}
-
-fn shift_import_facts(
-    mut imports: Vec<ImportFact>,
-    offset: usize,
-    source: &str,
-) -> Vec<ImportFact> {
-    for import in &mut imports {
-        import.span = Span::new(import.span.start + offset, import.span.end + offset);
-        import.line = offset::line_number(source, import.span.start);
-    }
-    imports
+    let snapshot = crate::analyze_file(&file.relative_path, source).unwrap();
+    native::project(app, file, source, &snapshot)
 }
 
 fn parse_markdown_file(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
@@ -275,6 +190,7 @@ fn parse_mdx_file(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
 
 #[cfg(test)]
 mod tests {
+    use crate::repo::WorkspaceFileKind;
     use std::path::PathBuf;
 
     use super::*;
@@ -301,8 +217,11 @@ mod tests {
 {rows.map(x => <><img src={x} {alt} /><img {...attrs} /><h2>Title</h2><a href={'/docs'} /></>)}";
         let facts = parse_astro_file(&app, &file, source);
         assert_eq!(facts.suppressions.len(), 1);
-        assert_eq!(facts.images.len(), 1);
-        assert_eq!(facts.images[0].alt.as_deref(), Some("alt"));
+        assert_eq!(facts.images.len(), 2);
+        assert!(facts
+            .images
+            .iter()
+            .all(|img| matches!(img.nonempty_alt, crate::facts::Presence::Unknown(_))));
         assert_eq!(facts.links.len(), 1);
         assert_eq!(facts.headings[0].text.as_ref(), "Title");
     }
@@ -319,20 +238,10 @@ mod tests {
 
     #[test]
     fn parse_astro_file_populates_tree_with_source_relative_spans() {
-        let (app, file) = stub_app_and_file(WorkspaceFileKind::Astro);
         let source = "---\nconst x = 1;\n---\n<Counter client:load />";
-        let facts = parse_astro_file(&app, &file, source);
-        // The blanked frontmatter region parses as whitespace text nodes; the
-        // component element must still carry source-absolute spans.
-        let counter = facts
-            .tree
-            .iter()
-            .find_map(|node| match node {
-                tree::Node::Element(element) => Some(element),
-                _ => None,
-            })
-            .expect("expected element");
-        assert_eq!(counter.name.as_ref(), "Counter");
+        let facts = crate::analyze_file(Path::new("index.astro"), source).unwrap();
+        let counter = &facts.elements[0];
+        assert_eq!(counter.name, "Counter");
         assert_eq!(counter.span.slice(source), "<Counter client:load />");
     }
 

@@ -1,236 +1,197 @@
-//! Lower Astro syntax while the per-file arena and symbol table are alive.
-use super::{props, suppress, ParseWarning};
-use oxc_allocator::Allocator;
-use oxc_ast::ast::{
-    AstroComment, AstroScript, ImportDeclarationSpecifier, JSXAttributeItem, JSXAttributeValue,
-    JSXElement, JSXExpression, Statement,
-};
-use oxc_ast_visit::{walk, Visit};
-use oxc_parser::Parser;
-use oxc_semantic::{Scoping, SemanticBuilder, SemanticBuilderAstroExt};
-use oxc_span::{GetSpan, SourceType};
-use std::collections::{BTreeMap, BTreeSet};
-
+//! Project the public snapshot into the rule inputs shared with Markdown.
 use super::{
+    images::{ComponentImageFact, ImageTagFact},
     imports::ImportFact,
-    offset::line_number,
-    tree::{AttrValue, Attribute, AttributeOrSpread, Element, ExpressionSlot, Node, TagKind},
+    islands::IslandUse,
+    *,
 };
-use crate::span::Span;
+use crate::{
+    facts::{FileFacts, Presence, StaticValue},
+    repo::{App, WorkspaceFile},
+};
 
-pub(super) struct Module {
-    pub imports: Vec<ImportFact>,
-    pub unused: BTreeSet<Box<str>>,
-    pub props: props::PropDeclarations,
-    pub suppressions: Vec<suppress::Suppression>,
-    pub elements: Vec<Node>,
+fn unused(f: &FileFacts) -> BTreeSet<Box<str>> {
+    let used = f
+        .module
+        .references
+        .iter()
+        .filter_map(|r| r.binding)
+        .chain(f.elements.iter().filter_map(|e| e.binding))
+        .collect::<BTreeSet<_>>();
+    f.module
+        .imports
+        .iter()
+        .flat_map(|i| &i.bindings)
+        .filter(|b| {
+            !used.contains(&b.span)
+                && !f
+                    .elements
+                    .iter()
+                    .any(|e| e.binding.is_none() && e.name == b.name)
+        })
+        .map(|b| b.name.as_str().into())
+        .collect()
 }
 
-fn range(span: oxc_span::Span) -> Span {
-    Span::new(span.start as usize, span.end as usize)
-}
-
-pub(super) fn parse(source: &str) -> Result<Module, ParseWarning> {
-    let arena = Allocator::default();
-    let parsed = Parser::new(&arena, source, SourceType::astro()).parse_astro();
-    if parsed.panicked || !parsed.errors.is_empty() {
-        let offset = parsed
-            .errors
-            .first()
-            .and_then(|e| e.labels.as_ref()?.first())
-            .map_or(0, |label| label.offset().min(source.len()));
-        return Err(ParseWarning::AstroSyntax {
-            line: line_number(source, offset),
-        });
-    }
-    let front = parsed.root.frontmatter.as_ref();
-    let empty = oxc_allocator::Vec::new_in(&arena);
-    let comments = front.map_or(&empty, |f| &f.program.comments);
-    let result = SemanticBuilder::new().build_astro(&parsed.root, source, comments);
-    let scopes = result.semantic.scoping();
-    let mut imports = Vec::new();
-    let mut unused = BTreeSet::<Box<str>>::new();
-    for statement in front.into_iter().flat_map(|f| &f.program.body) {
-        let Statement::ImportDeclaration(import) = statement else {
-            continue;
-        };
-        let mut escapes = BTreeSet::new();
-        let mut bindings = BTreeMap::new();
-        let mut local_names = Vec::new();
-        for specifier in import.specifiers.iter().flatten() {
-            let local = specifier.local();
-            let name = local.name.as_str();
-            if local
-                .symbol_id
-                .get()
-                .is_some_and(|id| scopes.symbol_is_unused(id))
-            {
-                unused.insert(name.into());
-            }
-            if local.symbol_id.get().is_some_and(|id| {
-                scopes.get_resolved_references(id).any(|reference| {
-                    reference.is_value()
-                        && !matches!(
-                            result.semantic.nodes().parent_kind(reference.node_id()),
-                            oxc_ast::AstKind::JSXOpeningElement(_)
-                                | oxc_ast::AstKind::JSXClosingElement(_)
-                        )
-                })
-            }) {
-                escapes.insert(name.into());
-            }
-            if !import.import_kind.is_type() {
-                let exported = match specifier {
-                    ImportDeclarationSpecifier::ImportSpecifier(s) if s.import_kind.is_type() => {
-                        None
-                    }
-                    ImportDeclarationSpecifier::ImportSpecifier(s) => Some(s.imported.name()),
-                    ImportDeclarationSpecifier::ImportDefaultSpecifier(_) => Some("default".into()),
-                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => Some("*".into()),
-                };
-                if let Some(exported) = exported {
-                    bindings.insert(name.into(), Box::from(exported.as_str()));
-                }
-            }
-            local_names.push(name.into());
+pub(super) fn project(app: &App, file: &WorkspaceFile, source: &str, f: &FileFacts) -> Facts {
+    let astro = f.astro.as_ref().expect("Astro snapshot");
+    let mut warnings = Vec::new();
+    if let Some(issue) = f.issues.first() {
+        let (_, _, body, front) = frontmatter::split_astro_frontmatter(source);
+        warnings.extend(front);
+        let (_, recovered) = tree::parse_template(&splice_masked_body(source, body));
+        warnings.extend(recovered);
+        if warnings.is_empty() {
+            warnings.push(ParseWarning::AstroSyntax {
+                line: f.line(issue.span.start),
+            });
         }
-        let span = range(import.span);
-        imports.push(ImportFact {
-            source: import.source.value.as_str().into(),
-            local_names,
-            escapes,
-            bindings: Some(bindings),
-            line: line_number(source, span.start),
-            span,
-        });
     }
-    let mut template = Template {
-        source,
-        scopes,
-        elements: Vec::new(),
-        suppressions: Vec::new(),
-    };
-    template.visit_jsx_children(&parsed.root.body);
-    // Non-ASCII tag names can be parsed as intrinsic JSX identifiers.
-    // Preserve these uses even when Oxc did not emit an identifier reference.
-    unused.retain(|name| name.is_ascii() || !source.contains(&format!("<{name}")));
-    Ok(Module {
+    let imports = imports(f);
+    let headings = astro
+        .headings
+        .iter()
+        .map(|h| HeadingFact {
+            level: h.level,
+            text: h.text.as_deref().unwrap_or_default().into(),
+            line: f.line(f.elements[h.element].opening.start),
+        })
+        .collect();
+    let islands = f
+        .elements
+        .iter()
+        .filter(|e| tree::TagKind::classify(&e.name) == tree::TagKind::ComponentCandidate)
+        .map(|e| IslandUse {
+            component_name: e.name.as_str().into(),
+            client_directive: e
+                .directives()
+                .find_map(|a| ClientDirective::from_attribute_name(a.name.as_deref()?)),
+            span: e.opening,
+            line: f.line(e.opening.start),
+        })
+        .collect();
+    let suppressions = astro
+        .suppressions
+        .iter()
+        .filter_map(|s| {
+            suppress::comment(
+                s.slice(source).strip_prefix("<!--")?.strip_suffix("-->")?,
+                source,
+                s.start,
+            )
+        })
+        .collect();
+    let links = links(f, astro);
+    let (images, component_images) = images(f, astro);
+    Facts {
+        frontmatter: BTreeMap::new(),
+        frontmatter_non_empty_lines: 0,
         imports,
-        unused,
-        props: front
-            .map(|f| props::from_program(&f.program, source))
-            .unwrap_or_default(),
-        suppressions: template.suppressions,
-        elements: template.elements,
-    })
-}
-
-struct Template<'a> {
-    source: &'a str,
-    scopes: &'a Scoping,
-    suppressions: Vec<suppress::Suppression>,
-    elements: Vec<Node>,
-}
-
-impl<'a> Visit<'a> for Template<'_> {
-    fn visit_astro_comment(&mut self, node: &AstroComment<'a>) {
-        self.suppressions.extend(suppress::comment(
-            &node.value,
-            self.source,
-            node.span.start as usize,
-        ));
-    }
-
-    fn visit_astro_script(&mut self, _: &AstroScript<'a>) {}
-
-    fn visit_jsx_element(&mut self, node: &JSXElement<'a>) {
-        let open = &node.opening_element;
-        let name_span = range(open.name.span());
-        let name = name_span.slice(self.source);
-        // A callback parameter can shadow an imported component. Do not
-        // associate its props or directives with the outer binding.
-        let shadowed = open.name.get_identifier().is_some_and(|id| {
-            id.reference_id.get().is_some_and(|reference| {
-                self.scopes.get_root_binding(id.name)
-                    != self.scopes.get_reference(reference).symbol_id()
-            })
-        });
-        if !shadowed {
-            let attributes = open
-                .attributes
-                .iter()
-                .map(|item| attribute(item, self.source))
-                .collect();
-            self.elements.push(Node::Element(Element {
-                name: name.into(),
-                kind: TagKind::classify(name),
-                attributes,
-                name_span,
-                span: range(node.span),
-                open_tag_span: range(open.span),
-                self_closing: node.closing_element.is_none(),
-                children: Vec::new(),
-            }));
-        }
-        // Oxc visits JSX in expressions, including callbacks and conditionals.
-        // Keep each opening tag once in source order, with no retained AST.
-        walk::walk_jsx_element(self, node);
-    }
-}
-
-fn attribute(item: &JSXAttributeItem<'_>, source: &str) -> AttributeOrSpread {
-    let span = range(item.span());
-    let text = span.slice(source);
-    let slot = || ExpressionSlot {
-        raw: text.trim_matches(['{', '}']).trim().into(),
-        span,
-    };
-    let JSXAttributeItem::Attribute(attr) = item else {
-        return AttributeOrSpread::Spread(slot());
-    };
-    if text.starts_with('{') {
-        return AttributeOrSpread::Shorthand(slot());
-    }
-    let name_span = range(attr.name.span());
-    let value = match &attr.value {
-        None => AttrValue::None,
-        Some(JSXAttributeValue::StringLiteral(lit)) => AttrValue::StringLit {
-            content: lit.value.as_str().into(),
-            span: range(lit.span),
+        unused_imports: Some(unused(f)),
+        headings,
+        islands,
+        links,
+        images,
+        component_images,
+        tree: vec![],
+        prop_declarations: PropDeclarations {
+            props: f.component.props.clone(),
+            bail: f.component.incomplete_props || !f.server_complete(),
         },
-        Some(value) => {
-            let span = range(value.span());
-            let literal = match value {
-                JSXAttributeValue::ExpressionContainer(expr) => match &expr.expression {
-                    JSXExpression::StringLiteral(lit) => Some(lit.value.as_str()),
-                    JSXExpression::TemplateLiteral(lit) => lit.single_quasi().map(|s| s.as_str()),
-                    _ => None,
-                },
-                _ => None,
-            };
-            match literal {
-                Some(content) => AttrValue::StringLit {
-                    content: content.into(),
+        slug: derive_slug(app, file),
+        parse_warnings: warnings,
+        suppressions,
+    }
+}
+
+fn imports(f: &FileFacts) -> Vec<ImportFact> {
+    f.module
+        .imports
+        .iter()
+        .map(|i| ImportFact {
+            span: i.span,
+            line: f.line(i.span.start),
+            source: i.source.as_str().into(),
+            local_names: i.bindings.iter().map(|b| b.name.as_str().into()).collect(),
+        })
+        .collect()
+}
+fn links(f: &FileFacts, astro: &crate::facts::AstroFacts) -> Vec<LinkFact> {
+    let mut links = vec![];
+    for &id in &astro.links {
+        let el = &f.elements[id];
+        for name in ["href", "link"] {
+            if let Some(StaticValue::String(target)) = el.value(name) {
+                if target.trim().is_empty() {
+                    continue;
+                }
+                let span = el.origin(name).unwrap_or(el.opening);
+                links.push(LinkFact {
+                    target: LinkTarget::classify(target),
+                    line: f.line(span.start),
                     span,
-                },
-                None => AttrValue::Expression(ExpressionSlot {
-                    raw: span.slice(source).into(),
-                    span,
-                }),
+                });
             }
         }
-    };
-    AttributeOrSpread::Attribute(Attribute {
-        name: name_span.slice(source).into(),
-        name_span,
-        span,
-        value,
-    })
-}
+    }
 
+    links
+}
+fn images(
+    f: &FileFacts,
+    astro: &crate::facts::AstroFacts,
+) -> (Vec<ImageTagFact>, Vec<ComponentImageFact>) {
+    let mut images = vec![];
+    let mut component_images = vec![];
+    for &id in &astro.images {
+        let el = &f.elements[id];
+        let span = el.opening;
+        let line = f.line(span.start);
+        let has = |name| !el.presence(name).report_missing(true);
+        let has_width = has("width");
+        let has_height = has("height");
+        if el.name == "img" {
+            let nonempty_alt = match el.value("alt") {
+                Some(StaticValue::String(s)) => Presence::known(!s.trim().is_empty()),
+                Some(StaticValue::Null | StaticValue::Boolean(_)) => Presence::Absent,
+                Some(StaticValue::Unknown(reason)) => Presence::Unknown(*reason),
+                _ => el.presence("alt"),
+            };
+            images.push(ImageTagFact {
+                has_width,
+                has_height,
+                nonempty_alt,
+                line,
+                span,
+            });
+        } else {
+            let src = match el.value("src") {
+                Some(StaticValue::String(s)) => ComponentImageSrc::Literal(s.as_str().into()),
+                None => ComponentImageSrc::Missing,
+                _ => ComponentImageSrc::Expression,
+            };
+            component_images.push(ComponentImageFact {
+                component: el.name.as_str().into(),
+                has_width,
+                has_height,
+                has_alt: has("alt"),
+                has_infer_size: has("inferSize"),
+                has_spread: el.uncertainty.is_some(),
+                src,
+                line,
+                span,
+            });
+        }
+    }
+
+    (images, component_images)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn parse(source: &str) -> Result<FileFacts, Error> {
+        crate::analyze_file(Path::new("page.astro"), source)
+    }
 
     #[test]
     fn template_literals_and_directive_expressions_share_the_frontmatter_scope() {
@@ -240,7 +201,7 @@ import { color, count, raw } from './props';
 <div class=`text-${color}`></div>
 <script define:vars={{count}}>console.log(count)</script>
 <code is:raw>{raw}</code>";
-        assert_eq!(parse(source).unwrap().unused, ["raw".into()].into());
+        assert_eq!(unused(&parse(source).unwrap()), ["raw".into()].into());
     }
 
     #[test]
@@ -248,20 +209,27 @@ import { color, count, raw } from './props';
         let source =
             "---\r\n// Café\r\nimport A from './A'; import B from './B' // note\r\n---\r\n";
         let result = parse(source).unwrap();
-        assert_eq!(result.imports.len(), 2);
-        assert_eq!(result.imports[0].span.slice(source), "import A from './A';");
-        assert_eq!(result.imports[1].span.slice(source), "import B from './B'");
+        assert_eq!(result.module.imports.len(), 2);
+        assert_eq!(
+            result.module.imports[0].span.slice(source),
+            "import A from './A';"
+        );
+        assert_eq!(
+            result.module.imports[1].span.slice(source),
+            "import B from './B'"
+        );
     }
 
     #[test]
     fn nested_jsx_keeps_coordinates_and_respects_parameter_scope() {
         let source = "---\nimport Row from './Row.astro'\n---\n{xs.map(x => <Row title={x} />)}{xs.map(Row => <Row />)}";
         let module = parse(source).unwrap();
-        assert!(module.unused.is_empty());
-        assert_eq!(module.elements.len(), 1);
-        let Node::Element(row) = &module.elements[0] else {
-            panic!()
-        };
-        assert_eq!(row.open_tag_span.slice(source), "<Row title={x} />");
+        assert!(unused(&module).is_empty());
+        assert_eq!(module.elements.len(), 2);
+        assert_ne!(module.elements[0].binding, module.elements[1].binding);
+        assert_eq!(
+            module.elements[0].opening.slice(source),
+            "<Row title={x} />"
+        );
     }
 }

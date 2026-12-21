@@ -1,0 +1,363 @@
+//! Link only definitions from the source inventory. Never execute project code.
+use super::*;
+use crate::{
+    analysis::resolve::{collect_import_aliases, ImportAlias, ModuleResolver},
+    repo::{load_workspace, Workspace, WorkspaceFileKind},
+};
+use std::collections::BTreeSet;
+
+/// Index source files under the discovered Astro apps and link their modules.
+/// All paths accepted by the returned snapshot are workspace-relative.
+pub fn analyze_workspace(root: &Path) -> Result<WorkspaceAnalysis, Error> {
+    let workspace = load_workspace(root)?;
+    Ok(crate::astro::collect_source_facts(&workspace))
+}
+
+type Target = Result<Resolution, UnknownReason>;
+
+#[derive(Debug, Default)]
+pub struct WorkspaceAnalysis {
+    pub(crate) import_aliases: Vec<ImportAlias>,
+    pub(crate) files: BTreeMap<PathBuf, FileFacts>,
+    pub(super) targets: BTreeMap<Location, Target>,
+    pub(super) members: BTreeMap<(Location, String), Target>,
+    mdx_imports: BTreeMap<(PathBuf, String), Target>,
+}
+
+impl WorkspaceAnalysis {
+    pub fn files(&self) -> impl Iterator<Item = &FileFacts> {
+        self.files.values()
+    }
+    pub fn file(&self, path: &Path) -> Option<&FileFacts> {
+        self.files.get(path)
+    }
+    /// Resolve an identifier, import binding, named export or opening tag name.
+    pub fn resolve(&self, path: &Path, span: Span) -> Result<&Resolution, UnknownReason> {
+        self.targets
+            .get(&Location {
+                path: path.into(),
+                span,
+            })
+            .ok_or(UnknownReason::Unresolved)?
+            .as_ref()
+            .map_err(|r| *r)
+    }
+    pub fn value(&self, path: &Path, span: Span) -> Option<&StaticValue> {
+        let file = self.file(path)?;
+        file.value(span).or_else(|| {
+            let target = &self.resolve(path, span).ok()?.definition;
+            self.file(&target.path)?.value(target.span)
+        })
+    }
+    pub fn references_to<'a>(&'a self, target: &'a Location) -> impl Iterator<Item = &'a Location> {
+        self.targets.iter().filter_map(move |(site, res)| {
+            (res.as_ref().is_ok_and(|r| &r.definition == target) && site != target).then_some(site)
+        })
+    }
+    pub fn callers<'a>(
+        &'a self,
+        target: &'a Location,
+    ) -> impl Iterator<Item = (&'a Path, &'a ElementFact)> {
+        self.files().flat_map(move |f| {
+            f.elements.iter().filter_map(move |e| {
+                self.resolve(&f.path, e.name_span)
+                    .is_ok_and(|r| &r.definition == target)
+                    .then_some((f.path.as_path(), e))
+            })
+        })
+    }
+    pub(crate) fn mdx_import(&self, path: &Path, source: &str) -> Option<&Resolution> {
+        self.mdx_imports
+            .get(&(path.into(), source.into()))?
+            .as_ref()
+            .ok()
+    }
+    pub(crate) fn link(&mut self, workspace: &Workspace, mdx: &[(PathBuf, String)]) {
+        self.import_aliases = collect_import_aliases(workspace);
+        let paths = workspace
+            .apps
+            .iter()
+            .flat_map(|a| &a.files)
+            .filter(|f| {
+                matches!(
+                    f.kind,
+                    WorkspaceFileKind::Component | WorkspaceFileKind::Astro
+                )
+            })
+            .map(|f| f.relative_path.as_path())
+            .collect();
+        let resolver = ModuleResolver {
+            workspace,
+            import_aliases: &self.import_aliases,
+            paths,
+        };
+        let mut linker = Linker {
+            files: &self.files,
+            resolver,
+            cache: BTreeMap::new(),
+            visiting: BTreeSet::new(),
+        };
+        for (path, source) in mdx {
+            self.mdx_imports.insert(
+                (path.clone(), source.clone()),
+                linker.import(path, source, "default"),
+            );
+        }
+        for (path, f) in &self.files {
+            let site = |span| Location {
+                path: path.clone(),
+                span,
+            };
+            for decl in &f.module.declarations {
+                self.targets.insert(
+                    site(decl.span),
+                    Ok(Resolution {
+                        definition: site(decl.span),
+                        via: vec![],
+                    }),
+                );
+            }
+            for import in &f.module.imports {
+                for b in &import.bindings {
+                    let target = if b.type_only {
+                        Err(UnknownReason::Unresolved)
+                    } else {
+                        linker.import(path, &import.source, &b.exported)
+                    };
+                    self.targets.insert(site(b.span), via(target, site(b.span)));
+                }
+            }
+            if f.astro.is_some() {
+                self.targets
+                    .insert(site(Span::empty(0)), linker.resolve(path, "default"));
+            }
+            for export in &f.module.exports {
+                // An export-star span stands for several distinct definitions.
+                if !export.type_only && export.name != "*" {
+                    self.targets
+                        .entry(site(export.span))
+                        .or_insert_with(|| linker.resolve(path, &export.name));
+                }
+            }
+            for r in &f.module.references {
+                if let Some(binding) = r.binding {
+                    let target = self
+                        .targets
+                        .get(&site(binding))
+                        .cloned()
+                        .unwrap_or(Err(UnknownReason::Unresolved));
+                    self.targets.insert(site(r.span), target);
+                }
+            }
+            let mut members = BTreeSet::new();
+            for expr in f.recipes.values() {
+                expr.members(&mut members);
+            }
+            for e in &f.elements {
+                if let (Some(binding), Some((_, member))) = (e.binding, e.name.split_once('.')) {
+                    members.insert((binding, member.to_owned()));
+                }
+            }
+            for (binding, name) in members {
+                let origin = site(binding);
+                if let Some(target) =
+                    linker.namespace_member(&origin, self.targets.get(&origin), &name)
+                {
+                    self.members.insert((origin, name), target);
+                }
+            }
+            resolve_elements(f, &self.members, &mut self.targets);
+        }
+        evaluate::workspace(self);
+    }
+}
+
+fn resolve_elements(
+    f: &FileFacts,
+    members: &BTreeMap<(Location, String), Target>,
+    targets: &mut BTreeMap<Location, Target>,
+) {
+    let site = |span| Location {
+        path: f.path.clone(),
+        span,
+    };
+    for e in &f.elements {
+        let result = if e.name == "Astro.self" && f.astro.is_some() {
+            Ok(Resolution {
+                definition: site(Span::empty(0)),
+                via: vec![],
+            })
+        } else if let Some(binding) = e.binding {
+            if let Some((_, member)) = e.name.split_once('.') {
+                members
+                    .get(&(site(binding), member.to_owned()))
+                    .cloned()
+                    .unwrap_or(Err(UnknownReason::Unresolved))
+            } else {
+                targets
+                    .get(&site(binding))
+                    .cloned()
+                    .unwrap_or(Err(UnknownReason::Unresolved))
+            }
+        } else {
+            continue;
+        };
+        targets.insert(site(e.name_span), result);
+    }
+}
+
+fn via(target: Target, location: Location) -> Target {
+    target.map(|mut t| {
+        t.via.insert(0, location);
+        t
+    })
+}
+
+struct Linker<'a> {
+    files: &'a BTreeMap<PathBuf, FileFacts>,
+    resolver: ModuleResolver<'a>,
+    cache: BTreeMap<(PathBuf, String), Target>,
+    visiting: BTreeSet<(PathBuf, String)>,
+}
+
+impl Linker<'_> {
+    // Member access on ordinary imported constants stays in the evaluator.
+    // Only a namespace import or namespace export can introduce a module edge.
+    fn namespace_member(
+        &mut self,
+        site: &Location,
+        binding: Option<&Target>,
+        name: &str,
+    ) -> Option<Target> {
+        let module = &self.files.get(&site.path)?.module;
+        if let Some(i) = module.imports.iter().find(|i| {
+            i.bindings
+                .iter()
+                .any(|b| !b.type_only && b.span == site.span && b.exported == "*")
+        }) {
+            return Some(via(self.import(&site.path, &i.source, name), site.clone()));
+        }
+        let binding = binding?.as_ref().ok()?;
+        let def = &binding.definition;
+        let source = self
+            .files
+            .get(&def.path)?
+            .module
+            .exports
+            .iter()
+            .find(|e| e.span == def.span && e.local == "*" && e.name != "*")?
+            .source
+            .as_ref()?;
+        let mut result = via(self.import(&def.path, source, name), def.clone());
+        if let Ok(resolution) = &mut result {
+            resolution.via.splice(0..0, binding.via.iter().cloned());
+        }
+        Some(result)
+    }
+
+    fn import(&mut self, path: &Path, source: &str, name: &str) -> Target {
+        let next = self.resolver.resolve_module(path, source)?;
+        self.resolve(&next, name)
+    }
+    fn resolve(&mut self, path: &Path, name: &str) -> Target {
+        let key = (path.to_path_buf(), name.to_owned());
+        if let Some(target) = self.cache.get(&key) {
+            return target.clone();
+        }
+        if self.visiting.len() >= 64 {
+            return Err(UnknownReason::Limit);
+        }
+        if !self.visiting.insert(key.clone()) {
+            return Err(UnknownReason::Cycle);
+        }
+        let result = self.find(path, name);
+        self.visiting.remove(&key);
+        if !matches!(result, Err(UnknownReason::Cycle | UnknownReason::Limit)) {
+            self.cache.insert(key, result.clone());
+        }
+        result
+    }
+    fn find(&mut self, path: &Path, name: &str) -> Target {
+        let file = self.files.get(path).ok_or(UnknownReason::Unresolved)?;
+        if !file.server_complete() {
+            return Err(if file.is_readable() {
+                UnknownReason::Syntax
+            } else {
+                UnknownReason::Unreadable
+            });
+        }
+        let site = |span| Location {
+            path: path.to_owned(),
+            span,
+        };
+        let local = |span| {
+            Ok(Resolution {
+                definition: site(span),
+                via: vec![],
+            })
+        };
+        if file.astro.is_some() && name == "default" {
+            return local(Span::empty(0));
+        }
+        let m = &file.module;
+        if let Some(e) = m
+            .exports
+            .iter()
+            .find(|e| !e.type_only && e.name == name && name != "*")
+        {
+            if e.local == "*" {
+                return local(e.span);
+            }
+            if let Some(src) = &e.source {
+                return via(self.import(path, src, &e.local), site(e.span));
+            }
+            if e.local == "default" {
+                return local(e.span);
+            }
+            for import in &m.imports {
+                if let Some(b) = import
+                    .bindings
+                    .iter()
+                    .find(|b| b.name == e.local && !b.type_only)
+                {
+                    return via(
+                        via(self.import(path, &import.source, &b.exported), site(b.span)),
+                        site(e.span),
+                    );
+                }
+            }
+            let decl = m
+                .declarations
+                .iter()
+                .find(|d| d.root && d.name == e.local)
+                .ok_or(UnknownReason::Unresolved)?;
+            return local(decl.span);
+        }
+        if name == "default" || name == "*" {
+            return Err(UnknownReason::Unresolved);
+        }
+        let mut found: Option<Resolution> = None;
+        let mut failure = None;
+        for edge in m.exports.iter().filter(|e| e.name == "*" && !e.type_only) {
+            let Some(src) = &edge.source else { continue };
+            let next = self.resolver.resolve_module(path, src)?;
+            match via(self.resolve(&next, name), site(edge.span)) {
+                Ok(target) => {
+                    if found
+                        .as_ref()
+                        .is_some_and(|prev| prev.definition != target.definition)
+                    {
+                        return Err(UnknownReason::Ambiguous);
+                    }
+                    found = Some(target);
+                }
+                Err(UnknownReason::Unresolved) => {}
+                Err(reason) => failure = Some(reason),
+            }
+        }
+        if let Some(reason) = failure {
+            return Err(reason);
+        }
+        found.ok_or(UnknownReason::Unresolved)
+    }
+}

@@ -9,7 +9,7 @@ mod files;
 mod modules;
 mod paths;
 mod registry;
-mod resolve;
+pub(crate) mod resolve;
 mod routes;
 mod rules;
 

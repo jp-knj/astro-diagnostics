@@ -1,4 +1,3 @@
-pub(crate) mod component_interactivity;
 pub(crate) mod component_props;
 pub(crate) mod frontmatter;
 pub(crate) mod headings;

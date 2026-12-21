@@ -1,0 +1,9 @@
+---
+import { Panel as Card, imageProps, base } from "../components";
+const path = `${base}/intro`;
+---
+<h1>ようこそ {base}{false}{null}</h1>
+<Card {...{ title: "From spread" }} title="Example">
+  <a slot="footer" id="more" href={path}>Read</a>
+</Card>
+<img {...imageProps} alt="Diagram" src="/diagram.svg" />

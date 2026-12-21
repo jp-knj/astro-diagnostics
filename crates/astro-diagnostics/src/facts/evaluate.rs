@@ -1,0 +1,469 @@
+//! A small, closed expression language. No JavaScript is run by the analyzer.
+use super::*;
+use oxc_ast::ast::{Expression, ObjectPropertyKind, PropertyKey, PropertyKind};
+use oxc_semantic::Scoping;
+use oxc_syntax::operator::BinaryOperator;
+use std::collections::BTreeSet;
+use StaticValue::{Object, PartialObject, Unknown};
+use UnknownReason::{Dynamic, Limit, Unresolved};
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Expr {
+    Value(StaticValue),
+    Ref(Span),
+    Member(Box<Self>, String),
+    Object(Vec<(Option<String>, Self)>),
+    Add(Box<Self>, Box<Self>),
+    Template(Vec<Self>),
+    Heading(Vec<Self>),
+}
+impl Expr {
+    pub(super) fn dynamic() -> Self {
+        Self::Value(Unknown(Dynamic))
+    }
+    pub(super) fn lower(expr: &Expression<'_>, s: &Scoping) -> Self {
+        Self::lower_inner(expr, s, 0)
+    }
+    fn lower_inner(expr: &Expression<'_>, s: &Scoping, depth: usize) -> Self {
+        if depth >= 64 {
+            return Self::Value(Unknown(Limit));
+        }
+        let lower = |e: &Expression<'_>| Self::lower_inner(e, s, depth + 1);
+        let string = |v: &str| Self::Value(StaticValue::String(v.into()));
+        match expr.get_inner_expression() {
+            Expression::StringLiteral(l) => string(&l.value),
+            Expression::NumericLiteral(l) => Self::Value(StaticValue::Number(l.value)),
+            Expression::BooleanLiteral(l) => Self::Value(StaticValue::Boolean(l.value)),
+            Expression::NullLiteral(_) => Self::Value(StaticValue::Null),
+            Expression::Identifier(id) => id
+                .reference_id
+                .get()
+                .and_then(|r| s.get_reference(r).symbol_id())
+                .map_or_else(Self::dynamic, |sym| {
+                    Self::Ref(extract::range(s.symbol_span(sym)))
+                }),
+            Expression::StaticMemberExpression(m) => {
+                Self::Member(Box::new(lower(&m.object)), m.property.name.to_string())
+            }
+            Expression::ComputedMemberExpression(m) => {
+                if let Expression::StringLiteral(key) = &m.expression {
+                    Self::Member(Box::new(lower(&m.object)), key.value.to_string())
+                } else {
+                    Self::dynamic()
+                }
+            }
+            Expression::BinaryExpression(b) if b.operator == BinaryOperator::Addition => {
+                Self::Add(Box::new(lower(&b.left)), Box::new(lower(&b.right)))
+            }
+            Expression::TemplateLiteral(t) => {
+                let mut parts = Vec::new();
+                for (index, quasi) in t.quasis.iter().enumerate() {
+                    let Some(cooked) = quasi.value.cooked else {
+                        return Self::dynamic();
+                    };
+                    parts.push(string(&cooked));
+                    if let Some(e) = t.expressions.get(index) {
+                        parts.push(lower(e));
+                    }
+                }
+                Self::Template(parts)
+            }
+            Expression::ObjectExpression(o) => {
+                let mut entries = Vec::new();
+                for item in &o.properties {
+                    match item {
+                        ObjectPropertyKind::ObjectProperty(p) => {
+                            if p.computed && !matches!(p.key, PropertyKey::StringLiteral(_)) {
+                                entries.push((None, Self::dynamic()));
+                                continue;
+                            }
+                            let Some(key) = p.key.static_name() else {
+                                entries.push((None, Self::dynamic()));
+                                continue;
+                            };
+                            if key == "__proto__" && !p.computed && !p.shorthand && !p.method {
+                                entries.push((None, Self::dynamic()));
+                                continue;
+                            }
+                            let value = if p.kind == PropertyKind::Init && !p.method {
+                                lower(&p.value)
+                            } else {
+                                Self::dynamic()
+                            };
+                            entries.push((Some(key.to_string()), value));
+                        }
+                        ObjectPropertyKind::SpreadProperty(p) => {
+                            entries.push((None, lower(&p.argument)));
+                        }
+                    }
+                }
+                Self::Object(entries)
+            }
+            _ => Self::dynamic(),
+        }
+    }
+    pub(super) fn members(&self, out: &mut BTreeSet<(Span, String)>) {
+        match self {
+            Self::Member(obj, key) => {
+                if let Self::Ref(span) = **obj {
+                    out.insert((span, key.clone()));
+                } else {
+                    obj.members(out);
+                }
+            }
+            Self::Object(items) => {
+                for (_, e) in items {
+                    e.members(out);
+                }
+            }
+            Self::Template(items) | Self::Heading(items) => {
+                for e in items {
+                    e.members(out);
+                }
+            }
+            Self::Add(l, r) => {
+                l.members(out);
+                r.members(out);
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn standalone(file: FileFacts) -> FileFacts {
+    let mut analysis = WorkspaceAnalysis::default();
+    let path = file.path.clone();
+    analysis.files.insert(path.clone(), file);
+    workspace(&mut analysis);
+    analysis.files.remove(&path).unwrap()
+}
+
+pub(super) fn workspace(ws: &mut WorkspaceAnalysis) {
+    let mut unsafe_objects = BTreeSet::new();
+    for (path, f) in &ws.files {
+        for reference in f
+            .module
+            .references
+            .iter()
+            .filter(|r| !r.type_only && r.escapes_object)
+        {
+            if let Some(span) = reference.binding {
+                unsafe_objects.insert(ws.resolve(path, span).map_or_else(
+                    |_| Location {
+                        path: path.clone(),
+                        span,
+                    },
+                    |r| r.definition.clone(),
+                ));
+            }
+        }
+    }
+    let mut evaluator = Evaluator {
+        ws,
+        unsafe_objects,
+        visiting: BTreeSet::new(),
+        cache: BTreeMap::new(),
+    };
+    for (path, file) in &ws.files {
+        for span in file.recipes.keys().copied() {
+            evaluator.value(
+                &Location {
+                    path: path.clone(),
+                    span,
+                },
+                0,
+            );
+        }
+        for binding in file
+            .module
+            .imports
+            .iter()
+            .flat_map(|i| &i.bindings)
+            .filter(|b| !b.type_only)
+        {
+            let site = Location {
+                path: path.clone(),
+                span: binding.span,
+            };
+            let result = evaluator.reference(&site, 0);
+            evaluator.cache.insert(site, result);
+        }
+    }
+    for (site, value) in evaluator.cache {
+        if let Some(file) = ws.files.get_mut(&site.path) {
+            file.values.insert(site.span, value);
+        }
+    }
+    for f in ws.files.values_mut() {
+        assemble(f);
+    }
+}
+
+struct Evaluator<'a> {
+    ws: &'a WorkspaceAnalysis,
+    unsafe_objects: BTreeSet<Location>,
+    visiting: BTreeSet<Location>,
+    cache: BTreeMap<Location, StaticValue>,
+}
+
+impl Evaluator<'_> {
+    fn reference(&mut self, site: &Location, depth: usize) -> StaticValue {
+        match self.ws.targets.get(site) {
+            Some(Ok(r)) => self.value(&r.definition, depth + 1),
+            Some(Err(reason)) => Unknown(*reason),
+            None => self.value(site, depth + 1),
+        }
+    }
+    fn value(&mut self, site: &Location, depth: usize) -> StaticValue {
+        if let Some(value) = self.cache.get(site) {
+            return value.clone();
+        }
+        if depth > 64 {
+            return Unknown(Limit);
+        }
+        if !self.visiting.insert(site.clone()) {
+            return Unknown(UnknownReason::Cycle);
+        }
+        let mut result = self
+            .ws
+            .files
+            .get(&site.path)
+            .and_then(|f| f.recipes.get(&site.span))
+            .map_or(Unknown(Unresolved), |expr| {
+                self.expr(&site.path, expr, depth)
+            });
+        if matches!(result, Object(_) | PartialObject { .. }) && self.unsafe_objects.contains(site)
+        {
+            result = Unknown(UnknownReason::MutatedOrEscaped);
+        }
+        self.visiting.remove(site);
+        self.cache.insert(site.clone(), result.clone());
+        result
+    }
+    fn expr(&mut self, path: &Path, expr: &Expr, depth: usize) -> StaticValue {
+        if depth > 64 {
+            return Unknown(Limit);
+        }
+        let site = |span| Location {
+            path: path.to_owned(),
+            span,
+        };
+        let next = depth + 1;
+        match expr {
+            Expr::Value(v) => v.clone(),
+            Expr::Ref(span) => self.reference(&site(*span), depth),
+            Expr::Member(obj, key) => {
+                if let Expr::Ref(binding) = **obj {
+                    if let Some(target) = self.ws.members.get(&(site(binding), key.clone())) {
+                        return match target {
+                            Ok(r) => self.value(&r.definition, next),
+                            Err(reason) => Unknown(*reason),
+                        };
+                    }
+                }
+                match self.expr(path, obj, next) {
+                    Object(mut entries) => entries.remove(key).unwrap_or(Unknown(Unresolved)),
+                    PartialObject {
+                        mut properties,
+                        unknown,
+                    } => properties.remove(key).unwrap_or(Unknown(unknown)),
+                    Unknown(r) => Unknown(r),
+                    _ => Unknown(Dynamic),
+                }
+            }
+            Expr::Object(items) => {
+                let mut out = BTreeMap::new();
+                let mut uncertainty = None;
+                let mut length = 0;
+                for (key, value) in items {
+                    let v = self.expr(path, value, next);
+                    length += weight(&v);
+                    if length > 65536 {
+                        return Unknown(Limit);
+                    }
+                    if let Some(name) = key {
+                        out.insert(name.clone(), v);
+                    } else {
+                        let (entries, unknown) = spread(v);
+                        if let Some(reason) = unknown {
+                            uncertainty = Some(reason);
+                            for previous in out.values_mut() {
+                                *previous = Unknown(reason);
+                            }
+                        }
+                        out.extend(entries);
+                    }
+                }
+                match uncertainty {
+                    Some(unknown) => PartialObject {
+                        properties: out,
+                        unknown,
+                    },
+                    None => Object(out),
+                }
+            }
+            Expr::Add(left, right) => {
+                let a = self.expr(path, left, next);
+                let b = self.expr(path, right, next);
+                match (&a, &b) {
+                    (StaticValue::String(_), _) | (_, StaticValue::String(_)) => {
+                        concatenate([a, b])
+                    }
+                    (StaticValue::Number(x), StaticValue::Number(y)) => StaticValue::Number(x + y),
+                    (Unknown(r), _) | (_, Unknown(r)) => Unknown(*r),
+                    _ => Unknown(Dynamic),
+                }
+            }
+            Expr::Heading(parts) => {
+                concatenate(parts.iter().map(|item| match self.expr(path, item, next) {
+                    StaticValue::Null | StaticValue::Boolean(_) => {
+                        StaticValue::String(String::new())
+                    }
+                    v => v,
+                }))
+            }
+            Expr::Template(parts) => {
+                concatenate(parts.iter().map(|item| self.expr(path, item, next)))
+            }
+        }
+    }
+}
+fn spread(value: StaticValue) -> (BTreeMap<String, StaticValue>, Option<UnknownReason>) {
+    match value {
+        Object(properties) => (properties, None),
+        PartialObject {
+            properties,
+            unknown,
+        } => (properties, Some(unknown)),
+        Unknown(reason) => (BTreeMap::new(), Some(reason)),
+        StaticValue::Null | StaticValue::Boolean(_) | StaticValue::Number(_) => {
+            (BTreeMap::new(), None)
+        }
+        StaticValue::String(_) => (BTreeMap::new(), Some(Dynamic)),
+    }
+}
+
+fn weight(value: &StaticValue) -> usize {
+    match value {
+        Object(items)
+        | PartialObject {
+            properties: items, ..
+        } => {
+            1 + items
+                .iter()
+                .map(|(k, v)| k.len() + weight(v))
+                .sum::<usize>()
+        }
+        StaticValue::String(s) => 1 + s.len(),
+        _ => 1,
+    }
+}
+fn concatenate(items: impl IntoIterator<Item = StaticValue>) -> StaticValue {
+    let mut text = String::new();
+    for value in items {
+        match value {
+            StaticValue::String(s) => text.push_str(&s),
+            StaticValue::Number(n) if n.fract() == 0.0 && n.abs() < 1e21 => {
+                text.push_str(&if n == 0.0 { "0".into() } else { n.to_string() });
+            }
+            StaticValue::Boolean(b) => text.push_str(if b { "true" } else { "false" }),
+            StaticValue::Null => text.push_str("null"),
+            Unknown(reason) => return Unknown(reason),
+            _ => return Unknown(Dynamic),
+        }
+        if text.len() > 65536 {
+            return Unknown(Limit);
+        }
+    }
+    StaticValue::String(text)
+}
+
+fn assemble(file: &mut FileFacts) {
+    for el in &mut file.elements {
+        // Astro renders duplicate HTML attributes literally. HTML parsing keeps
+        // the first occurrence, whereas JSX/component props use the last one.
+        let html = file.astro.is_some() && el.name.starts_with(char::is_lowercase);
+        for attr in &el.attributes {
+            let value = file.values.get(&attr.span).unwrap_or(&Unknown(Dynamic));
+            let (properties, unknown) = if attr.name.is_some() {
+                (BTreeMap::new(), None)
+            } else {
+                spread(value.clone())
+            };
+            if let Some(reason) = unknown.filter(|_| !html) {
+                el.origins.clear();
+                for v in el.effective.values_mut() {
+                    *v = Unknown(reason);
+                }
+            }
+            let mut assign = |name: String, value: StaticValue| {
+                if html && el.effective.contains_key(&name) {
+                    return;
+                }
+                if let Some(reason) = el.uncertainty.filter(|_| html) {
+                    el.effective.insert(name, Unknown(reason));
+                } else {
+                    el.origins.insert(name.clone(), attr.span);
+                    el.effective.insert(name, value);
+                }
+            };
+            if let Some(name) = &attr.name {
+                assign(name.clone(), value.clone());
+            } else {
+                for (name, value) in properties {
+                    assign(name, value);
+                }
+            }
+            el.uncertainty = unknown.or(el.uncertainty);
+        }
+        if file
+            .issues
+            .iter()
+            .any(|issue| issue.span.start >= el.opening.start && issue.span.start < el.opening.end)
+        {
+            el.uncertainty = Some(UnknownReason::Syntax);
+        }
+        if let Some(astro) = &mut file.astro {
+            if el.name == "img"
+                || file.module.imports.iter().any(|i| {
+                    i.source == "astro:assets"
+                        && i.bindings.iter().any(|b| {
+                            !b.type_only
+                                && Some(b.span) == el.binding
+                                && (matches!(b.exported.as_str(), "Image" | "Picture")
+                                    || (b.exported == "*"
+                                        && matches!(
+                                            el.name.split_once('.'),
+                                            Some((_, "Image" | "Picture"))
+                                        )))
+                        })
+                })
+            {
+                astro.images.push(el.id);
+            }
+            if el.effective.contains_key("href") || el.effective.contains_key("link") {
+                astro.links.push(el.id);
+            }
+            if el.effective.contains_key("id") {
+                astro.ids.push(el.id);
+            }
+        }
+    }
+    if let Some(astro) = &mut file.astro {
+        for heading in &mut astro.headings {
+            let el = &file.elements[heading.element];
+            let value = if el
+                .directives()
+                .any(|a| a.name.as_deref() == Some("set:text"))
+            {
+                el.value("set:text")
+            } else {
+                file.values.get(&el.span)
+            };
+            if let Some(StaticValue::String(s)) = value {
+                heading.text = Some(s.split_whitespace().collect::<Vec<_>>().join(" "));
+            }
+        }
+    }
+    file.recipes.clear();
+}

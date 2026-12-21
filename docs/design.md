@@ -23,8 +23,8 @@ astro-diagnostics-cli (clap, exit codes, astro-diagnostics.toml merge)
        pipeline:  load_workspace → collect_facts → build_context → run rules
        repo:      app-root discovery (astro.config.*), monorepo-aware,
                   file classification (Astro/Markdown/Mdx/Component/PublicAsset)
-       astro:     fact extraction — per-file Facts (imports, headings, islands,
-                  links, images, component_images, props, tree, parse_warnings)
+       facts:     owned FileFacts, workspace resolution and static evaluation
+       astro:     Markdown and MDX extraction, projection into shared rule inputs
        analysis:  AnalysisContext (path/alias resolution, thresholds,
                   route index, suppression, component index) and rules
        diff:      fingerprint-indexed comparison of two CheckReports
@@ -32,23 +32,48 @@ astro-diagnostics-cli (clap, exit codes, astro-diagnostics.toml merge)
        config:    astro-diagnostics.toml (fail-on, disabled-rules, thresholds)
 ```
 
-### Parsing and import usage
+### File facts and module resolution
 
-The Astro compiler's Oxc fork parses frontmatter and template together.
-The semantic builder resolves component references and nested callback
-bindings in the same file. Browser scripts have their own scope. The arena
-is dropped after extraction. Only source ranges, declarations, unused names
-and the template elements needed by checks survive.
+The [Rust API](../crates/astro-diagnostics/README.md#inspect-file-facts)
+exposes owned snapshots. The Astro compiler's Oxc fork parses frontmatter and
+template together. The semantic builder binds references to declarations,
+including callback parameters and isolated browser scripts. Extraction copies
+facts and a small set of expressions for evaluation, then drops the arena.
+A recovered parse can provide both useful elements and `ParseIssue` records.
 
-The template visitor also finds JSX inside expressions. Each opening tag
-appears once, even in a loop. MDX, rendered HTML and syntax recovery still
-use the markup parser. The component index resolves local default and named imports across apps.
-Oxc reads tsconfig inheritance and path mappings. The module graph checks
-extensionless paths, directory indexes and re-exports against the workspace.
-Rules share the resolved call sites, including excluded callers. Browser
-references, hooks and events are attributed to individual JSX/TSX exports.
-Dynamic component selection and spreads can hide props, so the prop rule
-skips those targets.
+Each element has a file-local ID, parent, opening tag, contents, ordered
+attributes, binding and enclosing expression spans. A loop contributes a
+single source occurrence. Astro records slots, fragments, comments, scripts,
+styles, headings and element IDs for images, links and explicit IDs. Props
+keep their declaration, optional flag, destructured binding and default span.
+An incomplete declaration can still expose the known members. JSX and TSX
+record interaction evidence against individual component declarations.
+
+`analyze_workspace` indexes Astro, JS, MJS, TS, JSX and TSX files discovered
+under app source roots. The linker follows local default, named and namespace
+imports, re-exports, directory indexes and per-app tsconfig path mappings.
+Type-only bindings provide no runtime target. Import queries, cycles, ambiguous
+targets and unreadable modules carry an unknown reason. Resolutions identify
+a definition by workspace-relative path and source span, with intermediate
+import and re-export sites in order. The CLI uses the same index and includes
+callers outside the report filters. Markdown and MDX retain their own parsers
+and contribute to diagnostics independently of the public file snapshots.
+
+### Static values and missing evidence
+
+The evaluator reads literals, constant references, object members, additions,
+template strings and object spreads. It never executes project code. Calls,
+mutated or escaped objects and evaluation limits can leave values unknown.
+An object with a dynamic spread can still provide keys and later overrides.
+HTML keeps the first duplicate attribute. Component props keep the last one.
+`ElementFact::origin` gives the supplying attribute or spread when known.
+
+Presence answers whether a key is supplied. A present key can have an
+unknown value. Missing evidence warrants a diagnostic only when absence
+is established and the relevant input is complete. For example, a malformed
+frontmatter block prevents a missing-title report, and a dynamic spread can
+hide a missing image attribute. Reporting an unused prop also needs at least
+one caller and a resolved target.
 
 ### Rule registry
 
@@ -83,11 +108,10 @@ Properties and constraints:
 
 ### Coordinates
 
-Extractors run over a **full-length masked source**: fenced/inline code and
-the frontmatter region are blanked in place (byte-length preserving), so every
-span and line number is source-absolute without per-extractor offset
-bookkeeping. Facts extracted from the frontmatter script (imports, props) are
-shifted to source coordinates by the assembler in `astro.rs`.
+Oxc spans and the public snapshots use half-open byte offsets into the
+original UTF-8 source. A per-file line index handles CRLF and a trailing
+empty line. Markdown and MDX extractors mask code and frontmatter with
+equal-length whitespace to keep offsets in the same coordinate system.
 
 ### Route index and absolute links
 
@@ -143,7 +167,7 @@ sequential (cheap relative to extraction). Measured on cloudflare-docs
 
 When the analysis cannot *prove* a diagnostic, it stays silent. Concrete
 bails: root-absolute links (build-time routing is invisible statically),
-interpolated link targets, spread attributes, unresolvable/bare import
+dynamic link targets, unknown spread keys, unresolvable/bare import
 specifiers, `interface Props extends …`, rest props, `inferSize` images,
 link fragments whose target heading can't be confidently slugged.
 False negatives are acceptable; false positives erode trust in a CI gate.
@@ -167,3 +191,29 @@ False negatives are acceptable; false positives erode trust in a CI gate.
   schema (v1), fingerprint wire format, and diff classification.
 - CLI end-to-end tests spawn the real binary against generated temp repos
   (`crates/astro-diagnostics-cli/tests/cli.rs`).
+
+### Checking the decision model and rendered output
+
+`proofs/Presence.lean` proves the absence conditions over lists of evidence,
+including unknown spreads, no callers and ambiguous target counts. The
+Rust test `matches_lean_decisions` compares the production decisions to a
+checked-in table. CI regenerates that table from Lean. These proofs cover
+the decision model only. Parser and resolver behavior are tested separately.
+
+```sh
+mkdir -p target
+(cd proofs && lake build && lake env lean -DwarningAsError=true --run Main.lean > ../target/decisions.txt)
+diff -u crates/astro-diagnostics/src/facts/decisions.txt target/decisions.txt
+cargo test --locked -p astro-diagnostics matches_lean_decisions
+```
+
+The `astro-reference` job builds a pinned fixture with Node 24.22.3 and
+Astro. The Rust test checks headings, slot placement, links and image
+attributes against the parsed HTML. Run from the repository root with
+Node on the path. Cargo-only runs skip the build comparison.
+
+```sh
+mkdir -p target
+(cd tests/astro-build && npm ci && npm run build && node reference.mjs > ../../target/astro-reference.json)
+ASTRO_REFERENCE="$PWD/target/astro-reference.json" cargo test --locked -p astro-diagnostics --test file_facts -- --ignored
+```

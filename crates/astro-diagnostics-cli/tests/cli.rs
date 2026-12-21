@@ -1054,7 +1054,7 @@ fn unused_component_prop_bails_on_spread_call_site() {
     );
     repo.file(
         "src/pages/index.astro",
-        "---\nimport Card from \"../components/Card.astro\";\nconst rest = {};\n---\n<Card {...rest} title=\"Hi\" />\n",
+        "---\nimport Card from \"../components/Card.astro\";\nconst rest = getProps();\n---\n<Card {...rest} title=\"Hi\" />\n",
     );
 
     let json = check_json_for_rule(&repo, "unused-component-prop");
@@ -2152,4 +2152,56 @@ fn interactive_exports_do_not_contaminate_siblings_or_shadowed_calls() {
             .unwrap()
             .contains(&format!("`{name}`"))));
     }
+}
+
+#[test]
+fn constant_spreads_prove_missing_props_and_image_attributes() {
+    let repo = AstroRepo::new("known-spread");
+    repo.file("astro.config.mjs", "export default {}");
+    repo.file(
+        "src/data.ts",
+        "export const props = {}; export const size = { width: 50 };",
+    );
+    repo.file(
+        "src/components/Card.astro",
+        "---\ninterface Props { project: string }\n---\n<div/>",
+    );
+    repo.file("src/pages/a.astro","---\nimport Card from '../components/Card';\nimport {props, size} from '../data';\n---\n<Card {...props} />\n<img {...size} alt='Example' />\n<img {...runtime} />");
+    let props = check_json_for_rule(&repo, "unused-component-prop");
+    assert_eq!(
+        diagnostics_for_rule(&props, "unused-component-prop").len(),
+        1
+    );
+    let dims = check_json_for_rule(&repo, "image-missing-dimensions");
+    let matches = diagnostics_for_rule(&dims, "image-missing-dimensions");
+    assert_eq!(matches.len(), 1);
+    assert!(matches[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("missing height"));
+}
+
+#[test]
+fn props_supplied_by_jsx_callers_are_used() {
+    let repo = AstroRepo::new("tsx-caller");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file(
+        "src/Card.astro",
+        "---\ninterface Props { title: string; category: string }\n---\n<slot/>",
+    );
+    repo.file(
+        "src/pages/index.astro",
+        "---\nimport Card from '../Card.astro';\n---\n<Card />",
+    );
+    repo.file(
+        "src/View.tsx",
+        "import Card from './Card.astro'; export const View = () => <Card title='TSX' />;",
+    );
+    let json = check_json_for_rule(&repo, "unused-component-prop");
+    let diagnostics = diagnostics_for_rule(&json, "unused-component-prop");
+    assert_eq!(diagnostics.len(), 1, "{json:#?}");
+    assert!(diagnostics[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("category"));
 }

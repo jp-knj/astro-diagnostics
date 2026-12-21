@@ -1,0 +1,30 @@
+merge absent absent absent
+merge absent present present
+merge absent unknown unknown
+missing absent false false
+unused absent 0 false false
+unused absent 1 false false
+missing absent true true
+unused absent 0 true false
+unused absent 1 true true
+merge present absent present
+merge present present present
+merge present unknown present
+missing present false false
+unused present 0 false false
+unused present 1 false false
+missing present true false
+unused present 0 true false
+unused present 1 true false
+merge unknown absent unknown
+merge unknown present present
+merge unknown unknown unknown
+missing unknown false false
+unused unknown 0 false false
+unused unknown 1 false false
+missing unknown true false
+unused unknown 0 true false
+unused unknown 1 true false
+unique 0 false
+unique 1 true
+unique 2 false
