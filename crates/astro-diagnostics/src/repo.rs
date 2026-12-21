@@ -294,7 +294,7 @@ impl WorkspaceFileKind {
             Some("astro") => Some(Self::Astro),
             Some("md") => Some(Self::Markdown),
             Some("mdx") => Some(Self::Mdx),
-            Some("jsx" | "tsx") => Some(Self::Component),
+            Some("jsx" | "tsx" | "ts" | "js" | "mjs") => Some(Self::Component),
             _ => None,
         }
     }

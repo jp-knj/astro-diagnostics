@@ -52,7 +52,15 @@ pub(crate) fn collect_facts(workspace: &Workspace) -> FactsStore {
         .apps
         .iter()
         .flat_map(|app| app.files.iter().map(move |file| (app, file)))
-        .filter(|(_, file)| file.kind != WorkspaceFileKind::PublicAsset)
+        // Barrel modules are read on demand by the module graph.
+        .filter(|(_, file)| {
+            file.kind != WorkspaceFileKind::PublicAsset
+                && (file.kind != WorkspaceFileKind::Component
+                    || matches!(
+                        file.relative_path.extension().and_then(|e| e.to_str()),
+                        Some("jsx" | "tsx")
+                    ))
+        })
         .collect::<Vec<_>>();
 
     // Per-file extraction is independent (read + parse dominates wall clock);

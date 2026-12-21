@@ -1,132 +1,181 @@
-//! Decides whether a JSX/TSX component source hydrates browser behaviour.
-//! Resolution and memoization live on `AnalysisContext`
-//! ([`imported_component_is_interactive`](crate::analysis::AnalysisContext::imported_component_is_interactive));
-//! this module owns only the source-level judgement.
-
-use std::path::Path;
-
-use biome_js_parser::{parse, JsParserOptions};
-use biome_js_semantic::{semantic_model, SemanticModel, SemanticModelOptions};
-use biome_js_syntax::{
-    AnyJsExpression, JsCallExpression, JsFileSource, JsNamedImportSpecifier, JsReferenceIdentifier,
-    JsStaticMemberExpression, JsSyntaxKind, JsxAttribute,
+//! Map browser-dependent code to its exported component, including local aliases.
+use oxc_allocator::Allocator;
+use oxc_ast::{
+    ast::{
+        Declaration, ExportDefaultDeclarationKind, Expression, IdentifierReference,
+        ImportDeclarationSpecifier, JSXAttributeName, Program, Statement,
+    },
+    AstKind,
 };
-use biome_rowan::AstNode;
+use oxc_parser::Parser;
+use oxc_semantic::{Scoping, SemanticBuilder};
+use oxc_span::{GetSpan, SourceType, Span};
+use oxc_syntax::symbol::SymbolId;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
-/// Whether an (already sanitized) import specifier names a JSX/TSX component.
 pub(crate) fn is_jsx_component_source(source: &str) -> bool {
-    let Some((_, ext)) = source.rsplit_once('.') else {
-        return false;
-    };
-    ext.eq_ignore_ascii_case("jsx") || ext.eq_ignore_ascii_case("tsx")
+    matches!(source.rsplit_once('.'), Some((_, "tsx" | "jsx")))
 }
 
-pub(crate) fn component_source_is_interactive(source: &str, path: &Path) -> bool {
-    let source_type = match path.extension().and_then(|ext| ext.to_str()) {
-        Some(ext) if ext.eq_ignore_ascii_case("tsx") => JsFileSource::tsx(),
-        Some(ext) if ext.eq_ignore_ascii_case("jsx") => JsFileSource::jsx(),
-        _ => return false,
+pub(crate) fn interactive_exports(source: &str, path: &Path) -> BTreeSet<String> {
+    let arena = Allocator::default();
+    let Ok(kind) = SourceType::from_path(path) else {
+        return BTreeSet::new();
     };
-
-    let parsed = parse(source, source_type, JsParserOptions::default());
-    let syntax = parsed.syntax();
-    if syntax
-        .descendants()
-        .filter_map(JsxAttribute::cast)
-        .any(|attr| {
-            attr.initializer().is_some()
-                && attr
-                    .name_value_token()
-                    .is_some_and(|name| is_jsx_event_attribute(name.text_trimmed()))
-        })
-    {
-        return true;
+    let parsed = Parser::new(&arena, source, kind).parse();
+    if parsed.panicked {
+        return BTreeSet::new();
     }
-
-    if parsed.has_errors() {
-        return false;
-    }
-    let model = semantic_model(&parsed.tree(), SemanticModelOptions::default());
-    model
-        .all_unresolved_references()
-        .filter_map(|reference| JsReferenceIdentifier::cast_ref(reference.syntax()))
-        .any(|id| is_browser_reference(&id))
-        || syntax
-            .descendants()
-            .filter_map(JsCallExpression::cast)
-            .any(|call| {
-                call.callee()
-                    .is_ok_and(|callee| is_interactive_call(callee.omit_parentheses(), &model))
-            })
-}
-
-fn is_browser_reference(id: &JsReferenceIdentifier) -> bool {
-    let Some(parent) = id.syntax().parent() else {
-        return false;
-    };
-    // Type queries such as `typeof window` do not read a browser global.
-    if !matches!(
-        parent.kind(),
-        JsSyntaxKind::JS_IDENTIFIER_EXPRESSION | JsSyntaxKind::JS_SHORTHAND_PROPERTY_OBJECT_MEMBER
-    ) {
-        return false;
-    }
-    if id.is_global_this() {
-        return parent
-            .parent()
-            .and_then(JsStaticMemberExpression::cast)
-            .and_then(|member| member.member().ok()?.value_token().ok())
-            .is_some_and(|name| is_browser_global(name.text_trimmed()));
-    }
-    id.name().is_ok_and(|name| is_browser_global(name.text()))
-}
-
-fn is_interactive_call(callee: AnyJsExpression, model: &SemanticModel) -> bool {
-    match callee {
-        AnyJsExpression::JsIdentifierExpression(identifier) => identifier
-            .name()
-            .is_ok_and(|id| is_hook_reference(&id, model)),
-        AnyJsExpression::JsStaticMemberExpression(member) => {
-            let Ok(name) = member.member().and_then(|name| name.value_token()) else {
-                return false;
-            };
-            if name.text_trimmed() == "addEventListener" {
-                return true;
+    let semantics = SemanticBuilder::new().build(&parsed.program);
+    let semantic = &semantics.semantic;
+    let scopes = semantic.scoping();
+    let hooks = imported_hooks(&parsed.program);
+    let valid = parsed.errors.is_empty();
+    let mut signals = Vec::new();
+    for node in semantic.nodes().iter() {
+        let active = match node.kind() {
+            AstKind::JSXAttribute(attr) => {
+                attr.value.is_some()
+                    && matches!(&attr.name, JSXAttributeName::Identifier(id) if is_jsx_event_attribute(&id.name))
             }
-            // A namespace import or a global such as React can supply hooks.
-            let Ok(AnyJsExpression::JsIdentifierExpression(object)) =
-                member.object().map(AnyJsExpression::omit_parentheses)
-            else {
-                return false;
-            };
-            is_hook_name(name.text_trimmed())
-                && object.name().is_ok_and(|id| {
-                    model
-                        .binding(&id)
-                        .is_none_or(|binding| binding.is_imported())
-                })
+            AstKind::IdentifierReference(id) if valid => id.reference_id.get().is_some_and(|rid| {
+                let reference = scopes.get_reference(rid);
+                reference.symbol_id().is_none()
+                    && reference.is_value()
+                    && is_browser_global(&id.name)
+            }),
+            AstKind::StaticMemberExpression(member)
+                if valid && is_browser_global(&member.property.name) =>
+            {
+                member
+                    .object
+                    .get_identifier_reference()
+                    .is_some_and(|obj| obj.name == "globalThis" && symbol(obj, scopes).is_none())
+            }
+            AstKind::CallExpression(call) if valid => {
+                interactive_call(call.callee.get_inner_expression(), scopes, &hooks)
+            }
+            _ => false,
+        };
+        if active {
+            signals.push(node.kind().span());
+        }
+    }
+    exports(&parsed.program, &signals)
+}
+
+fn symbol(id: &IdentifierReference<'_>, scopes: &Scoping) -> Option<SymbolId> {
+    scopes.get_reference(id.reference_id.get()?).symbol_id()
+}
+
+fn imported_hooks(program: &Program<'_>) -> BTreeSet<SymbolId> {
+    let mut hooks = BTreeSet::new();
+    for stmt in &program.body {
+        let Statement::ImportDeclaration(decl) = stmt else {
+            continue;
+        };
+        for spec in decl.specifiers.iter().flatten() {
+            if let ImportDeclarationSpecifier::ImportSpecifier(s) = spec {
+                if is_hook_name(&s.imported.name()) {
+                    hooks.extend(s.local.symbol_id.get());
+                }
+            }
+        }
+    }
+    hooks
+}
+
+fn interactive_call(callee: &Expression<'_>, scopes: &Scoping, hooks: &BTreeSet<SymbolId>) -> bool {
+    match callee {
+        Expression::Identifier(id) => {
+            symbol(id, scopes).map_or_else(|| is_hook_name(&id.name), |s| hooks.contains(&s))
+        }
+        Expression::StaticMemberExpression(member) => {
+            let name = &member.property.name;
+            name == "addEventListener"
+                || (is_hook_name(name)
+                    && member.object.get_identifier_reference().is_some_and(|obj| {
+                        symbol(obj, scopes).is_none_or(|s| scopes.symbol_flags(s).is_import())
+                    }))
         }
         _ => false,
     }
 }
 
-fn is_hook_reference(id: &JsReferenceIdentifier, model: &SemanticModel) -> bool {
-    if let Some(binding) = model.binding(id) {
-        if !binding.is_imported() {
-            return false;
-        }
-        // Resolve the call before matching an alias, so a shadowing parameter
-        // cannot be mistaken for the imported hook.
-        if let Some(specifier) = binding.tree().parent::<JsNamedImportSpecifier>() {
-            return specifier
-                .name()
-                .and_then(|name| name.value())
-                .is_ok_and(|name| is_hook_name(name.text_trimmed()));
+fn exports(program: &Program<'_>, signals: &[Span]) -> BTreeSet<String> {
+    let mut locals = BTreeSet::new();
+    let mut aliases = BTreeMap::new();
+    let mut result = BTreeSet::new();
+    let contains = |span: Span| signals.iter().any(|&site| span.contains_inclusive(site));
+    for stmt in &program.body {
+        let (declaration, public) = match stmt {
+            Statement::ExportNamedDeclaration(export)
+                if export.source.is_none() && !export.export_kind.is_type() =>
+            {
+                for spec in &export.specifiers {
+                    if !spec.export_kind.is_type() {
+                        aliases.insert(
+                            spec.exported.name().to_string(),
+                            spec.local.name().to_string(),
+                        );
+                    }
+                }
+                (export.declaration.as_ref(), true)
+            }
+            Statement::ExportDefaultDeclaration(export) => {
+                if let ExportDefaultDeclarationKind::Identifier(id) = &export.declaration {
+                    aliases.insert("default".to_owned(), id.name.to_string());
+                } else if contains(export.span) {
+                    result.insert("default".to_owned());
+                }
+                continue;
+            }
+            _ => (stmt.as_declaration(), false),
+        };
+        let mut register = |name: &str, span: Span| {
+            if contains(span) {
+                locals.insert(name.to_owned());
+                if public {
+                    result.insert(name.to_owned());
+                }
+            }
+        };
+        match declaration {
+            Some(Declaration::FunctionDeclaration(def)) => {
+                if let Some(id) = &def.id {
+                    register(&id.name, def.span);
+                }
+            }
+            Some(Declaration::ClassDeclaration(def)) => {
+                if let Some(id) = &def.id {
+                    register(&id.name, def.span);
+                }
+            }
+            Some(Declaration::VariableDeclaration(vars)) => {
+                for var in &vars.declarations {
+                    if let Some(id) = var.id.get_binding_identifier() {
+                        register(&id.name, var.span);
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    id.name().is_ok_and(|name| is_hook_name(name.text()))
+    for (exported, local) in aliases {
+        if locals.contains(&local) {
+            result.insert(exported);
+        }
+    }
+    result
 }
 
+#[cfg(test)]
+fn component_source_is_interactive(source: &str, path: &Path) -> bool {
+    !interactive_exports(source, path).is_empty()
+}
 fn is_hook_name(token: &str) -> bool {
     matches!(
         token,

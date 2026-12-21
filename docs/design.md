@@ -26,7 +26,7 @@ astro-diagnostics-cli (clap, exit codes, astro-diagnostics.toml merge)
        astro:     fact extraction — per-file Facts (imports, headings, islands,
                   links, images, component_images, props, tree, parse_warnings)
        analysis:  AnalysisContext (path/alias resolution, thresholds,
-                  route index, suppression, interactivity memo) and rules
+                  route index, suppression, component index) and rules
        diff:      fingerprint-indexed comparison of two CheckReports
        report:    text / JSON (schema v1, stable) / HTML renderers
        config:    astro-diagnostics.toml (fail-on, disabled-rules, thresholds)
@@ -42,7 +42,13 @@ and the template elements needed by checks survive.
 
 The template visitor also finds JSX inside expressions. Each opening tag
 appears once, even in a loop. MDX, rendered HTML and syntax recovery still
-use the markup parser. JSX/TSX component interactivity is analyzed separately.
+use the markup parser. The component index resolves local default and named imports across apps.
+Oxc reads tsconfig inheritance and path mappings. The module graph checks
+extensionless paths, directory indexes and re-exports against the workspace.
+Rules share the resolved call sites, including excluded callers. Browser
+references, hooks and events are attributed to individual JSX/TSX exports.
+Dynamic component selection and spreads can hide props, so the prop rule
+skips those targets.
 
 ### Rule registry
 
@@ -121,8 +127,8 @@ workspace, only the report is filtered, so suppressed diagnostics never reach
 diffs either):
 
 - `[[overrides]]` in `astro-diagnostics.toml`: path globs × rule ids.
-- Inline comments extracted from the masked source (so code-fence examples
-  don't count): `<!-- astro-diagnostics-ignore [rules…] -->` covers its line and the next;
+- Inline comments come from the Astro AST or masked Markdown and MDX.
+  `<!-- astro-diagnostics-ignore [rules…] -->` covers its line and the next;
   `<!-- astro-diagnostics-ignore-file [rules…] -->` covers the file. No rule ids = all.
 
 ### Parallelism
@@ -145,8 +151,7 @@ False negatives are acceptable; false positives erode trust in a CI gate.
 ## Known gaps (accepted for now)
 
 - MDX template expressions are opaque to the markup parser.
-- `tsconfig.json` `extends` chains are not followed when collecting path
-  aliases.
+- Dynamic imports and runtime re-exports are outside the module graph.
 - `.astro` frontmatter is not parsed into key/values (frontmatter rules are
   effectively md/mdx-only).
 - Markdown (`.md`) bodies skip the tree parser (mdx does not).

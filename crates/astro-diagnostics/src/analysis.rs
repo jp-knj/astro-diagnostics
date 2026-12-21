@@ -6,6 +6,7 @@
 
 mod context;
 mod files;
+mod modules;
 mod paths;
 mod registry;
 mod resolve;

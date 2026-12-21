@@ -11,10 +11,6 @@ categories = ["development-tools", "web-programming"]
 
 [dependencies]
 blake3 = "1.5"
-biome_js_parser = "=0.5.7"
-biome_js_syntax = "=0.5.7"
-biome_js_semantic = "=0.5.7"
-biome_rowan = "=0.5.7"
 glob = "0.3"
 rayon = "1.10"
 serde = { version = "1", features = ["derive"] }
@@ -27,6 +23,7 @@ oxc_parser = { git = "https://github.com/withastro/oxc", rev = "fda989c19c36a486
 oxc_semantic = { git = "https://github.com/withastro/oxc", rev = "fda989c19c36a48628b480759c49b62e2a59892c" }
 oxc_span = { git = "https://github.com/withastro/oxc", rev = "fda989c19c36a48628b480759c49b62e2a59892c" }
 oxc_syntax = { git = "https://github.com/withastro/oxc", rev = "fda989c19c36a48628b480759c49b62e2a59892c" }
+oxc_resolver = "=11.23.0"
 
 [lints]
 workspace = true

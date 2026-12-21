@@ -1,10 +1,8 @@
 //! Rule execution context, diagnostic assembly and suppression.
 
 use std::{
-    collections::BTreeMap,
     num::NonZeroU32,
     path::{Path, PathBuf},
-    sync::Mutex,
 };
 
 use glob::Pattern;
@@ -21,6 +19,7 @@ use crate::{
 
 use super::{
     files::{matches_filters, AnalysisFiles, AnalyzedFile},
+    modules::ComponentIndex,
     paths::{is_content_markdown_file, posix_path},
     registry::{known_rule, selected_rules, Rule, BROKEN_BUILT_LINK},
     resolve::{collect_import_aliases, ImportAlias},
@@ -28,7 +27,7 @@ use super::{
 };
 
 pub(crate) struct AnalysisContext<'a> {
-    workspace: &'a Workspace,
+    pub(super) workspace: &'a Workspace,
     pub(super) facts: &'a FactsStore,
     pub(super) rules: Vec<&'static Rule>,
     include_patterns: Vec<Pattern>,
@@ -46,9 +45,7 @@ pub(crate) struct AnalysisContext<'a> {
     /// Fresh `dist/` output discovered for each app. Rendered-link validation
     /// is automatic and stays silent when no build output exists.
     built_sites: Vec<BuiltSiteCheck>,
-    /// Shared per-run memo of "is this JSX/TSX component interactive?"
-    /// (biome-parses the component source once per workspace, not per rule).
-    pub(super) interactivity: Mutex<BTreeMap<PathBuf, bool>>,
+    pub(super) components: ComponentIndex,
 }
 
 struct CompiledOverride {
@@ -105,7 +102,7 @@ pub(crate) fn build_context<'a>(
         Vec::new()
     };
 
-    Ok(AnalysisContext {
+    let mut context = AnalysisContext {
         workspace,
         facts,
         rules,
@@ -117,8 +114,10 @@ pub(crate) fn build_context<'a>(
         overrides,
         route_indexes,
         built_sites,
-        interactivity: Mutex::new(BTreeMap::new()),
-    })
+        components: ComponentIndex::default(),
+    };
+    context.components = ComponentIndex::build(&context);
+    Ok(context)
 }
 
 fn compile_overrides(overrides: &[crate::Override]) -> Result<Vec<CompiledOverride>, Error> {

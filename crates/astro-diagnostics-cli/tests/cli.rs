@@ -2041,3 +2041,115 @@ fn stdout(output: &Output) -> String {
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
+
+#[test]
+fn inherited_aliases_resolve_index_reexports_and_nested_usages() {
+    let repo = AstroRepo::new("reexports");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file("tsconfig.json", r#"{"extends":"./config/base.json"}"#);
+    repo.file(
+        "config/base.json",
+        r#"{
+        // Inherited relative paths are based on this file.
+        "compilerOptions":{"baseUrl":"..","paths":{"@ui":["missing","src/ui"]}}
+    }"#,
+    );
+    repo.file(
+        "src/ui/Card.astro",
+        "---\nexport type Props = { title: string, color?: string };\n---\n<div/>",
+    );
+    repo.file(
+        "src/ui/Toggle.tsx",
+        "export default function Toggle(){return <input onInput={() => {}}/>}",
+    );
+    repo.file(
+        "src/ui/index.ts",
+        "export {default as Profile} from './Card'; export {default as Switch} from './Toggle';",
+    );
+    repo.file("src/pages/index.astro","---\nimport {Profile as Item, Switch} from '@ui';\n---\n{rows.map(title => <Item {title}/>)}{ok && <Switch />}");
+    let props = check_json_for_rule(&repo, "unused-component-prop");
+    let warnings = diagnostics_for_rule(&props, "unused-component-prop");
+    assert_eq!(warnings.len(), 1, "{props:#?}");
+    assert!(warnings[0]["message"].as_str().unwrap().contains("color"));
+    assert_eq!(warnings[0]["line"], 2);
+    let islands = check_json_for_rule_with_exit(&repo, "island-without-client-directive", 1);
+    assert_eq!(
+        diagnostics_for_rule(&islands, "island-without-client-directive").len(),
+        1,
+        "{islands:#?}"
+    );
+}
+
+#[test]
+fn cyclic_and_ambiguous_reexports_do_not_guess_a_component() {
+    let repo = AstroRepo::new("cycle");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file(
+        "src/a.ts",
+        "export * from './b'; export * from './one'; export * from './two';",
+    );
+    repo.file("src/b.ts", "export * from './a';");
+    for file in ["one", "two"] {
+        repo.file(
+            &format!("src/{file}.ts"),
+            &format!("export {{default as Card}} from './{file}.astro'"),
+        );
+        repo.file(
+            &format!("src/{file}.astro"),
+            "---\ninterface Props { title: string }\n---\n<div/>",
+        );
+    }
+    repo.file(
+        "src/pages/index.astro",
+        "---\nimport {Card, Unknown} from '../a';\n---\n<Card/><Unknown/>",
+    );
+    let props = check_json_for_rule(&repo, "unused-component-prop");
+    assert!(
+        diagnostics_for_rule(&props, "unused-component-prop").is_empty(),
+        "{props:#?}"
+    );
+}
+
+#[test]
+fn dynamic_component_selection_may_hide_another_call_site() {
+    let repo = AstroRepo::new("dynamic-selection");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file(
+        "src/Card.astro",
+        "---\ntype Props = {title: string}\n---\n<div/>",
+    );
+    repo.file("src/pages/index.astro","---\nimport Card from '../Card';\nconst Selected = ok ? Card : Other;\n---\n<Card/><Selected title='yes'/>");
+    let props = check_json_for_rule(&repo, "unused-component-prop");
+    assert!(
+        diagnostics_for_rule(&props, "unused-component-prop").is_empty(),
+        "{props:#?}"
+    );
+}
+
+#[test]
+fn interactive_exports_do_not_contaminate_siblings_or_shadowed_calls() {
+    let repo = AstroRepo::new("named-exports");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file(
+        "src/widgets.tsx",
+        r"
+        const Toggle=()=> <button onClick={()=>{}}/>, Caption=()=> <b/>;
+        export { Toggle as Button, Caption as Title };
+        export default Caption;
+    ",
+    );
+    repo.file(
+        "src/index.ts",
+        "export { Button as Action, Title } from './widgets';",
+    );
+    repo.file("src/pages/page.astro","---\nimport Label from '../widgets';\nimport {Action as Save, Title} from '../index';\nimport * as UI from '../widgets';\n---\n<Title/><Label/><Save/>{list.map(Save=><Save/>)}<UI.Button/><UI.Title/>");
+    let json = check_json_for_rule_with_exit(&repo, "island-without-client-directive", 1);
+    let messages = diagnostics_for_rule(&json, "island-without-client-directive");
+    assert_eq!(messages.len(), 2, "{json:#?}");
+    for name in ["Save", "UI.Button"] {
+        assert!(messages.iter().any(|m| m["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("`{name}`"))));
+    }
+}

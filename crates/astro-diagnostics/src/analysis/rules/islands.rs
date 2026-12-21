@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, num::NonZeroU32};
+use std::num::NonZeroU32;
 
 use crate::{analysis::AnalysisContext, astro::ClientDirective, span::Span, Diagnostic, Severity};
 
@@ -8,26 +8,15 @@ pub(crate) fn island_without_client_directive(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     for entry in context.analyzed_files() {
-        let imported_islands = entry
-            .facts
-            .imports
-            .iter()
-            .filter(|import| {
-                context.imported_component_is_interactive(&entry.file.relative_path, &import.source)
-            })
-            .flat_map(|import| import.local_names.iter().map(Box::as_ref))
-            .collect::<BTreeSet<_>>();
-
-        if imported_islands.is_empty() {
-            continue;
-        }
-
         for island in &entry.facts.islands {
             if island.client_directive.is_some() {
                 continue;
             }
 
-            if !imported_islands.contains(island.component_name.as_ref()) {
+            if !context
+                .components
+                .interactive(&entry.file.relative_path, &island.component_name)
+            {
                 continue;
             }
 
