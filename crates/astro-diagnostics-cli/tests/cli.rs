@@ -1111,6 +1111,80 @@ fn baseline_saved_report_enables_diff_without_rechecking_base() {
 }
 
 #[test]
+fn baseline_and_diff_share_output_and_use_the_head_threshold() {
+    let base = AstroRepo::new("compare-base");
+    let head = AstroRepo::new("compare-head");
+    for repo in [&base, &head] {
+        repo.file("astro.config.mjs", "export default {};");
+        repo.file("src/pages/index.astro", "<h1>Hello</h1>");
+    }
+    head.file("astro-diagnostics.toml", "fail-on = \"warning\"\n");
+    head.file("src/content/untitled.md", "---\n---\nBody\n");
+    let baseline = base.path().join("baseline.json");
+    let save = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(base.path())
+        .arg("--save-baseline")
+        .arg(&baseline)
+        .run();
+    assert_exit(&save, 0);
+
+    let from_file = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(head.path())
+        .arg("--baseline")
+        .arg(&baseline);
+    let from_checkout = AstroDiagnosticsCli::new()
+        .arg("diff")
+        .arg("--base")
+        .arg(base.path())
+        .arg("--head")
+        .arg(head.path());
+
+    let compare = |command: AstroDiagnosticsCli, name: &str| {
+        let html = base.path().join(name);
+        let output = command
+            .arg("--json")
+            .arg("-")
+            .arg("--html")
+            .arg(&html)
+            .arg("--verbose")
+            .run();
+        assert_exit(&output, 1);
+        assert_eq!(stdout_json(&output)["changes"][0]["kind"], "new");
+        assert!(stderr(&output).contains("Completed diff with 1 change"));
+        (output.stdout, fs::read(html).unwrap())
+    };
+    assert_eq!(
+        compare(from_file, "baseline.html"),
+        compare(from_checkout, "diff.html")
+    );
+}
+
+#[test]
+fn report_write_errors_are_printed_once_before_any_text_output() {
+    let repo = AstroRepo::new("write-error");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file("src/pages/index.astro", "<h1>Hello</h1>");
+    let check = AstroDiagnosticsCli::new().arg("check").arg(repo.path());
+    let diff = AstroDiagnosticsCli::new()
+        .arg("diff")
+        .arg("--base")
+        .arg(repo.path())
+        .arg("--head")
+        .arg(repo.path());
+    for command in [check, diff] {
+        let output = command
+            .arg("--json")
+            .arg(repo.path().join("missing/report.json"))
+            .run();
+        assert_exit(&output, 2);
+        assert!(output.stdout.is_empty());
+        assert_eq!(stderr(&output).matches("report.json").count(), 1);
+    }
+}
+
+#[test]
 fn baseline_with_invalid_json_is_an_invocation_error() {
     let repo = AstroRepo::new("baseline-invalid");
     repo.file("astro.config.mjs", "export default {};\n");
