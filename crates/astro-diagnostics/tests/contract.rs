@@ -38,6 +38,27 @@ fn contract_check_is_one_shot_batch_analysis_over_an_astro_workspace() {
 }
 
 #[test]
+fn contract_filtered_workspace_counts_only_apps_with_matching_files() {
+    let selected = fixture("monorepo-two-apps")
+        .include("apps/web/**")
+        .exclude("**/install.md")
+        .check();
+    assert_eq!(selected.workspace.file_count, 1);
+    assert_eq!(selected.workspace.apps.len(), 1);
+    assert_eq!(selected.workspace.apps[0].name, "web");
+    assert_eq!(selected.workspace.apps[0].file_count, 1);
+    assert!(selected.diagnostics.is_empty());
+
+    let empty = fixture("monorepo-two-apps")
+        .include("apps/docs/**")
+        .exclude("apps/docs/**")
+        .check();
+    assert_eq!(empty.workspace.file_count, 0);
+    assert!(empty.workspace.apps.is_empty());
+    assert!(empty.diagnostics.is_empty());
+}
+
+#[test]
 fn contract_public_api_keeps_json_schema_v1_stable_and_plain_to_parse() {
     let parsed = fixture("facts-app")
         .only_rule("frontmatter-missing-title")

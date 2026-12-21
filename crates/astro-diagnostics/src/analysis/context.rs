@@ -1,8 +1,7 @@
-//! Analysis context: workspace file selection, thresholds, suppression, and
-//! diagnostic assembly.
+//! Rule execution context, diagnostic assembly and suppression.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -15,12 +14,13 @@ use crate::{
     built_site::BuiltSiteCheck,
     config::Thresholds,
     fingerprint,
-    repo::{App, Workspace, WorkspaceFile, WorkspaceFileKind},
+    repo::{App, Workspace, WorkspaceFileKind},
     span::Span,
     AppSummary, CheckOptions, Diagnostic, Error, RuleFilter, RuleId, Severity, WorkspaceSummary,
 };
 
 use super::{
+    files::{matches_filters, AnalysisFiles, AnalyzedFile},
     paths::{is_content_markdown_file, posix_path},
     registry::{known_rule_kind, selected_rules},
     resolve::{collect_import_aliases, ImportAlias},
@@ -34,7 +34,7 @@ pub(crate) struct AnalysisContext<'a> {
     pub(super) rule_filter: &'a RuleFilter,
     include_patterns: Vec<Pattern>,
     exclude_patterns: Vec<Pattern>,
-    indexed_files: BTreeSet<PathBuf>,
+    files: AnalysisFiles<'a>,
     /// tsconfig `compilerOptions.paths` aliases (`@/*` → `./src/*`), used both
     /// to tell local component imports from npm packages and to resolve
     /// alias-imported components to workspace files.
@@ -55,12 +55,6 @@ pub(crate) struct AnalysisContext<'a> {
 struct CompiledOverride {
     paths: Vec<Pattern>,
     disabled_rules: Vec<RuleId>,
-}
-
-pub(crate) struct AnalyzedFile<'a> {
-    pub file: &'a WorkspaceFile,
-    pub facts: &'a Facts,
-    pub source: &'a str,
 }
 
 impl AnalyzedFile<'_> {
@@ -94,12 +88,7 @@ pub(crate) fn build_context<'a>(
 ) -> Result<AnalysisContext<'a>, Error> {
     let include_patterns = compile_patterns(&options.include)?;
     let exclude_patterns = compile_patterns(&options.exclude)?;
-    let indexed_files = workspace
-        .apps
-        .iter()
-        .flat_map(|app| app.files.iter())
-        .map(|file| file.relative_path.clone())
-        .collect();
+    let files = AnalysisFiles::new(workspace, facts, &include_patterns, &exclude_patterns);
     let import_aliases = collect_import_aliases(workspace);
     let overrides = compile_overrides(&options.overrides)?;
     let route_indexes = build_route_indexes(workspace);
@@ -125,7 +114,7 @@ pub(crate) fn build_context<'a>(
         rule_filter: &options.rules,
         include_patterns,
         exclude_patterns,
-        indexed_files,
+        files,
         import_aliases,
         thresholds: options.thresholds,
         overrides,
@@ -153,110 +142,48 @@ fn compile_overrides(overrides: &[crate::Override]) -> Result<Vec<CompiledOverri
 impl<'a> AnalysisContext<'a> {
     pub(crate) fn workspace_summary(&self) -> WorkspaceSummary {
         let apps = self
-            .workspace
-            .apps
+            .files
+            .app_counts
             .iter()
-            .filter_map(|app| {
-                let file_count = app
-                    .files
-                    .iter()
-                    .filter(|file| {
-                        file.kind != WorkspaceFileKind::Component
-                            && self.is_included(&file.relative_path)
-                    })
-                    .count();
-
-                (file_count > 0).then(|| AppSummary {
-                    root: app.root.clone(),
-                    name: app_name(self.workspace, app),
-                    file_count,
-                })
+            .map(|&(app, file_count)| AppSummary {
+                root: app.root.clone(),
+                name: app_name(self.workspace, app),
+                file_count,
             })
             .collect::<Vec<_>>();
 
-        let file_count = apps.iter().map(|app| app.file_count).sum();
-
         WorkspaceSummary {
             root: self.workspace.root.clone(),
+            file_count: apps.iter().map(|app| app.file_count).sum(),
             apps,
-            file_count,
         }
     }
 
-    /// Files in scope for reporting (honors `--include`/`--exclude`).
-    pub(crate) fn analyzed_files(&'a self) -> Vec<AnalyzedFile<'a>> {
-        self.collect_files(true)
+    /// Whole-program rules need every page, including callers outside the reporting scope.
+    pub(crate) fn all_files(&self) -> impl Iterator<Item = AnalyzedFile<'a>> + '_ {
+        self.files.pages.iter().copied()
     }
 
-    /// Analyzed files whose kind is markdown/MDX — the scope of the doc-link
-    /// and frontmatter rule family.
-    pub(crate) fn markdown_files(&'a self) -> Vec<AnalyzedFile<'a>> {
-        self.analyzed_files()
-            .into_iter()
-            .filter(|entry| {
-                matches!(
-                    entry.file.kind,
-                    WorkspaceFileKind::Markdown | WorkspaceFileKind::Mdx
-                )
-            })
-            .collect()
+    pub(crate) fn analyzed_files(&self) -> impl Iterator<Item = AnalyzedFile<'a>> + '_ {
+        self.all_files().filter(|entry| entry.included)
     }
 
-    /// Analyzed markdown/MDX files that are routed content pages (excludes
-    /// `partials/` and `_`-prefixed non-page fragments).
-    pub(crate) fn content_markdown_files(&'a self) -> Vec<AnalyzedFile<'a>> {
+    pub(crate) fn markdown_files(&self) -> impl Iterator<Item = AnalyzedFile<'a>> + '_ {
+        self.analyzed_files().filter(|entry| {
+            matches!(
+                entry.file.kind,
+                WorkspaceFileKind::Markdown | WorkspaceFileKind::Mdx
+            )
+        })
+    }
+
+    pub(crate) fn content_markdown_files(&self) -> impl Iterator<Item = AnalyzedFile<'a>> + '_ {
         self.analyzed_files()
-            .into_iter()
             .filter(|entry| is_content_markdown_file(entry.file))
-            .collect()
-    }
-
-    /// Every source file in the workspace, ignoring `--include`/`--exclude`.
-    /// Whole-program rules must collect facts (e.g. which props a component is
-    /// passed) from the full app — a call site hidden by a filter would
-    /// otherwise make a used prop look dead. Reporting still uses
-    /// [`analyzed_files`](Self::analyzed_files).
-    pub(crate) fn all_files(&'a self) -> Vec<AnalyzedFile<'a>> {
-        self.collect_files(false)
-    }
-
-    fn collect_files(&'a self, only_included: bool) -> Vec<AnalyzedFile<'a>> {
-        let mut files = Vec::new();
-
-        for app in &self.workspace.apps {
-            for file in &app.files {
-                if matches!(
-                    file.kind,
-                    WorkspaceFileKind::PublicAsset | WorkspaceFileKind::Component
-                ) {
-                    continue;
-                }
-                if only_included && !self.is_included(&file.relative_path) {
-                    continue;
-                }
-
-                let facts = self
-                    .facts
-                    .get(&file.relative_path)
-                    .expect("facts store must contain every workspace file");
-                let source = self
-                    .facts
-                    .source(&file.relative_path)
-                    .expect("facts store must retain source for every workspace file");
-
-                files.push(AnalyzedFile {
-                    file,
-                    facts,
-                    source,
-                });
-            }
-        }
-
-        files
     }
 
     pub(crate) fn file_exists(&self, relative_path: &Path) -> bool {
-        self.indexed_files.contains(relative_path)
+        self.files.paths.contains(relative_path)
     }
 
     /// Facts and retained source of a fact-extracted workspace file (pages and
@@ -277,7 +204,7 @@ impl<'a> AnalysisContext<'a> {
     }
 
     pub(crate) fn path_is_included(&self, path: &Path) -> bool {
-        self.is_included(path)
+        matches_filters(path, &self.include_patterns, &self.exclude_patterns)
     }
 
     /// Whether a diagnostic is silenced by an `[[overrides]]` entry or an
@@ -308,24 +235,6 @@ impl<'a> AnalysisContext<'a> {
                 .iter()
                 .any(|suppression| suppression.matches(diagnostic.rule.as_str(), diagnostic.line))
         })
-    }
-
-    fn is_included(&self, path: &Path) -> bool {
-        let path_text = posix_path(path);
-
-        let included = if self.include_patterns.is_empty() {
-            true
-        } else {
-            self.include_patterns
-                .iter()
-                .any(|pattern| pattern.matches(&path_text))
-        };
-
-        included
-            && !self
-                .exclude_patterns
-                .iter()
-                .any(|pattern| pattern.matches(&path_text))
     }
 }
 

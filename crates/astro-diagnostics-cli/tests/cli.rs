@@ -449,6 +449,33 @@ fn broken_internal_doc_link_resolves_routes_inside_monorepo_app_roots() {
 }
 
 #[test]
+fn check_counts_public_assets_but_never_analyzes_them_as_pages() {
+    let repo = AstroRepo::new("asset-summary");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file("public/robots.txt", "User-agent: *\n");
+    repo.file("public/sample.astro", "<img src=\"example.png\" />\n");
+    repo.file("public/ignored.png", "png");
+    repo.file(
+        "src/components/Widget.tsx",
+        "export const Widget = () => null;",
+    );
+
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .arg("--exclude")
+        .arg("public/ignored.png")
+        .arg("--json")
+        .arg("-")
+        .run();
+    assert_exit(&output, 0);
+    let json = stdout_json(&output);
+    assert_eq!(json["workspace"]["file_count"], 2);
+    assert_eq!(json["workspace"]["apps"][0]["file_count"], 2);
+    assert!(json["diagnostics"].as_array().unwrap().is_empty());
+}
+
+#[test]
 fn check_reports_oversized_frontmatter() {
     let repo = AstroRepo::new("oversized-frontmatter");
     repo.file("astro.config.mjs", "export default {};\n");
@@ -874,6 +901,40 @@ fn unused_component_prop_collects_call_sites_across_excluded_files() {
         diagnostics_for_rule(&json, "unused-component-prop").is_empty(),
         "subtitle is passed from an excluded file and must not be flagged: {json:#?}"
     );
+}
+
+#[test]
+fn unused_component_prop_uses_callers_outside_the_include_pattern() {
+    let repo = AstroRepo::new("prop-included-component");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "src/components/Card.astro",
+        "---\ninterface Props {\n  title: string;\n  subtitle: string;\n}\n---\n<div></div>\n",
+    );
+    repo.file(
+        "src/pages/index.astro",
+        "---\nimport Card from \"../components/Card.astro\";\n---\n<Card title=\"x\" />\n",
+    );
+
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .arg("--include")
+        .arg("src/components/**")
+        .arg("--rule")
+        .arg("unused-component-prop")
+        .arg("--json")
+        .arg("-")
+        .run();
+    assert_exit(&output, 0);
+    let json = stdout_json(&output);
+    assert_eq!(json["workspace"]["file_count"], 1);
+    let diagnostics = diagnostics_for_rule(&json, "unused-component-prop");
+    assert_eq!(diagnostics.len(), 1, "{json:#?}");
+    assert!(diagnostics[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("subtitle"));
 }
 
 #[test]
@@ -1461,6 +1522,34 @@ fn check_automatically_validates_links_in_fresh_build_output() {
     assert!(messages
         .iter()
         .any(|message| message.contains("assets/missing.png")));
+}
+
+#[test]
+fn built_link_filter_matches_output_paths_outside_the_source_index() {
+    let repo = AstroRepo::new("filtered-built-links");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file("src/pages/index.astro", "<h1>Home</h1>");
+    repo.file("dist/index.html", "<a href=\"/missing/\">Missing</a>");
+    repo.file("dist/skip.html", "<a href=\"/other/\">Other</a>");
+
+    let output = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .arg("--rule")
+        .arg("broken-built-link")
+        .arg("--include")
+        .arg("dist/**")
+        .arg("--exclude")
+        .arg("dist/skip.html")
+        .arg("--json")
+        .arg("-")
+        .run();
+    assert_exit(&output, 1);
+    let json = stdout_json(&output);
+    assert_eq!(json["workspace"]["file_count"], 0);
+    let diagnostics = diagnostics_for_rule(&json, "broken-built-link");
+    assert_eq!(diagnostics.len(), 1, "{json:#?}");
+    assert_eq!(diagnostics[0]["path"], "dist/index.html");
 }
 
 #[test]
