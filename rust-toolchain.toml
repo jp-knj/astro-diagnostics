@@ -1,5 +1,5 @@
 [toolchain]
 # Pin the toolchain so clippy::pedantic/nursery lints (denied in Cargo.toml)
 # don't start failing CI when a newer Rust ships fresh lints. Bump deliberately.
-channel = "1.91.1"
+channel = "1.93.1"
 components = ["rustfmt", "clippy"]
