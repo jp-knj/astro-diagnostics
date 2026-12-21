@@ -4,8 +4,6 @@ use std::num::NonZeroU32;
 
 use crate::span::Span;
 
-use super::offset::line_number;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ImportFact {
     pub(crate) source: Box<str>,
@@ -14,57 +12,38 @@ pub(crate) struct ImportFact {
     pub(crate) span: Span,
 }
 
-pub(super) fn extract_imports(source: &str) -> Vec<ImportFact> {
-    let mut imports = Vec::new();
-    let mut current_statement = String::new();
-    let mut current_statement_start = 0;
-    let mut cursor = 0;
-
-    for line in source.split_inclusive('\n') {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            cursor += line.len();
-            continue;
-        }
-
-        if current_statement.is_empty() {
-            if !trimmed.starts_with("import ") {
-                cursor += line.len();
-                continue;
-            }
-
-            current_statement.push_str(trimmed);
-            current_statement_start = cursor + line.find(trimmed).unwrap_or(0);
-        } else {
-            current_statement.push(' ');
-            current_statement.push_str(trimmed);
-        }
-
-        if import_statement_complete(&current_statement) {
-            let statement_end = cursor + line.len();
-            if let Some(mut import_fact) = parse_import_line(&current_statement) {
-                import_fact.line = line_number(source, current_statement_start);
-                import_fact.span = Span::new(current_statement_start, statement_end);
-                imports.push(import_fact);
-            }
-            current_statement.clear();
-        }
-
-        cursor += line.len();
-    }
-
-    imports
+/// Receives non-empty, left-trimmed lines in source order. An unfinished
+/// statement keeps its original location across blank lines and code fences.
+#[derive(Default)]
+pub(super) struct ImportCollector {
+    statement: String,
+    start: usize,
+    line: u32,
 }
 
-fn import_statement_complete(statement: &str) -> bool {
-    let Some(remainder) = statement.trim().strip_prefix("import ") else {
-        return false;
-    };
-
-    if let Some((bindings, source)) = remainder.rsplit_once(" from ") {
-        bindings_are_balanced(bindings) && extract_quoted_string(source).is_some()
-    } else {
-        extract_quoted_string(remainder).is_some()
+impl ImportCollector {
+    pub(super) fn push(&mut self, line: &str, start: usize, number: u32) -> Option<ImportFact> {
+        if self.statement.is_empty() && !line.starts_with("import ") {
+            return None;
+        }
+        let trimmed = line.trim_end();
+        let end = start + line.len();
+        if self.statement.is_empty() {
+            let rest = trimmed.strip_prefix("import ")?;
+            // A complete one-line import needs no statement buffer.
+            if let Some(fact) = parse_import(rest, start, end, number) {
+                return Some(fact);
+            }
+            self.start = start;
+            self.line = number;
+            self.statement.push_str(rest);
+            return None;
+        }
+        self.statement.push(' ');
+        self.statement.push_str(trimmed);
+        let fact = parse_import(&self.statement, self.start, end, self.line)?;
+        self.statement.clear();
+        Some(fact)
     }
 }
 
@@ -82,24 +61,16 @@ fn bindings_are_balanced(bindings: &str) -> bool {
     depth == 0
 }
 
-fn parse_import_line(line: &str) -> Option<ImportFact> {
-    if let Some((bindings, remainder)) = line["import ".len()..].rsplit_once(" from ") {
-        let source = extract_quoted_string(remainder)?;
-        let local_names = parse_import_bindings(bindings);
-        return Some(ImportFact {
-            source: source.into(),
-            local_names,
-            line: None,
-            span: Span::empty(0),
-        });
+fn parse_import(rest: &str, start: usize, end: usize, number: u32) -> Option<ImportFact> {
+    let (bindings, source) = rest.rsplit_once(" from ").unwrap_or(("", rest));
+    if !bindings_are_balanced(bindings) {
+        return None;
     }
-
-    let source = extract_quoted_string(&line["import ".len()..])?;
     Some(ImportFact {
-        source: source.into(),
-        local_names: Vec::new(),
-        line: None,
-        span: Span::empty(0),
+        source: extract_quoted_string(source)?.into(),
+        local_names: parse_import_bindings(bindings),
+        line: NonZeroU32::new(number),
+        span: Span::new(start, end),
     })
 }
 
@@ -195,12 +166,13 @@ mod tests {
     #[test]
     fn imports_record_line_and_span_for_diagnostics() {
         let source = "import Used from './Used.astro';\n\n<Used />";
-        let imports = extract_imports(source);
-
-        assert_eq!(imports.len(), 1);
-        assert_eq!(imports[0].line.map(NonZeroU32::get), Some(1));
+        let mut collector = ImportCollector::default();
+        let import = collector
+            .push(source.split_inclusive('\n').next().unwrap(), 0, 1)
+            .unwrap();
+        assert_eq!(import.line.map(NonZeroU32::get), Some(1));
         assert_eq!(
-            imports[0].span.slice(source),
+            import.span.slice(source),
             "import Used from './Used.astro';\n"
         );
     }

@@ -76,8 +76,7 @@ pub(crate) fn project(app: &App, file: &WorkspaceFile, source: &str, f: &FileFac
         .filter_map(|s| {
             suppress::comment(
                 s.slice(source).strip_prefix("<!--")?.strip_suffix("-->")?,
-                source,
-                s.start,
+                f.line(s.start),
             )
         })
         .collect();

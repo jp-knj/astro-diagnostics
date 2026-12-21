@@ -113,6 +113,16 @@ original UTF-8 source. A per-file line index handles CRLF and a trailing
 empty line. Markdown and MDX extractors mask code and frontmatter with
 equal-length whitespace to keep offsets in the same coordinate system.
 
+The Markdown scanner builds one buffer for the full file. During that pass
+it tracks fences, reads ATX headings from the original lines and passes
+masked MDX lines to the import collector. This keeps inline code in heading
+text and skips code examples when extracting imports. A multiline import
+retains its starting line and spans through the end of its last line.
+
+Extractors that visit spans in source order use a line cursor. Each cursor
+counts newlines only between successive offsets. Recursive visitors share
+their cursor with child elements and resume it for the next sibling.
+
 ### Route index and absolute links
 
 Per app, `analysis.rs` enumerates static routes from `src/pages/**` (plus
@@ -222,8 +232,10 @@ ASTRO_BENCH_ROOT="$PWD/../docs" RAYON_NUM_THREADS=4 cargo bench --locked -p astr
 
 The five samples follow a warm-up. Each measures a fresh `analyze_workspace`,
 a batch of caller and reference queries including index construction, the
-same batch on the same snapshot, and an independent `check` call. The last
-column excludes CLI startup and report rendering. For comparisons, use the
+same batch on the same snapshot, an independent `check` call and a fresh
+`WorkspaceSession::open`. The last column includes discovery, reading files,
+Markdown and MDX parsing, and module linking. It stops before running rules
+or dropping the session. For comparisons, use the
 same checkout, thread count and build profile, then compare the CLI JSON
 byte for byte. The benchmark also times five checks of an already open
 session after a warm-up. Each report must match the independent check.

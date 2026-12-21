@@ -7,7 +7,7 @@ use crate::{facts::Presence, span::Span};
 
 use super::{
     imports::ImportFact,
-    offset::line_number,
+    offset::LineCursor,
     tree::{AttrValue, AttributeOrSpread, Node},
 };
 
@@ -65,14 +65,14 @@ pub(super) fn extract_component_images(
     }
 
     let mut facts = Vec::new();
-    collect_component_images(nodes, &locals, source, &mut facts);
+    collect_component_images(nodes, &locals, &mut LineCursor::new(source), &mut facts);
     facts
 }
 
 fn collect_component_images(
     nodes: &[Node],
     locals: &BTreeSet<&str>,
-    source: &str,
+    lines: &mut LineCursor<'_>,
     facts: &mut Vec<ComponentImageFact>,
 ) {
     for node in nodes {
@@ -80,13 +80,16 @@ fn collect_component_images(
             continue;
         };
         if locals.contains(element.name.as_ref()) {
-            facts.push(component_image_fact(element, source));
+            facts.push(component_image_fact(element, lines));
         }
-        collect_component_images(&element.children, locals, source, facts);
+        collect_component_images(&element.children, locals, lines, facts);
     }
 }
 
-fn component_image_fact(element: &super::tree::Element, source: &str) -> ComponentImageFact {
+fn component_image_fact(
+    element: &super::tree::Element,
+    lines: &mut LineCursor<'_>,
+) -> ComponentImageFact {
     let mut fact = ComponentImageFact {
         component: element.name.clone(),
         has_width: false,
@@ -95,7 +98,7 @@ fn component_image_fact(element: &super::tree::Element, source: &str) -> Compone
         has_infer_size: false,
         has_spread: false,
         src: ComponentImageSrc::Missing,
-        line: line_number(source, element.open_tag_span.start),
+        line: lines.at(element.open_tag_span.start),
         span: element.open_tag_span,
     };
 
@@ -134,6 +137,7 @@ fn mark_image_attribute(fact: &mut ComponentImageFact, name: &str, value: Option
 
 pub(super) fn extract_image_tags(body: &str, body_offset: usize) -> Vec<ImageTagFact> {
     let bytes = body.as_bytes();
+    let mut lines = LineCursor::new(body);
     let mut images = Vec::new();
     let mut cursor = 0;
 
@@ -157,7 +161,7 @@ pub(super) fn extract_image_tags(body: &str, body_offset: usize) -> Vec<ImageTag
             nonempty_alt: Presence::known(
                 tag_attribute_value(contents, "alt").is_some_and(|alt| !alt.trim().is_empty()),
             ),
-            line: line_number(body, tag_start),
+            line: lines.at(tag_start),
             span: Span::new(body_offset + tag_start, body_offset + tag_end),
         });
 
