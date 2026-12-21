@@ -103,7 +103,7 @@ static RULES: &[Rule] = &[
     },
     Rule {
         id: "unused-component-prop",
-        needs: &[Props, Imports],
+        needs: &[Props, Imports, Islands],
         description: "A component declares a prop that no call site in the workspace ever passes.",
         check: rules::component_props::unused_component_prop,
     },

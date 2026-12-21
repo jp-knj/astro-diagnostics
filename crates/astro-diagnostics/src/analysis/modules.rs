@@ -42,12 +42,18 @@ impl ComponentIndex {
         let mut activity = BTreeMap::new();
         for entry in context.all_files() {
             let path = &entry.file.relative_path;
+            let tags = entry
+                .facts
+                .islands
+                .iter()
+                .map(|tag| tag.component_name.split('.').next().unwrap_or_default())
+                .collect::<BTreeSet<_>>();
             let mut targets = BTreeMap::new();
             for import in &entry.facts.imports {
                 if !context.is_local_import(path, &import.source) {
                     continue;
                 }
-                let module = context.resolve_module(path, &import.source);
+                let module = std::cell::OnceCell::new();
                 for local in &import.local_names {
                     let exported = match &import.bindings {
                         Some(bindings) => match bindings.get(local) {
@@ -56,18 +62,19 @@ impl ComponentIndex {
                         },
                         None => "default",
                     };
-                    let Some(target) = module.as_ref().and_then(|file| {
-                        graph.resolve(context, file, exported, &mut BTreeSet::new())
-                    }) else {
-                        let unknown = index.unknown.entry(entry.app_root.to_owned()).or_default();
-                        if let Some(stem) = Path::new(import.source.as_ref())
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                        {
-                            unknown.insert(stem.to_owned());
-                        }
-                        unknown.insert(local.to_string());
-                        unknown.insert(exported.to_owned());
+                    // Static data imports never require opening a barrel. An
+                    // escaped component can still invalidate other prop evidence.
+                    if !(tags.contains(local.as_ref()) || props && import.escapes.contains(local)) {
+                        continue;
+                    }
+                    let Some(target) = module
+                        .get_or_init(|| context.resolve_module(path, &import.source))
+                        .as_ref()
+                        .and_then(|file| {
+                            graph.resolve(context, file, exported, &mut BTreeSet::new())
+                        })
+                    else {
+                        index.unresolved(entry.app_root, &import.source, local, exported);
                         continue;
                     };
                     if props
@@ -120,6 +127,15 @@ impl ComponentIndex {
             }
         }
         index
+    }
+
+    fn unresolved(&mut self, app: &Path, source: &str, local: &str, exported: &str) {
+        let unknown = self.unknown.entry(app.to_owned()).or_default();
+        if let Some(stem) = Path::new(source).file_stem().and_then(|s| s.to_str()) {
+            unknown.insert(stem.to_owned());
+        }
+        unknown.insert(local.to_string());
+        unknown.insert(exported.to_owned());
     }
 
     fn record(&mut self, nodes: &[Node], targets: &BTreeMap<&str, PathBuf>) {
