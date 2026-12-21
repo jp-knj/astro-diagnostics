@@ -54,6 +54,7 @@ pub(super) fn parse(source: &str) -> Result<Module, ParseWarning> {
         let Statement::ImportDeclaration(import) = statement else {
             continue;
         };
+        let mut escapes = BTreeSet::new();
         let mut bindings = BTreeMap::new();
         let mut local_names = Vec::new();
         for specifier in import.specifiers.iter().flatten() {
@@ -65,6 +66,18 @@ pub(super) fn parse(source: &str) -> Result<Module, ParseWarning> {
                 .is_some_and(|id| scopes.symbol_is_unused(id))
             {
                 unused.insert(name.into());
+            }
+            if local.symbol_id.get().is_some_and(|id| {
+                scopes.get_resolved_references(id).any(|reference| {
+                    reference.is_value()
+                        && !matches!(
+                            result.semantic.nodes().parent_kind(reference.node_id()),
+                            oxc_ast::AstKind::JSXOpeningElement(_)
+                                | oxc_ast::AstKind::JSXClosingElement(_)
+                        )
+                })
+            }) {
+                escapes.insert(name.into());
             }
             if !import.import_kind.is_type() {
                 let exported = match specifier {
@@ -85,6 +98,7 @@ pub(super) fn parse(source: &str) -> Result<Module, ParseWarning> {
         imports.push(ImportFact {
             source: import.source.value.as_str().into(),
             local_names,
+            escapes,
             bindings: Some(bindings),
             line: line_number(source, span.start),
             span,

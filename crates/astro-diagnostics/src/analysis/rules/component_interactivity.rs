@@ -1,8 +1,4 @@
 //! Decides whether a JSX/TSX component source hydrates browser behaviour.
-//! Resolution and memoization live on `AnalysisContext`
-//! ([`imported_component_is_interactive`](crate::analysis::AnalysisContext::imported_component_is_interactive));
-//! this module owns only the source-level judgement.
-
 use std::path::Path;
 
 use biome_js_parser::{parse, JsParserOptions};
