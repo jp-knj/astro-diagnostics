@@ -155,13 +155,41 @@ diffs either):
   `<!-- astro-diagnostics-ignore [rules…] -->` covers its line and the next;
   `<!-- astro-diagnostics-ignore-file [rules…] -->` covers the file. No rule ids = all.
 
-### Parallelism
+### Indexes and parallelism
 
-Per-file fact extraction (`collect_facts`) is rayon-parallel; results are
-collected into `BTreeMap`s afterwards so the store — and therefore every
-report — is byte-identical to a sequential run. Rule execution stays
-sequential (cheap relative to extraction). Measured on cloudflare-docs
-(9.6k files): 1.8s → 0.7s.
+Discovery reads each directory once, locates its Astro config and assigns
+files to the nearest app. Traversal uses sorted names and skips symlinks.
+The snapshot assigns file numbers in path order. Link tables and constant
+evaluation caches use file numbers and spans internally. API callers still
+use workspace-relative paths.
+
+`callers` and `references_to` each build a reverse index on the first query.
+The indexes belong to one immutable snapshot. Calls return elements in
+source order, and references exclude the definition itself. A CLI check
+does not allocate either reverse index.
+
+Rayon workers extract per-file facts and run rules over shared immutable
+inputs. Fragment checks share a lazily initialized anchor set per target,
+including pages outside the report filters. The report order comes from
+ordered inputs and the final diagnostic sort. Hash maps are used for lookup.
+
+### Measuring workspace performance
+
+The benchmark uses 1,024 generated pages and 64 components by default.
+Set `ASTRO_BENCH_ROOT` to an absolute path to measure an existing checkout.
+It needs no dependency installation in the Astro app.
+
+```sh
+RAYON_NUM_THREADS=4 cargo bench --locked -p astro-diagnostics --bench workspace
+ASTRO_BENCH_ROOT="$PWD/../docs" RAYON_NUM_THREADS=4 cargo bench --locked -p astro-diagnostics --bench workspace
+```
+
+The five samples follow a warm-up. Each measures a fresh `analyze_workspace`,
+a batch of caller and reference queries including index construction, the
+same batch on the same snapshot, and an independent `check` call. The last
+column excludes CLI startup and report rendering. For comparisons, use the
+same checkout, thread count and build profile, then compare the CLI JSON
+byte for byte.
 
 ### Sound-first policy
 

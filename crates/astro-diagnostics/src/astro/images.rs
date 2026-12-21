@@ -137,7 +137,8 @@ pub(super) fn extract_image_tags(body: &str, body_offset: usize) -> Vec<ImageTag
     let mut images = Vec::new();
     let mut cursor = 0;
 
-    while cursor < bytes.len() {
+    while let Some(offset) = body[cursor..].find('<') {
+        cursor += offset;
         if !looks_like_img_tag_start(bytes, cursor) {
             cursor += 1;
             continue;

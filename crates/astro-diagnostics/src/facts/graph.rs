@@ -2,9 +2,12 @@
 use super::*;
 use crate::{
     analysis::resolve::{collect_import_aliases, ImportAlias, ModuleResolver},
-    repo::{load_workspace, Workspace, WorkspaceFileKind},
+    repo::{load_workspace, Workspace},
 };
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::OnceLock,
+};
 
 /// Index source files under the discovered Astro apps and link their modules.
 /// All paths accepted by the returned snapshot are workspace-relative.
@@ -16,28 +19,52 @@ pub fn analyze_workspace(root: &Path) -> Result<WorkspaceAnalysis, Error> {
 type Target = Result<Resolution, UnknownReason>;
 
 #[derive(Debug, Default)]
+pub(super) struct FileLinks {
+    pub(super) targets: BTreeMap<Span, Target>,
+    pub(super) members: BTreeMap<Span, BTreeMap<String, Target>>,
+}
+
+#[derive(Debug, Default)]
 pub struct WorkspaceAnalysis {
     pub(crate) import_aliases: Vec<ImportAlias>,
-    pub(crate) files: BTreeMap<PathBuf, FileFacts>,
-    pub(super) targets: BTreeMap<Location, Target>,
-    pub(super) members: BTreeMap<(Location, String), Target>,
-    mdx_imports: BTreeMap<(PathBuf, String), Target>,
+    // Files, link tables and evaluation caches share the same snapshot-local
+    // file numbers. Iterate the sorted files for deterministic source order.
+    pub(super) files: Vec<FileFacts>,
+    pub(super) by_path: HashMap<PathBuf, usize>,
+    pub(super) links: Vec<FileLinks>,
+    mdx_imports: HashMap<(PathBuf, String), Target>,
+    references: OnceLock<HashMap<Location, Vec<Location>>>,
+    callers: OnceLock<HashMap<Location, Vec<(usize, usize)>>>,
 }
 
 impl WorkspaceAnalysis {
+    pub(crate) fn from_files(mut files: Vec<FileFacts>) -> Self {
+        files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        let by_path = files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.path.clone(), i))
+            .collect();
+        let links = files.iter().map(|_| FileLinks::default()).collect();
+        Self {
+            files,
+            by_path,
+            links,
+            ..Self::default()
+        }
+    }
     pub fn files(&self) -> impl Iterator<Item = &FileFacts> {
-        self.files.values()
+        self.files.iter()
     }
     pub fn file(&self, path: &Path) -> Option<&FileFacts> {
-        self.files.get(path)
+        Some(&self.files[*self.by_path.get(path)?])
     }
     /// Resolve an identifier, import binding, named export or opening tag name.
     pub fn resolve(&self, path: &Path, span: Span) -> Result<&Resolution, UnknownReason> {
-        self.targets
-            .get(&Location {
-                path: path.into(),
-                span,
-            })
+        let id = self.by_path.get(path).ok_or(UnknownReason::Unresolved)?;
+        self.links[*id]
+            .targets
+            .get(&span)
             .ok_or(UnknownReason::Unresolved)?
             .as_ref()
             .map_err(|r| *r)
@@ -49,21 +76,45 @@ impl WorkspaceAnalysis {
             self.file(&target.path)?.value(target.span)
         })
     }
-    pub fn references_to<'a>(&'a self, target: &'a Location) -> impl Iterator<Item = &'a Location> {
-        self.targets.iter().filter_map(move |(site, res)| {
-            (res.as_ref().is_ok_and(|r| &r.definition == target) && site != target).then_some(site)
-        })
+    /// Resolved references in path and span order. Built on the first query.
+    pub fn references_to(&self, target: &Location) -> impl Iterator<Item = &Location> {
+        let index = self.references.get_or_init(|| {
+            let mut index = HashMap::<Location, Vec<Location>>::new();
+            for (file, links) in self.files.iter().zip(&self.links) {
+                for (&span, result) in &links.targets {
+                    let Ok(res) = result else { continue };
+                    let def = &res.definition;
+                    if span != def.span || file.path != def.path {
+                        index.entry(def.clone()).or_default().push(Location {
+                            path: file.path.clone(),
+                            span,
+                        });
+                    }
+                }
+            }
+            index
+        });
+        index.get(target).into_iter().flatten()
     }
-    pub fn callers<'a>(
-        &'a self,
-        target: &'a Location,
-    ) -> impl Iterator<Item = (&'a Path, &'a ElementFact)> {
-        self.files().flat_map(move |f| {
-            f.elements.iter().filter_map(move |e| {
-                self.resolve(&f.path, e.name_span)
-                    .is_ok_and(|r| &r.definition == target)
-                    .then_some((f.path.as_path(), e))
-            })
+    /// Component uses in source order. Cache only file and element IDs.
+    pub fn callers(&self, target: &Location) -> impl Iterator<Item = (&Path, &ElementFact)> {
+        let index = self.callers.get_or_init(|| {
+            let mut index = HashMap::<Location, Vec<(usize, usize)>>::new();
+            for (id, (file, links)) in self.files.iter().zip(&self.links).enumerate() {
+                for el in &file.elements {
+                    if let Some(Ok(res)) = links.targets.get(&el.name_span) {
+                        index
+                            .entry(res.definition.clone())
+                            .or_default()
+                            .push((id, el.id));
+                    }
+                }
+            }
+            index
+        });
+        index.get(target).into_iter().flatten().map(|&(id, el)| {
+            let file = &self.files[id];
+            (file.path.as_path(), &file.elements[el])
         })
     }
     pub(crate) fn mdx_import(&self, path: &Path, source: &str) -> Option<&Resolution> {
@@ -74,27 +125,15 @@ impl WorkspaceAnalysis {
     }
     pub(crate) fn link(&mut self, workspace: &Workspace, mdx: &[(PathBuf, String)]) {
         self.import_aliases = collect_import_aliases(workspace);
-        let paths = workspace
-            .apps
-            .iter()
-            .flat_map(|a| &a.files)
-            .filter(|f| {
-                matches!(
-                    f.kind,
-                    WorkspaceFileKind::Component | WorkspaceFileKind::Astro
-                )
-            })
-            .map(|f| f.relative_path.as_path())
-            .collect();
         let resolver = ModuleResolver {
             workspace,
             import_aliases: &self.import_aliases,
-            paths,
+            paths: &self.by_path,
         };
         let mut linker = Linker {
             files: &self.files,
             resolver,
-            cache: BTreeMap::new(),
+            cache: HashMap::new(),
             visiting: BTreeSet::new(),
         };
         for (path, source) in mdx {
@@ -103,14 +142,15 @@ impl WorkspaceAnalysis {
                 linker.import(path, source, "default"),
             );
         }
-        for (path, f) in &self.files {
+        for (f, links) in self.files.iter().zip(&mut self.links) {
+            let path = &f.path;
             let site = |span| Location {
                 path: path.clone(),
                 span,
             };
             for decl in &f.module.declarations {
-                self.targets.insert(
-                    site(decl.span),
+                links.targets.insert(
+                    decl.span,
                     Ok(Resolution {
                         definition: site(decl.span),
                         via: vec![],
@@ -124,29 +164,31 @@ impl WorkspaceAnalysis {
                     } else {
                         linker.import(path, &import.source, &b.exported)
                     };
-                    self.targets.insert(site(b.span), via(target, site(b.span)));
+                    links.targets.insert(b.span, via(target, site(b.span)));
                 }
             }
             if f.astro.is_some() {
-                self.targets
-                    .insert(site(Span::empty(0)), linker.resolve(path, "default"));
+                links
+                    .targets
+                    .insert(Span::empty(0), linker.resolve(path, "default"));
             }
             for export in &f.module.exports {
                 // An export-star span stands for several distinct definitions.
                 if !export.type_only && export.name != "*" {
-                    self.targets
-                        .entry(site(export.span))
+                    links
+                        .targets
+                        .entry(export.span)
                         .or_insert_with(|| linker.resolve(path, &export.name));
                 }
             }
             for r in &f.module.references {
                 if let Some(binding) = r.binding {
-                    let target = self
+                    let target = links
                         .targets
-                        .get(&site(binding))
+                        .get(&binding)
                         .cloned()
                         .unwrap_or(Err(UnknownReason::Unresolved));
-                    self.targets.insert(site(r.span), target);
+                    links.targets.insert(r.span, target);
                 }
             }
             let mut members = BTreeSet::new();
@@ -161,48 +203,50 @@ impl WorkspaceAnalysis {
             for (binding, name) in members {
                 let origin = site(binding);
                 if let Some(target) =
-                    linker.namespace_member(&origin, self.targets.get(&origin), &name)
+                    linker.namespace_member(&origin, links.targets.get(&binding), &name)
                 {
-                    self.members.insert((origin, name), target);
+                    links
+                        .members
+                        .entry(binding)
+                        .or_default()
+                        .insert(name, target);
                 }
             }
-            resolve_elements(f, &self.members, &mut self.targets);
+            resolve_elements(f, links);
         }
         evaluate::workspace(self);
     }
 }
 
-fn resolve_elements(
-    f: &FileFacts,
-    members: &BTreeMap<(Location, String), Target>,
-    targets: &mut BTreeMap<Location, Target>,
-) {
-    let site = |span| Location {
-        path: f.path.clone(),
-        span,
-    };
+fn resolve_elements(f: &FileFacts, links: &mut FileLinks) {
     for e in &f.elements {
         let result = if e.name == "Astro.self" && f.astro.is_some() {
             Ok(Resolution {
-                definition: site(Span::empty(0)),
+                definition: Location {
+                    path: f.path.clone(),
+                    span: Span::empty(0),
+                },
                 via: vec![],
             })
         } else if let Some(binding) = e.binding {
             if let Some((_, member)) = e.name.split_once('.') {
-                members
-                    .get(&(site(binding), member.to_owned()))
+                links
+                    .members
+                    .get(&binding)
+                    .and_then(|m| m.get(member))
                     .cloned()
                     .unwrap_or(Err(UnknownReason::Unresolved))
             } else {
-                targets
-                    .get(&site(binding))
+                links
+                    .targets
+                    .get(&binding)
                     .cloned()
                     .unwrap_or(Err(UnknownReason::Unresolved))
             }
         } else {
             continue;
         };
-        targets.insert(site(e.name_span), result);
+        links.targets.insert(e.name_span, result);
     }
 }
 
@@ -214,13 +258,17 @@ fn via(target: Target, location: Location) -> Target {
 }
 
 struct Linker<'a> {
-    files: &'a BTreeMap<PathBuf, FileFacts>,
+    files: &'a [FileFacts],
     resolver: ModuleResolver<'a>,
-    cache: BTreeMap<(PathBuf, String), Target>,
+    cache: HashMap<(PathBuf, String), Target>,
     visiting: BTreeSet<(PathBuf, String)>,
 }
 
-impl Linker<'_> {
+impl<'a> Linker<'a> {
+    fn file(&self, path: &Path) -> Option<&'a FileFacts> {
+        Some(&self.files[*self.resolver.paths.get(path)?])
+    }
+
     // Member access on ordinary imported constants stays in the evaluator.
     // Only a namespace import or namespace export can introduce a module edge.
     fn namespace_member(
@@ -229,7 +277,7 @@ impl Linker<'_> {
         binding: Option<&Target>,
         name: &str,
     ) -> Option<Target> {
-        let module = &self.files.get(&site.path)?.module;
+        let module = &self.file(&site.path)?.module;
         if let Some(i) = module.imports.iter().find(|i| {
             i.bindings
                 .iter()
@@ -240,8 +288,7 @@ impl Linker<'_> {
         let binding = binding?.as_ref().ok()?;
         let def = &binding.definition;
         let source = self
-            .files
-            .get(&def.path)?
+            .file(&def.path)?
             .module
             .exports
             .iter()
@@ -278,7 +325,7 @@ impl Linker<'_> {
         result
     }
     fn find(&mut self, path: &Path, name: &str) -> Target {
-        let file = self.files.get(path).ok_or(UnknownReason::Unresolved)?;
+        let file = self.file(path).ok_or(UnknownReason::Unresolved)?;
         if !file.server_complete() {
             return Err(if file.is_readable() {
                 UnknownReason::Syntax

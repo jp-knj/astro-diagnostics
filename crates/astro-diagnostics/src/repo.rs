@@ -1,7 +1,6 @@
 //! Repository discovery and workspace loading.
 
 use std::{
-    collections::BTreeSet,
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
@@ -54,22 +53,16 @@ pub enum WorkspaceFileKind {
 
 pub fn load_workspace(root: &Path) -> Result<Workspace, Error> {
     let workspace_root = canonicalize_dir(root)?;
-    let app_roots = discover_app_roots(&workspace_root)?;
+    let mut apps = Vec::new();
+    collect_directory(&workspace_root, &workspace_root, None, &mut apps)?;
 
-    if app_roots.is_empty() {
+    if apps.is_empty() {
         return Err(Error::Repo(format!(
             "No Astro app roots found under {} (looked for {} in every directory except {})",
             workspace_root.display(),
             ASTRO_CONFIG_NAMES.join(", "),
             IGNORED_DIR_NAMES.join(", "),
         )));
-    }
-
-    let app_root_set = app_roots.iter().cloned().collect::<BTreeSet<_>>();
-    let mut apps = Vec::with_capacity(app_roots.len());
-
-    for app_root in app_roots {
-        apps.push(collect_app(&workspace_root, &app_root, &app_root_set)?);
     }
 
     Ok(Workspace {
@@ -111,138 +104,77 @@ fn canonicalize_dir(path: &Path) -> Result<PathBuf, Error> {
     Ok(canonical)
 }
 
-fn discover_app_roots(root: &Path) -> Result<Vec<PathBuf>, Error> {
-    let mut app_roots = Vec::new();
-    visit_directories(root, &mut |dir| {
-        if is_astro_app_root(dir)? {
-            app_roots.push(dir.to_path_buf());
-        }
-        Ok(())
-    })?;
-
-    app_roots.sort();
-    Ok(app_roots)
-}
-
-fn visit_directories(
+/// Read each directory once. Identify the owner before descending, so a
+/// nested app takes over its entire subtree regardless of directory order.
+fn collect_directory(
+    workspace_root: &Path,
     dir: &Path,
-    visitor: &mut impl FnMut(&Path) -> Result<(), Error>,
+    inherited: Option<usize>,
+    apps: &mut Vec<App>,
 ) -> Result<(), Error> {
-    visitor(dir)?;
-
-    for entry in read_dir_sorted(dir)? {
-        let path = entry.path();
-        let file_type = entry.file_type().map_err(|error| Error::Io {
-            path: path.clone(),
-            message: error.to_string(),
-        })?;
-
-        // Symlinks are deliberately not followed (`file_type` is the link
-        // itself): following them risks cycles and escaping the workspace
-        // root, whose canonical prefix every collected path must share.
-        if file_type.is_dir() && !is_ignored_dir(&path) {
-            visit_directories(&path, visitor)?;
-        }
-    }
-
-    Ok(())
-}
-
-fn is_astro_app_root(dir: &Path) -> Result<bool, Error> {
-    for entry in read_dir_sorted(dir)? {
-        let file_type = entry.file_type().map_err(|error| Error::Io {
+    let io_error = |error: std::io::Error| Error::Io {
+        path: dir.to_path_buf(),
+        message: error.to_string(),
+    };
+    let mut entries = Vec::new();
+    let mut has_config = false;
+    for entry in fs::read_dir(dir).map_err(io_error)? {
+        let entry = entry.map_err(io_error)?;
+        let kind = entry.file_type().map_err(|error| Error::Io {
             path: entry.path(),
             message: error.to_string(),
         })?;
-
-        if file_type.is_file() {
-            let file_name = entry.file_name();
-            if ASTRO_CONFIG_NAMES
-                .iter()
-                .any(|candidate| file_name == OsStr::new(candidate))
+        let name = entry.file_name();
+        // DirEntry::file_type does not follow symlinks. Skip them even if
+        // the target would be a config file or a nested app root.
+        if kind.is_dir() {
+            if name
+                .to_str()
+                .is_some_and(|s| IGNORED_DIR_NAMES.contains(&s))
             {
-                return Ok(true);
-            }
-        }
-    }
-
-    Ok(false)
-}
-
-fn collect_app(
-    workspace_root: &Path,
-    app_root: &Path,
-    app_root_set: &BTreeSet<PathBuf>,
-) -> Result<App, Error> {
-    let mut files = Vec::new();
-    collect_candidate_files(workspace_root, app_root, app_root, app_root_set, &mut files)?;
-    files.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
-
-    Ok(App {
-        root: app_root.to_path_buf(),
-        relative_root: relative_path(workspace_root, app_root)?,
-        files,
-    })
-}
-
-fn collect_candidate_files(
-    workspace_root: &Path,
-    app_root: &Path,
-    current_dir: &Path,
-    app_root_set: &BTreeSet<PathBuf>,
-    files: &mut Vec<WorkspaceFile>,
-) -> Result<(), Error> {
-    for entry in read_dir_sorted(current_dir)? {
-        let path = entry.path();
-        let file_type = entry.file_type().map_err(|error| Error::Io {
-            path: path.clone(),
-            message: error.to_string(),
-        })?;
-
-        // Symlinks are deliberately skipped, mirroring `visit_directories`.
-        if file_type.is_symlink() {
-            continue;
-        }
-
-        if file_type.is_dir() {
-            if is_ignored_dir(&path) || is_nested_app_root(&path, app_root, app_root_set) {
                 continue;
             }
-
-            collect_candidate_files(workspace_root, app_root, &path, app_root_set, files)?;
+        } else if kind.is_file() {
+            has_config |= name
+                .to_str()
+                .is_some_and(|s| ASTRO_CONFIG_NAMES.contains(&s));
+        } else {
             continue;
         }
-
-        if !file_type.is_file() {
-            continue;
-        }
-
-        if let Some(kind) = WorkspaceFileKind::from_app_path(app_root, &path) {
-            files.push(WorkspaceFile {
-                absolute_path: path.clone(),
-                relative_path: relative_path(workspace_root, &path)?,
-                kind,
-            });
-        }
+        entries.push((name, kind));
     }
 
+    let owner = if has_config {
+        let id = apps.len();
+        apps.push(App {
+            root: dir.to_path_buf(),
+            relative_root: relative_path(workspace_root, dir)?,
+            files: Vec::new(),
+        });
+        Some(id)
+    } else {
+        inherited
+    };
+
+    // Depth-first traversal of sorted names yields component-wise Path order
+    // for both apps and files, including paths split across subdirectories.
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    for (name, kind) in entries {
+        let path = dir.join(name);
+        if kind.is_dir() {
+            collect_directory(workspace_root, &path, owner, apps)?;
+        } else if let Some(id) = owner {
+            let app = &mut apps[id];
+            if let Some(kind) = WorkspaceFileKind::from_app_path(&app.root, &path) {
+                app.files.push(WorkspaceFile {
+                    relative_path: relative_path(workspace_root, &path)?,
+                    absolute_path: path,
+                    kind,
+                });
+            }
+        }
+    }
     Ok(())
-}
-
-fn read_dir_sorted(dir: &Path) -> Result<Vec<fs::DirEntry>, Error> {
-    let mut entries = fs::read_dir(dir)
-        .map_err(|error| Error::Io {
-            path: dir.to_path_buf(),
-            message: error.to_string(),
-        })?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| Error::Io {
-            path: dir.to_path_buf(),
-            message: error.to_string(),
-        })?;
-
-    entries.sort_by_key(fs::DirEntry::file_name);
-    Ok(entries)
 }
 
 fn relative_path(root: &Path, path: &Path) -> Result<PathBuf, Error> {
@@ -259,22 +191,6 @@ fn relative_path(root: &Path, path: &Path) -> Result<PathBuf, Error> {
     } else {
         Ok(relative.to_path_buf())
     }
-}
-
-fn is_ignored_dir(path: &Path) -> bool {
-    path.file_name()
-        .and_then(OsStr::to_str)
-        .is_some_and(|name| IGNORED_DIR_NAMES.contains(&name))
-}
-
-fn is_nested_app_root(
-    candidate_dir: &Path,
-    app_root: &Path,
-    app_root_set: &BTreeSet<PathBuf>,
-) -> bool {
-    candidate_dir != app_root
-        && candidate_dir.starts_with(app_root)
-        && app_root_set.contains(candidate_dir)
 }
 
 impl WorkspaceFileKind {

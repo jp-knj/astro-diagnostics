@@ -19,13 +19,19 @@ pub(crate) use paths::{contains_identifier_token, has_file_derived_route};
 pub(crate) use registry::describe_rule;
 
 use crate::Diagnostic;
+use rayon::prelude::*;
 
 pub(crate) fn run(context: &AnalysisContext<'_>) -> Vec<Diagnostic> {
-    let mut diagnostics = Vec::new();
-
-    for rule in &context.rules {
-        (rule.check)(context, rule.id, &mut diagnostics);
-    }
+    // Workers share immutable facts and collect results in registry order.
+    let mut diagnostics: Vec<_> = context
+        .rules
+        .par_iter()
+        .flat_map_iter(|rule| {
+            let mut findings = Vec::new();
+            (rule.check)(context, rule.id, &mut findings);
+            findings
+        })
+        .collect();
 
     // Suppression is a display-level filter: it must not affect what facts the
     // rules see (whole-program soundness), only what leaves the report.

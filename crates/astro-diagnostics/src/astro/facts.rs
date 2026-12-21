@@ -1,11 +1,11 @@
 //! Per-file fact records and the workspace-wide fact store.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
 };
 
-use crate::repo::{Workspace, WorkspaceFileKind};
+use crate::repo::{App, Workspace, WorkspaceFile, WorkspaceFileKind};
 
 use super::{
     headings::HeadingFact,
@@ -23,8 +23,8 @@ use super::{
 #[derive(Debug, Default)]
 pub(crate) struct FactsStore {
     pub(crate) analysis: crate::WorkspaceAnalysis,
-    by_path: BTreeMap<PathBuf, Facts>,
-    sources: BTreeMap<PathBuf, Box<str>>,
+    by_path: HashMap<PathBuf, Facts>,
+    sources: HashMap<PathBuf, Box<str>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +54,54 @@ pub(crate) fn collect_facts(workspace: &Workspace) -> FactsStore {
     collect(workspace, true)
 }
 
+fn extract_file(
+    app: &App,
+    file: &WorkspaceFile,
+    include_pages: bool,
+) -> (Option<crate::FileFacts>, Option<Facts>, Box<str>) {
+    let path = &file.relative_path;
+    let native = matches!(
+        file.kind,
+        WorkspaceFileKind::Astro | WorkspaceFileKind::Component
+    );
+    match super::read_source_file(&file.absolute_path) {
+        Ok(source) => {
+            let snapshot = native.then(|| {
+                crate::facts::extract::file(path, &source).expect("indexed source extension")
+            });
+            let page = match file.kind {
+                WorkspaceFileKind::Markdown => Some(super::parse_markdown_file(app, file, &source)),
+                WorkspaceFileKind::Mdx => Some(super::parse_mdx_file(app, file, &source)),
+                _ => None,
+            };
+            let source = if include_pages && file.kind != WorkspaceFileKind::Component {
+                source.into_boxed_str()
+            } else {
+                Box::default()
+            };
+            (snapshot, page, source)
+        }
+        Err(error) => {
+            let message = match error {
+                crate::Error::Io { message, .. } | crate::Error::Parse { message, .. } => message,
+                e => e.to_string(),
+            };
+            let snapshot = native.then(|| {
+                let mut f = crate::facts::extract::empty(path, "");
+                f.lines.clear();
+                f.issues.push(crate::facts::ParseIssue {
+                    span: crate::Span::empty(0),
+                    message: message.clone(),
+                });
+                f
+            });
+            let page = (include_pages && file.kind != WorkspaceFileKind::Component)
+                .then(|| super::unreadable_file_facts(app, file, &message));
+            (snapshot, page, "".into())
+        }
+    }
+}
+
 fn collect(workspace: &Workspace, include_pages: bool) -> FactsStore {
     use rayon::prelude::*;
 
@@ -69,61 +117,23 @@ fn collect(workspace: &Workspace, include_pages: bool) -> FactsStore {
         .collect::<Vec<_>>();
     let extracted = files
         .par_iter()
-        .map(|&(app, file)| {
-            let path = &file.relative_path;
-            let native = matches!(
-                file.kind,
-                WorkspaceFileKind::Astro | WorkspaceFileKind::Component
-            );
-            match super::read_source_file(&file.absolute_path) {
-                Ok(source) => {
-                    let snapshot = native.then(|| {
-                        crate::facts::extract::file(path, &source)
-                            .expect("indexed source extension")
-                    });
-                    let page = match file.kind {
-                        WorkspaceFileKind::Markdown => {
-                            Some(super::parse_markdown_file(app, file, &source))
-                        }
-                        WorkspaceFileKind::Mdx => Some(super::parse_mdx_file(app, file, &source)),
-                        _ => None,
-                    };
-                    let source = if include_pages && file.kind != WorkspaceFileKind::Component {
-                        source.into_boxed_str()
-                    } else {
-                        Box::default()
-                    };
-                    (snapshot, page, source)
-                }
-                Err(error) => {
-                    let message = match error {
-                        crate::Error::Io { message, .. } | crate::Error::Parse { message, .. } => {
-                            message
-                        }
-                        e => e.to_string(),
-                    };
-                    let snapshot = native.then(|| {
-                        let mut f = crate::facts::extract::empty(path, "");
-                        f.lines.clear();
-                        f.issues.push(crate::facts::ParseIssue {
-                            span: crate::Span::empty(0),
-                            message: message.clone(),
-                        });
-                        f
-                    });
-                    let page = (include_pages && file.kind != WorkspaceFileKind::Component)
-                        .then(|| super::unreadable_file_facts(app, file, &message));
-                    (snapshot, page, "".into())
-                }
-            }
-        })
+        .map(|&(app, file)| extract_file(app, file, include_pages))
         .collect::<Vec<_>>();
     let mut store = FactsStore::default();
+    if include_pages {
+        let pages = files
+            .iter()
+            .filter(|(_, f)| f.kind != WorkspaceFileKind::Component)
+            .count();
+        store.by_path.reserve(pages);
+        store.sources.reserve(pages);
+    }
     let mut mdx = vec![];
+    let mut snapshots = Vec::new();
     for ((_, file), (snapshot, page, source)) in files.iter().zip(extracted) {
         let path = &file.relative_path;
         if let Some(snapshot) = snapshot {
-            store.analysis.files.insert(path.clone(), snapshot);
+            snapshots.push(snapshot);
         }
         if let Some(page) = page {
             mdx.extend(
@@ -137,6 +147,7 @@ fn collect(workspace: &Workspace, include_pages: bool) -> FactsStore {
             store.sources.insert(path.clone(), source);
         }
     }
+    store.analysis = crate::WorkspaceAnalysis::from_files(snapshots);
     store.analysis.link(workspace, &mdx);
     if !include_pages {
         return store;
@@ -148,7 +159,7 @@ fn collect(workspace: &Workspace, include_pages: bool) -> FactsStore {
                 app,
                 file,
                 &store.sources[path],
-                &store.analysis.files[path],
+                store.analysis.file(path).expect("indexed Astro file"),
             );
             store.by_path.insert(path.clone(), page);
         }
@@ -214,7 +225,9 @@ mod tests {
     fn render_snapshot(store: &FactsStore) -> String {
         let mut lines = Vec::new();
 
-        for (path, facts) in &store.by_path {
+        let mut pages = store.by_path.iter().collect::<Vec<_>>();
+        pages.sort_unstable_by_key(|&(path, _)| path);
+        for (path, facts) in pages {
             lines.push(format!("FILE {}", unix_path(path)));
             lines.push(format!("  slug: {}", facts.slug.as_str()));
             lines.push(format!("  frontmatter: {}", render_frontmatter(facts)));

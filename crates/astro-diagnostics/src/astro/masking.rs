@@ -39,20 +39,9 @@ fn push_inline_code_masked(output: &mut String, line: &str) {
     let bytes = line.as_bytes();
     let mut i = 0;
 
-    while i < bytes.len() {
-        if bytes[i] != b'`' {
-            // Copy the character verbatim. Iterating by byte and casting
-            // `bytes[i] as char` would mis-decode multi-byte UTF-8 (each
-            // continuation byte becomes a 2-byte Latin-1 char), inflating the
-            // masked length and corrupting every span offset that follows.
-            let ch = line[i..]
-                .chars()
-                .next()
-                .expect("byte index is on a char boundary");
-            output.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
+    while let Some(next) = line[i..].find('`') {
+        output.push_str(&line[i..i + next]);
+        i += next;
 
         // Count the backtick run starting at `i`.
         let run_start = i;
@@ -92,6 +81,7 @@ fn push_inline_code_masked(output: &mut String, line: &str) {
         output.push_str(&line[close_start..close_start + run_len]);
         i = close_start + run_len;
     }
+    output.push_str(&line[i..]);
 }
 
 /// Rebuilds a full-length masked source from an already-masked body: the
@@ -123,17 +113,11 @@ fn is_closing_fence(line: &str, marker: u8, minimum_length: usize) -> bool {
 }
 
 fn push_masked_line(output: &mut String, line: &str) {
-    for ch in line.chars() {
-        if ch == '\r' || ch == '\n' {
-            output.push(ch);
-        } else {
-            // Preserve byte length: a multi-byte char must be replaced by the
-            // same number of single-byte spaces, or downstream span offsets drift.
-            for _ in 0..ch.len_utf8() {
-                output.push(' ');
-            }
-        }
-    }
+    // A UTF-8 byte becomes one ASCII space. Preserve even embedded CRs.
+    output.extend(line.bytes().map(|b| match b {
+        b'\r' | b'\n' => char::from(b),
+        _ => ' ',
+    }));
 }
 
 #[cfg(test)]

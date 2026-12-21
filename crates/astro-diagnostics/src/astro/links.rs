@@ -102,6 +102,10 @@ pub(super) fn extract_markdown_links(body: &str, body_offset: usize) -> Vec<Link
     let mut links = Vec::new();
     let mut cursor = 0;
 
+    // Markdown links are in source order. Count each newline only once,
+    // even on pages with thousands of links.
+    let mut counted = 0;
+    let mut line = 1;
     while let Some(open_bracket_offset) = body[cursor..].find('[') {
         let open_bracket = cursor + open_bracket_offset;
         let Some(close_bracket_offset) = body[open_bracket + 1..].find(']') else {
@@ -126,9 +130,14 @@ pub(super) fn extract_markdown_links(body: &str, body_offset: usize) -> Vec<Link
         let target = target.trim();
 
         if !target.is_empty() {
+            line += body[counted..open_bracket]
+                .bytes()
+                .filter(|b| *b == b'\n')
+                .count() as u32;
+            counted = open_bracket;
             links.push(LinkFact {
                 target: LinkTarget::classify(target),
-                line: line_number(body, open_bracket),
+                line: NonZeroU32::new(line),
                 span: Span::new(body_offset + open_bracket, body_offset + target_end + 1),
             });
         }
@@ -267,6 +276,17 @@ fn is_rendered_link_attribute_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markdown_links_keep_line_numbers_across_skipped_and_multiline_text() {
+        let source = "あ\r\n[a](a) [b](b)\n[skip]\n[multi\nline](c)\r\n[d](d)";
+        let links = extract_markdown_links(source, 0);
+        let numbers = links
+            .iter()
+            .map(|l| l.line.unwrap().get())
+            .collect::<Vec<_>>();
+        assert_eq!(numbers, [2, 2, 4, 6]);
+    }
 
     #[test]
     fn markdown_link_span_covers_brackets_and_target() {

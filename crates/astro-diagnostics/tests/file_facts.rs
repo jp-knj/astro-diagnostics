@@ -433,3 +433,33 @@ fn namespace_reexports_resolve_components_and_values() {
     );
     assert_eq!(label.value("text"), ws.value(&f.path, astro.expressions[0]));
 }
+
+#[test]
+fn reverse_queries_preserve_path_order_and_skip_the_definition() {
+    let ws = analyze_workspace(&app().parent().unwrap().join("fixtures/fact-graph")).unwrap();
+    let path = Path::new("src/namespaces.astro");
+    let label = &ws.file(path).unwrap().elements[0];
+    let def = &ws.resolve(path, label.name_span).unwrap().definition;
+    for _ in 0..2 {
+        let callers = ws
+            .callers(def)
+            .map(|(file, element)| (file, element.name.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            callers,
+            [
+                (Path::new("src/demo.astro"), "UI.Label"),
+                (path, "UI.Label")
+            ]
+        );
+        let refs = ws.references_to(def).collect::<Vec<_>>();
+        assert!(refs.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(!refs.contains(&def));
+        assert!(refs
+            .iter()
+            .any(|r| r.path == path && r.span == label.name_span));
+        assert!(refs
+            .iter()
+            .all(|r| &ws.resolve(&r.path, r.span).unwrap().definition == def));
+    }
+}

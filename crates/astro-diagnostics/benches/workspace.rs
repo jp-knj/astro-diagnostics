@@ -1,0 +1,146 @@
+//! Run with `RAYON_NUM_THREADS=4 cargo bench --locked -p astro-diagnostics --bench workspace`.
+//! Set `ASTRO_BENCH_ROOT` to measure an existing checkout instead.
+use astro_diagnostics::{
+    analyze_workspace, check, facts::Location, CheckOptions, CheckRequest, Span,
+};
+use std::{
+    fmt::Write,
+    fs,
+    hint::black_box,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+const PAGES: usize = 1024;
+const COMPONENTS: usize = 64;
+
+fn fixture(root: &Path) -> Vec<Location> {
+    let pages = root.join("src/pages");
+    let ui = root.join("src/ui");
+    fs::create_dir_all(&pages).unwrap();
+    fs::create_dir_all(&ui).unwrap();
+    fs::write(root.join("astro.config.mjs"), "export default {};").unwrap();
+    fs::write(
+        root.join("src/settings.ts"),
+        "export const attrs = { width: 40, height: 20, alt: 'Icon' };",
+    )
+    .unwrap();
+    let mut exports = String::new();
+    let mut targets = Vec::new();
+    for i in 0..COMPONENTS {
+        let path = format!("src/ui/Card{i}.astro");
+        fs::write(
+            root.join(&path),
+            "---
+interface Props { title: string }
+const { title } = Astro.props;
+---
+<article><h2>{title}</h2><slot /></article>",
+        )
+        .unwrap();
+        writeln!(
+            exports,
+            "export {{default as Card{i}}} from './Card{i}.astro';"
+        )
+        .unwrap();
+        targets.push(Location {
+            path: path.into(),
+            span: Span::empty(0),
+        });
+    }
+    fs::write(ui.join("index.ts"), exports).unwrap();
+    for i in 0..PAGES {
+        let a = i % COMPONENTS;
+        let b = (i + 1) % COMPONENTS;
+        let source = format!(
+            r##"---
+import {{ Card{a} as A, Card{b} as B }} from "../ui";
+import {{ attrs }} from "../settings";
+const title = "Page {i}";
+---
+<main><h1>{{title}}</h1>
+  <A {{title}}><img {{...attrs}} src="/icon.svg" /></A>
+  <B title={{title + "!"}}><a href="#next">Next</a></B>
+  <footer id="next"></footer>
+</main>"##
+        );
+        fs::write(pages.join(format!("page{i}.astro")), source).unwrap();
+    }
+    targets
+}
+
+fn time<T>(run: impl FnOnce() -> T) -> (T, Duration) {
+    let start = Instant::now();
+    let result = black_box(run());
+    (result, start.elapsed())
+}
+
+fn main() {
+    if let Some(path) = std::env::var_os("ASTRO_BENCH_ROOT") {
+        let root = PathBuf::from(path);
+        let targets: Vec<_> = analyze_workspace(&root)
+            .unwrap()
+            .files()
+            .filter(|f| f.astro.is_some())
+            .map(|f| Location {
+                path: f.path.clone(),
+                span: Span::empty(0),
+            })
+            .collect();
+        assert!(!targets.is_empty(), "No Astro components found");
+        measure(&root, &targets, None);
+        return;
+    }
+
+    let root = std::env::temp_dir().join(format!("astro-facts-bench-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let targets = fixture(&root);
+    // Each component use has an import, an opening name and a closing name.
+    // Each component also has one re-export.
+    measure(&root, &targets, Some((PAGES * 2, PAGES * 6 + COMPONENTS)));
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn measure(root: &Path, targets: &[Location], mut expected: Option<(usize, usize)>) {
+    let request = CheckRequest {
+        root: root.to_owned(),
+        options: CheckOptions::default(),
+    };
+    // Warm the filesystem and Rayon before collecting independent samples.
+    let report = check(&request).unwrap();
+    println!(
+        "{} targets, {} diagnostics",
+        targets.len(),
+        report.diagnostics.len()
+    );
+    println!("analyze first_batch repeat_batch check (milliseconds)");
+    for _ in 0..5 {
+        let (ws, analyze) = time(|| analyze_workspace(root).unwrap());
+        let batch = || {
+            let mut counts = (0, 0);
+            for def in targets {
+                for (path, element) in ws.callers(def) {
+                    black_box((path, element.opening));
+                    counts.0 += 1;
+                }
+                for reference in ws.references_to(def) {
+                    black_box((&reference.path, reference.span));
+                    counts.1 += 1;
+                }
+            }
+            counts
+        };
+        let (counts, first) = time(batch);
+        let (again, repeat) = time(batch);
+        assert_eq!(counts, again);
+        assert_eq!(counts, *expected.get_or_insert(counts));
+        drop(ws);
+        let (_, diagnostics) = time(|| check(&request).unwrap());
+        for duration in [analyze, first, repeat, diagnostics] {
+            print!("{:.4} ", duration.as_secs_f64() * 1000.0);
+        }
+        println!();
+    }
+    let (callers, references) = expected.unwrap();
+    println!("{callers} callers, {references} references");
+}

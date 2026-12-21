@@ -2205,3 +2205,36 @@ fn props_supplied_by_jsx_callers_are_used() {
         .unwrap()
         .contains("category"));
 }
+
+#[test]
+fn parallel_fragment_checks_share_excluded_targets_and_keep_report_order() {
+    let repo = AstroRepo::new("parallel-fragments");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file("src/pages/guide.md", "# Setup\n");
+    for i in 0..12 {
+        repo.file(
+            &format!("src/pages/page-{i}.mdx"),
+            "[OK](./guide.md#setup)\r\n[missing](./guide.md#unknown)\r\n<img />",
+        );
+    }
+    let check = |threads: &str| {
+        let mut cli = AstroDiagnosticsCli::new()
+            .arg("check")
+            .arg(repo.path())
+            .arg("--exclude")
+            .arg("**/guide.md")
+            .arg("--json")
+            .arg("-");
+        cli.command.env("RAYON_NUM_THREADS", threads);
+        let output = cli.run();
+        assert_exit(&output, 0);
+        output
+    };
+    let single = check("1");
+    let parallel = check("4");
+    assert_eq!(single.stdout, parallel.stdout);
+    let json = stdout_json(&parallel);
+    let warnings = diagnostics_for_rule(&json, "broken-link-fragment");
+    assert_eq!(warnings.len(), 12);
+    assert!(warnings.iter().all(|d| d["line"] == 2));
+}
