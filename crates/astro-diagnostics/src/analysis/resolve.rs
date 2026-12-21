@@ -108,14 +108,14 @@ impl AnalysisContext<'_> {
     pub(super) fn resolve_module(&self, from: &Path, specifier: &str) -> Option<PathBuf> {
         let source = specifier.split('?').next()?;
         if source.starts_with("./") || source.starts_with("../") {
-            let joined = self.workspace.root.join(from.parent()?).join(source);
+            let joined = from.parent()?.join(source);
             return self.module_candidate(&joined);
         }
         self.import_aliases.iter().find_map(|alias| {
             let capture = alias.suffix(from, source)?;
             alias.targets.iter().find_map(|target| {
                 let path = PathBuf::from(target.to_str()?.replacen('*', capture, 1));
-                self.module_candidate(&path)
+                self.module_candidate(path.strip_prefix(&self.workspace.root).ok()?)
             })
         })
     }
@@ -132,8 +132,7 @@ impl AnalysisContext<'_> {
                 clean.push(part);
             }
         }
-        let path = clean;
-        let relative = path.strip_prefix(&self.workspace.root).ok()?;
+        let relative = clean.as_path();
         if relative
             .extension()
             .and_then(|e| e.to_str())

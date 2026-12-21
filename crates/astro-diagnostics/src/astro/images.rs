@@ -92,7 +92,7 @@ fn collect_component_images(
         let Node::Element(element) = node else {
             continue;
         };
-        if locals.contains(element.name.as_ref()) {
+        if !element.shadowed && locals.contains(element.name.as_ref()) {
             facts.push(component_image_fact(element, source));
         }
         collect_component_images(&element.children, locals, source, facts);

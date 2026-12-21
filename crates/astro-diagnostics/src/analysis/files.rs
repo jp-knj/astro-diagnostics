@@ -1,6 +1,6 @@
 //! Source selection, path lookup and summary counts for one workspace check.
 
-use std::{collections::BTreeSet, path::Path};
+use std::{collections::HashSet, path::Path};
 
 use glob::Pattern;
 
@@ -13,7 +13,7 @@ use super::paths::posix_path;
 
 pub(super) struct AnalysisFiles<'a> {
     pub(super) pages: Vec<AnalyzedFile<'a>>,
-    pub(super) paths: BTreeSet<&'a Path>,
+    pub(super) paths: HashSet<&'a Path>,
     pub(super) app_counts: Vec<(&'a App, usize)>,
 }
 
@@ -35,7 +35,7 @@ impl<'a> AnalysisFiles<'a> {
         exclude: &[Pattern],
     ) -> Self {
         let mut pages = Vec::new();
-        let mut paths = BTreeSet::new();
+        let mut paths = HashSet::new();
         let mut app_counts = Vec::new();
 
         for app in &workspace.apps {

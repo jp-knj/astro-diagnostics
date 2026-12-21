@@ -16,9 +16,10 @@ pub(crate) fn diff(request: &DiffRequest) -> Result<DiffReport, Error> {
 }
 
 fn check_workspace(root: &Path, options: &CheckOptions) -> Result<CheckReport, Error> {
+    let selection = analysis::select(&options.rules)?;
     let workspace = repo::load_workspace(root)?;
-    let facts = astro::collect_facts(&workspace);
-    let context = analysis::build_context(&workspace, &facts, options)?;
+    let facts = astro::collect_facts(&workspace, &selection.needs);
+    let context = analysis::build_context(&workspace, &facts, options, selection)?;
     let diagnostics = analysis::run(&context);
     Ok(CheckReport::new(context.workspace_summary(), diagnostics))
 }

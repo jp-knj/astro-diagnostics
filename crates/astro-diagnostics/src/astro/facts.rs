@@ -14,7 +14,6 @@ use super::{
     islands::IslandUse,
     links::LinkFact,
     props::PropDeclarations,
-    slug::Slug,
     suppress::Suppression,
     tree,
     warning::ParseWarning,
@@ -26,7 +25,25 @@ pub(crate) struct FactsStore {
     sources: BTreeMap<PathBuf, Box<str>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) enum FactKind {
+    Images,
+    Headings,
+    Links,
+    Imports,
+    References,
+    Props,
+    Interactivity,
+    Islands,
+    Frontmatter,
+    Warnings,
+    Routes,
+    BuiltSite,
+}
+
+pub(crate) type Needs = BTreeSet<FactKind>;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Facts {
     pub(crate) frontmatter: BTreeMap<Box<str>, Box<str>>,
     pub(crate) frontmatter_non_empty_lines: usize,
@@ -40,26 +57,24 @@ pub(crate) struct Facts {
     pub(crate) component_images: Vec<ComponentImageFact>,
     pub(crate) tree: Vec<tree::Node>,
     pub(crate) prop_declarations: PropDeclarations,
-    pub(crate) slug: Slug,
+    pub(crate) slug: super::slug::Slug,
     pub(crate) parse_warnings: Vec<ParseWarning>,
     pub(crate) suppressions: Vec<Suppression>,
 }
 
-pub(crate) fn collect_facts(workspace: &Workspace) -> FactsStore {
+pub(crate) fn collect_facts(workspace: &Workspace, needs: &Needs) -> FactsStore {
     use rayon::prelude::*;
 
     let files = workspace
         .apps
         .iter()
         .flat_map(|app| app.files.iter().map(move |file| (app, file)))
-        // Barrel modules are read on demand by the module graph.
+        // The component index reads framework sources and barrels on demand.
         .filter(|(_, file)| {
-            file.kind != WorkspaceFileKind::PublicAsset
-                && (file.kind != WorkspaceFileKind::Component
-                    || matches!(
-                        file.relative_path.extension().and_then(|e| e.to_str()),
-                        Some("jsx" | "tsx")
-                    ))
+            !matches!(
+                file.kind,
+                WorkspaceFileKind::PublicAsset | WorkspaceFileKind::Component
+            )
         })
         .collect::<Vec<_>>();
 
@@ -70,24 +85,11 @@ pub(crate) fn collect_facts(workspace: &Workspace) -> FactsStore {
         .into_par_iter()
         .map(
             |(app, file)| match super::read_source_file(&file.absolute_path) {
-                // Components aren't pages: keep the source in memory (island
-                // interactivity parses it) but produce no page facts.
-                Ok(source) if file.kind == WorkspaceFileKind::Component => {
-                    (file.relative_path.clone(), None, source.into_boxed_str())
-                }
                 Ok(source) => {
-                    let facts = super::collect_file_facts(app, file, &source);
-                    (
-                        file.relative_path.clone(),
-                        Some(facts),
-                        source.into_boxed_str(),
-                    )
+                    let facts = super::collect_file_facts(app, file, &source, needs);
+                    (file.relative_path.clone(), facts, source.into_boxed_str())
                 }
-                // An unreadable file (deleted mid-run, IO error, non-UTF-8) must
-                // not abort the whole check. An unreadable component reads as
-                // empty source, so island rules treat it as non-interactive; an
-                // unreadable page carries an `UnreadableSource` warning instead
-                // of facts.
+                // Unreadable pages keep their warning and an empty source.
                 Err(error) => {
                     // Only the cause: the diagnostic already carries the path.
                     let message = match &error {
@@ -96,8 +98,7 @@ pub(crate) fn collect_facts(workspace: &Workspace) -> FactsStore {
                         }
                         other => other.to_string(),
                     };
-                    let facts = (file.kind != WorkspaceFileKind::Component)
-                        .then(|| super::unreadable_file_facts(app, file, &message));
+                    let facts = super::unreadable_file_facts(app, file, &message);
                     (file.relative_path.clone(), facts, "".into())
                 }
             },
@@ -107,9 +108,7 @@ pub(crate) fn collect_facts(workspace: &Workspace) -> FactsStore {
     let mut by_path = BTreeMap::new();
     let mut sources = BTreeMap::new();
     for (path, facts, source) in extracted {
-        if let Some(facts) = facts {
-            by_path.insert(path.clone(), facts);
-        }
+        by_path.insert(path.clone(), facts);
         sources.insert(path, source);
     }
 
@@ -149,7 +148,7 @@ mod tests {
     #[test]
     fn collect_facts_extracts_expected_snapshot() {
         let workspace = load_workspace(&fixture_root("facts-app")).expect("workspace should load");
-        let facts = collect_facts(&workspace);
+        let facts = collect_facts(&workspace, &super::super::all_needs());
 
         assert_eq!(facts.by_path.len(), 4);
         assert_eq!(render_snapshot(&facts), expected_snapshot());

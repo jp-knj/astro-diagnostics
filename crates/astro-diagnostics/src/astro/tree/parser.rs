@@ -52,6 +52,7 @@ pub(crate) fn parse_element(source: &str, start: usize) -> Option<(Element, usiz
         Element {
             name: name.into(),
             kind: TagKind::classify(name),
+            shadowed: false,
             attributes,
             children: Vec::new(),
             span: Span::new(start, cursor),

@@ -16,7 +16,7 @@ mod rules;
 pub(crate) use context::{build_context, AnalysisContext};
 pub(crate) use files::AnalyzedFile;
 pub(crate) use paths::{contains_identifier_token, has_file_derived_route};
-pub(crate) use registry::describe_rule;
+pub(crate) use registry::{describe_rule, select};
 
 use crate::Diagnostic;
 
