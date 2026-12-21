@@ -184,8 +184,8 @@ impl<'a> Visit<'a> for Template<'_> {
         let open = &node.opening_element;
         let name_span = range(open.name.span());
         let name = name_span.slice(self.source);
-        // A callback parameter can shadow an imported component. Do not
-        // associate its props or directives with the outer binding.
+        // Keep directives and links on local components. Only checks that
+        // consult the import binding should disregard these usages.
         let shadowed = self.scopes.is_some_and(|scopes| {
             open.name.get_identifier().is_some_and(|id| {
                 id.reference_id.get().is_some_and(|reference| {
@@ -193,23 +193,22 @@ impl<'a> Visit<'a> for Template<'_> {
                 })
             })
         });
-        if !shadowed {
-            let attributes = open
-                .attributes
-                .iter()
-                .map(|item| attribute(item, self.source))
-                .collect();
-            self.elements.push(Node::Element(Element {
-                name: name.into(),
-                kind: TagKind::classify(name),
-                attributes,
-                name_span,
-                span: range(node.span),
-                open_tag_span: range(open.span),
-                self_closing: node.closing_element.is_none(),
-                children: Vec::new(),
-            }));
-        }
+        let attributes = open
+            .attributes
+            .iter()
+            .map(|item| attribute(item, self.source))
+            .collect();
+        self.elements.push(Node::Element(Element {
+            name: name.into(),
+            kind: TagKind::classify(name),
+            shadowed,
+            attributes,
+            name_span,
+            span: range(node.span),
+            open_tag_span: range(open.span),
+            self_closing: node.closing_element.is_none(),
+            children: Vec::new(),
+        }));
         // Oxc visits JSX in expressions, including callbacks and conditionals.
         // Keep each opening tag once in source order, with no retained AST.
         walk::walk_jsx_element(self, node);
@@ -299,10 +298,12 @@ import { color, count, raw } from './props';
         let source = "---\nimport Row from './Row.astro'\n---\n{xs.map(x => <Row title={x} />)}{xs.map(Row => <Row />)}";
         let module = parse(source, &super::super::all_needs()).unwrap();
         assert!(module.unused.is_empty());
-        assert_eq!(module.elements.len(), 1);
+        assert_eq!(module.elements.len(), 2);
+        assert!(matches!(&module.elements[1], Node::Element(e) if e.shadowed));
         let Node::Element(row) = &module.elements[0] else {
             panic!()
         };
+        assert!(!row.shadowed);
         assert_eq!(row.open_tag_span.slice(source), "<Row title={x} />");
     }
 }

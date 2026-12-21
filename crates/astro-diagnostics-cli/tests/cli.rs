@@ -2153,3 +2153,30 @@ fn interactive_exports_do_not_contaminate_siblings_or_shadowed_calls() {
             .contains(&format!("`{name}`"))));
     }
 }
+
+#[test]
+fn template_local_components_count_toward_hydration_limits_in_every_selection() {
+    let repo = AstroRepo::new("local-islands");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file(
+        "src/pages/index.astro",
+        &format!(
+            "---\nimport Row from './Row.tsx'\n---\n{{rows.map(Row => <>{}</>)}}",
+            "<Row client:load />".repeat(6)
+        ),
+    );
+    let all = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .arg("--json")
+        .arg("-")
+        .run();
+    assert_exit(&all, 0);
+    let full = stdout_json(&all);
+    for rule in ["client-load-overuse", "too-many-hydrated-islands"] {
+        let one = check_json_for_rule(&repo, rule);
+        let expected = diagnostics_for_rule(&one, rule);
+        assert_eq!(expected.len(), 1);
+        assert_eq!(diagnostics_for_rule(&full, rule), expected);
+    }
+}

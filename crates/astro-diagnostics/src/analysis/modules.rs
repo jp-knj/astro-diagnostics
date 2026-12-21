@@ -143,7 +143,7 @@ impl ComponentIndex {
             let Node::Element(el) = node else {
                 continue;
             };
-            if let Some(file) = targets.get(el.name.as_ref()) {
+            if let Some(file) = targets.get(el.name.as_ref()).filter(|_| !el.shadowed) {
                 let usage = self.passed.entry(file.clone()).or_default();
                 usage.call_sites += 1;
                 for attr in &el.attributes {

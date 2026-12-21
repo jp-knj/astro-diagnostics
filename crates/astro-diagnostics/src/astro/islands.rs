@@ -11,6 +11,7 @@ use super::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct IslandUse {
+    pub(crate) shadowed: bool,
     pub(crate) component_name: Box<str>,
     pub(crate) client_directive: Option<ClientDirective>,
     pub(crate) line: Option<NonZeroU32>,
@@ -74,6 +75,7 @@ fn collect_islands_from_tree(nodes: &[tree::Node], source: &str, islands: &mut V
         if element.kind == TagKind::ComponentCandidate {
             islands.push(IslandUse {
                 component_name: element.name.clone(),
+                shadowed: element.shadowed,
                 client_directive: element
                     .attributes
                     .iter()

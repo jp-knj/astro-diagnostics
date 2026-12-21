@@ -9,6 +9,8 @@ use crate::span::Span;
 pub(crate) struct Element {
     pub(crate) name: Box<str>,
     pub(crate) kind: TagKind,
+    /// A template-local binding hides a same-named import.
+    pub(crate) shadowed: bool,
     pub(crate) attributes: Vec<AttributeOrSpread>,
     pub(crate) children: Vec<Node>,
     /// Open tag through close tag (inclusive); for self-closing/void, just the tag.
@@ -227,6 +229,7 @@ mod tests {
         let span = Span::new(0, 23);
         let name_span = Span::new(1, 8);
         let element = Element {
+            shadowed: false,
             name: "Counter".into(),
             kind: TagKind::ComponentCandidate,
             attributes: Vec::new(),
@@ -285,6 +288,7 @@ mod tests {
     #[test]
     fn node_variants_carry_distinct_spans() {
         let element = Element {
+            shadowed: false,
             name: "div".into(),
             kind: TagKind::Html(HtmlElementShape::Normal),
             attributes: Vec::new(),
