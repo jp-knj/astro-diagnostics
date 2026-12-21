@@ -1,18 +1,19 @@
 //! Rule execution over typed workspace facts.
 //!
-//! Responsibilities are split by submodule: [`registry`] owns the rule set,
-//! [`context`] owns file selection and diagnostic assembly, [`routes`] owns
-//! route enumeration, [`resolve`] owns import/link resolution, and [`paths`]
-//! owns shared path utilities. This file only orchestrates a run.
+//! [`files`] selects source files once for [`context`]. The [`registry`]
+//! supplies the rules to run, with [`routes`], [`resolve`] and [`paths`]
+//! handling route enumeration, import resolution and path utilities.
 
 mod context;
+mod files;
 mod paths;
 mod registry;
 mod resolve;
 mod routes;
 mod rules;
 
-pub(crate) use context::{build_context, AnalysisContext, AnalyzedFile};
+pub(crate) use context::{build_context, AnalysisContext};
+pub(crate) use files::AnalyzedFile;
 pub(crate) use paths::{contains_identifier_token, has_file_derived_route};
 pub(crate) use registry::{describe_rule, Rule, RuleKind};
 
