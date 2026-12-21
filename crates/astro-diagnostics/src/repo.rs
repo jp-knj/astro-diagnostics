@@ -7,6 +7,7 @@ use std::{
 };
 
 use crate::Error;
+use rayon::prelude::*;
 
 pub(crate) const ASTRO_CONFIG_NAMES: &[&str] = &[
     "astro.config.ts",
@@ -53,8 +54,7 @@ pub enum WorkspaceFileKind {
 
 pub fn load_workspace(root: &Path) -> Result<Workspace, Error> {
     let workspace_root = canonicalize_dir(root)?;
-    let mut apps = Vec::new();
-    collect_directory(&workspace_root, &workspace_root, None, &mut apps)?;
+    let apps = discover_apps(&workspace_root)?;
 
     if apps.is_empty() {
         return Err(Error::Repo(format!(
@@ -104,19 +104,68 @@ fn canonicalize_dir(path: &Path) -> Result<PathBuf, Error> {
     Ok(canonical)
 }
 
-/// Read each directory once. Identify the owner before descending, so a
-/// nested app takes over its entire subtree regardless of directory order.
-fn collect_directory(
+struct Directory {
+    has_config: bool,
+    children: Vec<PathBuf>,
+    files: Vec<WorkspaceFile>,
+}
+
+/// Scan one level at a time. Each worker can use the parent app's root
+/// without sharing a mutable file list or nesting Rayon calls on its stack.
+fn discover_apps(root: &Path) -> Result<Vec<App>, Error> {
+    let mut apps: Vec<App> = Vec::new();
+    let mut pending = vec![(root.to_path_buf(), None::<usize>)];
+    while !pending.is_empty() {
+        let batch = pending
+            .par_iter()
+            .map(|(dir, owner)| read_directory(root, dir, owner.map(|i| apps[i].root.as_path())))
+            .collect::<Vec<_>>();
+        let mut next = Vec::new();
+        for ((dir, inherited), result) in pending.into_iter().zip(batch) {
+            let Directory {
+                has_config,
+                children,
+                files,
+            } = result?;
+            let owner = if has_config {
+                let id = apps.len();
+                apps.push(App {
+                    relative_root: relative_path(root, &dir)?,
+                    root: dir,
+                    files,
+                });
+                Some(id)
+            } else {
+                if let Some(id) = inherited {
+                    apps[id].files.extend(files);
+                }
+                inherited
+            };
+            next.extend(children.into_iter().map(|path| (path, owner)));
+        }
+        pending = next;
+    }
+    // File numbers and public ordering follow component-wise path order.
+    apps.sort_unstable_by(|a, b| a.root.cmp(&b.root));
+    apps.par_iter_mut().for_each(|app| {
+        app.files
+            .par_sort_unstable_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    });
+    Ok(apps)
+}
+
+/// Identify a nested app before classifying any files in its directory.
+fn read_directory(
     workspace_root: &Path,
     dir: &Path,
-    inherited: Option<usize>,
-    apps: &mut Vec<App>,
-) -> Result<(), Error> {
+    inherited: Option<&Path>,
+) -> Result<Directory, Error> {
     let io_error = |error: std::io::Error| Error::Io {
         path: dir.to_path_buf(),
         message: error.to_string(),
     };
-    let mut entries = Vec::new();
+    let mut children = Vec::new();
+    let mut names = Vec::new();
     let mut has_config = false;
     for entry in fs::read_dir(dir).map_err(io_error)? {
         let entry = entry.map_err(io_error)?;
@@ -134,39 +183,24 @@ fn collect_directory(
             {
                 continue;
             }
+            children.push(entry.path());
         } else if kind.is_file() {
             has_config |= name
                 .to_str()
                 .is_some_and(|s| ASTRO_CONFIG_NAMES.contains(&s));
-        } else {
-            continue;
+            names.push(name);
         }
-        entries.push((name, kind));
     }
 
-    let owner = if has_config {
-        let id = apps.len();
-        apps.push(App {
-            root: dir.to_path_buf(),
-            relative_root: relative_path(workspace_root, dir)?,
-            files: Vec::new(),
-        });
-        Some(id)
-    } else {
-        inherited
-    };
-
-    // Depth-first traversal of sorted names yields component-wise Path order
-    // for both apps and files, including paths split across subdirectories.
-    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    for (name, kind) in entries {
-        let path = dir.join(name);
-        if kind.is_dir() {
-            collect_directory(workspace_root, &path, owner, apps)?;
-        } else if let Some(id) = owner {
-            let app = &mut apps[id];
-            if let Some(kind) = WorkspaceFileKind::from_app_path(&app.root, &path) {
-                app.files.push(WorkspaceFile {
+    // Keep the next batch deterministic, including its first I/O error.
+    children.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+    let mut files = Vec::new();
+    let owner = if has_config { Some(dir) } else { inherited };
+    if let Some(owner) = owner {
+        for name in names {
+            let path = dir.join(name);
+            if let Some(kind) = WorkspaceFileKind::from_app_path(owner, &path) {
+                files.push(WorkspaceFile {
                     relative_path: relative_path(workspace_root, &path)?,
                     absolute_path: path,
                     kind,
@@ -174,7 +208,11 @@ fn collect_directory(
             }
         }
     }
-    Ok(())
+    Ok(Directory {
+        has_config,
+        children,
+        files,
+    })
 }
 
 fn relative_path(root: &Path, path: &Path) -> Result<PathBuf, Error> {
@@ -195,14 +233,15 @@ fn relative_path(root: &Path, path: &Path) -> Result<PathBuf, Error> {
 
 impl WorkspaceFileKind {
     fn from_app_path(app_root: &Path, path: &Path) -> Option<Self> {
-        if path.starts_with(app_root.join("public")) {
+        let relative = path.strip_prefix(app_root).ok()?;
+        if relative.starts_with("public") {
             return Some(Self::PublicAsset);
         }
 
         // Only markup under `src/` is Astro source. Restricting here keeps
         // repo-meta markdown (README, CONTRIBUTING, `.github/`, `config/`, …)
         // out of analysis so it isn't misreported as broken Astro content.
-        if !path.starts_with(app_root.join("src")) {
+        if !relative.starts_with("src") {
             return None;
         }
 

@@ -189,6 +189,9 @@ fn images(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Error;
+    use std::path::Path;
+
     fn parse(source: &str) -> Result<FileFacts, Error> {
         crate::analyze_file(Path::new("page.astro"), source)
     }

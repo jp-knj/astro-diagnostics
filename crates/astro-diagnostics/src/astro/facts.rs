@@ -71,14 +71,17 @@ enum Mode {
 pub(crate) fn extract_file(
     app: &App,
     file: &WorkspaceFile,
-    input: Result<String, crate::Error>,
+    input: std::io::Result<Vec<u8>>,
 ) -> (Option<crate::FileFacts>, Option<Facts>, Box<str>) {
     let path = &file.relative_path;
     let native = matches!(
         file.kind,
         WorkspaceFileKind::Astro | WorkspaceFileKind::Component
     );
-    match input {
+    let source = input
+        .map_err(|error| error.to_string())
+        .and_then(|bytes| String::from_utf8(bytes).map_err(|error| error.to_string()));
+    match source {
         Ok(source) => {
             let snapshot = native.then(|| {
                 crate::facts::extract::file(path, &source).expect("indexed source extension")
@@ -90,11 +93,7 @@ pub(crate) fn extract_file(
             };
             (snapshot, page, source.into_boxed_str())
         }
-        Err(error) => {
-            let message = match error {
-                crate::Error::Io { message, .. } | crate::Error::Parse { message, .. } => message,
-                e => e.to_string(),
-            };
+        Err(message) => {
             let snapshot = native.then(|| {
                 let mut f = crate::facts::extract::empty(path, "");
                 f.lines.clear();
@@ -129,7 +128,7 @@ fn collect(workspace: &Workspace, mode: Mode) -> FactsStore {
         .par_iter()
         .map(|&(app, file)| {
             let (snapshot, page, source) =
-                extract_file(app, file, super::read_source_file(&file.absolute_path));
+                extract_file(app, file, std::fs::read(&file.absolute_path));
             match mode {
                 Mode::Sources => (snapshot, None, Box::default()),
                 Mode::Check if file.kind == WorkspaceFileKind::Component => {
@@ -168,7 +167,7 @@ fn collect(workspace: &Workspace, mode: Mode) -> FactsStore {
         }
     }
     store.analysis = crate::WorkspaceAnalysis::from_files(snapshots);
-    store.analysis.link(workspace, &mdx);
+    store.analysis.link(workspace, mdx);
     if mode != Mode::Session {
         store.analysis.discard_recipes();
     }
@@ -213,6 +212,16 @@ impl Facts {
 }
 
 impl FactsStore {
+    /// Each page owns a tree and many small allocations. Reclaim large batches
+    /// on the worker pool before returning a one-shot check or diff report.
+    pub(crate) fn release(self) {
+        use rayon::prelude::*;
+
+        if self.by_path.len() >= 128 && rayon::current_num_threads() > 1 {
+            self.by_path.into_par_iter().for_each(drop);
+        }
+    }
+
     pub(crate) fn get(&self, path: &Path) -> Option<&Facts> {
         self.by_path.get(path)
     }

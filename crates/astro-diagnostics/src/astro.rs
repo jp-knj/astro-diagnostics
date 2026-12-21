@@ -18,16 +18,9 @@ mod suppress;
 pub(crate) mod tree;
 mod warning;
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    path::Path,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{
-    repo::{App, WorkspaceFile},
-    Error,
-};
+use crate::repo::{App, WorkspaceFile};
 
 pub(crate) use anchors::{percent_decode, AnchorSet, AnchorVerdict};
 pub(crate) use facts::{collect_facts, collect_source_facts, Facts, FactsStore};
@@ -112,18 +105,6 @@ fn unreadable_file_facts(app: &App, file: &WorkspaceFile, message: &str) -> Fact
     }
 }
 
-pub(crate) fn read_source_file(path: &Path) -> Result<String, Error> {
-    let bytes = fs::read(path).map_err(|error| Error::Io {
-        path: path.to_path_buf(),
-        message: error.to_string(),
-    })?;
-
-    String::from_utf8(bytes).map_err(|error| Error::Parse {
-        path: path.to_path_buf(),
-        message: error.to_string(),
-    })
-}
-
 #[cfg(test)]
 fn parse_astro_file(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
     let snapshot = crate::analyze_file(&file.relative_path, source).unwrap();
@@ -196,7 +177,7 @@ fn parse_mdx_file(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
 #[cfg(test)]
 mod tests {
     use crate::repo::WorkspaceFileKind;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use super::*;
 

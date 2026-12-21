@@ -2,7 +2,10 @@
 //! Astro's default `rehypeHeadingIds` (github-slugger semantics), explicit
 //! `{#custom-id}` heading suffixes, and `id`/`name` attributes in raw HTML.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::OnceLock,
+};
 
 use super::headings::HeadingFact;
 
@@ -22,9 +25,10 @@ pub(crate) struct AnchorSet {
     /// `-1`, `-2` duplicate counters) and explicit ids.
     exact: BTreeSet<String>,
     /// `exact` lowercased, to tell a case-only mismatch from a missing anchor.
-    lower: BTreeSet<String>,
-    /// Heading slugs without duplicate counters.
-    base: BTreeSet<String>,
+    lower: OnceLock<BTreeSet<String>>,
+    /// Base ids and how often each has been auto-generated. Explicit ids
+    /// also count as bases but do not advance the duplicate counter.
+    base: BTreeMap<String, usize>,
     /// True when any heading contained syntax whose rendered text we can't
     /// reconstruct (links, HTML/JSX, expressions, entities).
     fuzzy: bool,
@@ -33,16 +37,15 @@ pub(crate) struct AnchorSet {
 impl AnchorSet {
     pub(crate) fn build(headings: &[HeadingFact], source: &str) -> Self {
         let mut exact = BTreeSet::new();
-        let mut base = BTreeSet::new();
+        let mut base = BTreeMap::<String, usize>::new();
         let mut fuzzy = false;
-        let mut occurrences: BTreeMap<String, usize> = BTreeMap::new();
 
         for heading in headings {
             let (text, custom_id) = split_custom_id(&heading.text);
             // rehypeHeadingIds respects an existing id, so a custom id replaces
             // the auto slug entirely.
             if let Some(id) = custom_id {
-                base.insert(id.to_owned());
+                base.entry(id.to_owned()).or_default();
                 exact.insert(id.to_owned());
                 continue;
             }
@@ -50,30 +53,28 @@ impl AnchorSet {
             if !confidently_sluggable(text) {
                 fuzzy = true;
             }
-            let slug = github_slug(&strip_inline_markup(text));
+            let slug = github_slug(text);
             if slug.is_empty() {
                 continue;
             }
-            let seen = occurrences.entry(slug.clone()).or_insert(0);
+            let seen = base.entry(slug.clone()).or_default();
             let unique = if *seen == 0 {
-                slug.clone()
+                slug
             } else {
                 format!("{slug}-{seen}")
             };
             *seen += 1;
-            base.insert(slug);
             exact.insert(unique);
         }
 
         for id in explicit_html_ids(source) {
-            base.insert(id.clone());
+            base.entry(id.clone()).or_default();
             exact.insert(id);
         }
 
-        let lower = exact.iter().map(|id| id.to_lowercase()).collect();
         Self {
             exact,
-            lower,
+            lower: OnceLock::new(),
             base,
             fuzzy,
         }
@@ -86,7 +87,10 @@ impl AnchorSet {
         if self.fuzzy {
             return AnchorVerdict::Unverifiable;
         }
-        if self.lower.contains(&fragment.to_lowercase()) {
+        let lower = self
+            .lower
+            .get_or_init(|| self.exact.iter().map(|id| id.to_lowercase()).collect());
+        if lower.contains(&fragment.to_lowercase()) {
             return AnchorVerdict::Unverifiable;
         }
         // `#foo-2` when the page has a `foo` heading: our duplicate counters
@@ -95,7 +99,7 @@ impl AnchorSet {
             if !stem.is_empty()
                 && !counter.is_empty()
                 && counter.bytes().all(|b| b.is_ascii_digit())
-                && self.base.contains(stem)
+                && self.base.contains_key(stem)
             {
                 return AnchorVerdict::Unverifiable;
             }
@@ -169,40 +173,38 @@ fn confidently_sluggable(text: &str) -> bool {
     !text.contains(['[', '<', '{', '&']) && !text.starts_with('_')
 }
 
-/// Removes inline markers whose characters vanish from rendered text:
-/// backticks (code), asterisks (emphasis), tildes (strikethrough).
-fn strip_inline_markup(text: &str) -> String {
-    text.chars().filter(|ch| !"`*~".contains(*ch)).collect()
-}
-
 /// Explicit `id="…"` / `name="…"` attribute values anywhere in the raw
 /// source. Over-collecting is fine — extra anchors only make the checker more
 /// conservative.
 fn explicit_html_ids(source: &str) -> Vec<String> {
     let mut ids = Vec::new();
-    for attr in ["id", "name"] {
-        for quote in ['"', '\''] {
-            let needle = format!("{attr}={quote}");
-            let mut cursor = 0;
-            while let Some(found) = source[cursor..].find(&needle) {
-                let at = cursor + found;
-                let value_start = at + needle.len();
-                let Some(len) = source[value_start..].find(quote) else {
-                    break;
-                };
-                // Attribute boundary: reject `data-id="…"`, `uuid="…"`, ….
-                let attribute_like = source[..at]
-                    .chars()
-                    .next_back()
-                    .is_some_and(char::is_whitespace);
-                if attribute_like {
-                    let id = &source[value_start..value_start + len];
-                    if !id.is_empty() && !id.contains(char::is_whitespace) {
-                        ids.push(id.to_owned());
-                    }
+    for (needle, quote) in [
+        ("id=\"", '"'),
+        ("id='", '\''),
+        ("name=\"", '"'),
+        ("name='", '\''),
+    ] {
+        let mut cursor = 0;
+        while let Some(found) =
+            memchr::memmem::find(&source.as_bytes()[cursor..], needle.as_bytes())
+        {
+            let at = cursor + found;
+            let value_start = at + needle.len();
+            let Some(len) = source[value_start..].find(quote) else {
+                break;
+            };
+            // Attribute boundary: reject `data-id="…"`, `uuid="…"`, ….
+            let attribute_like = source[..at]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace);
+            if attribute_like {
+                let id = &source[value_start..value_start + len];
+                if !id.is_empty() && !id.contains(char::is_whitespace) {
+                    ids.push(id.to_owned());
                 }
-                cursor = value_start + len + 1;
             }
+            cursor = value_start + len + 1;
         }
     }
     ids
@@ -269,6 +271,25 @@ mod tests {
         assert_eq!(set.verdict("steps-2"), AnchorVerdict::Found);
         // Counter beyond what we saw: ambiguous, not missing.
         assert_eq!(set.verdict("steps-3"), AnchorVerdict::Unverifiable);
+    }
+
+    #[test]
+    fn explicit_ids_preserve_auto_counters_and_case_fallbacks() {
+        let set = AnchorSet::build(
+            &[
+                heading("One {#steps}"),
+                heading("~~Steps~~"),
+                heading("Two {#steps}"),
+                heading("Steps"),
+            ],
+            r#"<span id='Été'></span><a name="Old"></a>"#,
+        );
+        assert_eq!(set.verdict("steps-1"), AnchorVerdict::Found);
+        assert_eq!(set.verdict("steps-2"), AnchorVerdict::Unverifiable);
+        assert_eq!(set.verdict("Été"), AnchorVerdict::Found);
+        assert_eq!(set.verdict("été"), AnchorVerdict::Unverifiable);
+        assert_eq!(set.verdict("Old-3"), AnchorVerdict::Unverifiable);
+        assert_eq!(set.verdict("absent"), AnchorVerdict::Missing);
     }
 
     #[test]

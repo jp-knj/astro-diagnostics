@@ -167,11 +167,12 @@ diffs either):
 
 ### Indexes and parallelism
 
-Discovery reads each directory once, locates its Astro config and assigns
-files to the nearest app. Traversal uses sorted names and skips symlinks.
-The snapshot assigns file numbers in path order. Link tables and constant
-evaluation caches use file numbers and spans internally. API callers still
-use workspace-relative paths.
+Discovery reads directories in parallel, one level at a time. Each directory
+is read once and symlinks are skipped. An Astro config takes ownership of
+its subtree before the next level is queued. Sorting the apps and their
+files by path keeps file numbers independent of worker scheduling.
+Link tables and constant evaluation caches use file numbers and spans
+internally. API callers still use workspace-relative paths.
 
 `callers` and `references_to` each build a reverse index on the first query.
 The indexes belong to one immutable snapshot. Calls return elements in
@@ -180,23 +181,29 @@ does not allocate either reverse index.
 
 Rayon workers extract per-file facts and run rules over shared immutable
 inputs. Fragment checks share a lazily initialized anchor set per target,
-including pages outside the report filters. The report order comes from
-ordered inputs and the final diagnostic sort. Hash maps are used for lookup.
+including pages outside the report filters. A case-insensitive lookup table
+is built only when a fragment misses the exact set on a fully understood
+page. A one-shot check or diff releases large batches of page trees on the
+worker pool. Ordered inputs and a final sort determine report order.
+Hash maps are used for lookup.
 
 ### Incremental analysis
 
 `WorkspaceSession` retains source text and lowered expressions in memory.
 `update` reads the paths supplied by a watcher. `refresh` discovers the
-workspace again and compares file contents, so equal timestamps or file
-sizes cannot hide edits. New paths, removals and configuration changes
-trigger discovery. If the inventory or import aliases change, the session
-relinks all modules and reuses unchanged parses within the same app.
+workspace again and compares bytes with the last readable source before
+validating UTF-8. Equal timestamps or file sizes cannot hide edits. New
+paths, removals and configuration changes trigger discovery. If the inventory
+or import aliases change, the session relinks all modules and reuses
+unchanged parses within the same app.
 
 For an ordinary source edit, the session follows imports and re-exports
 back to their consumers, including imports of previously missing bindings.
 It relinks affected MDX imports and reevaluates static values in affected
-modules. If a consumer starts or stops mutating an imported object, its
-producer and other consumers also need new values.
+modules. In a single app, MDX pages can share the default target of a
+TypeScript alias during one link pass. Relative imports always resolve from
+the importing page. If a consumer starts or stops mutating an imported
+object, its producer and other consumers also need new values.
 
 Each check reruns the selected rules with the current filters, thresholds
 and suppressions. It can reuse three inputs from earlier checks.
