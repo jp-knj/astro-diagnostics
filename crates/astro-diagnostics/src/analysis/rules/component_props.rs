@@ -7,36 +7,13 @@
 //! enumerable, all of its call sites are enumerable, and none of them could be
 //! hiding the prop. Any uncertainty bails the whole component.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
-};
-
-use crate::{
-    analysis::AnalysisContext, astro::tree, repo::WorkspaceFileKind, span::Span, Diagnostic,
-    Severity,
-};
-
-/// What every call site passed to one component file, aggregated across the app.
-#[derive(Default)]
-struct PassedProps {
-    names: BTreeSet<Box<str>>,
-    call_sites: usize,
-    /// A spread (`{...x}`) at any call site hides which props flow in.
-    bail: bool,
-}
+use crate::{analysis::AnalysisContext, repo::WorkspaceFileKind, span::Span, Diagnostic, Severity};
 
 pub(crate) fn unused_component_prop(
     context: &AnalysisContext<'_>,
     rule_id: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let Collected {
-        passed,
-        unresolved_basenames,
-    } = collect_passed_props(context);
-
-    // Reporting honors --include/--exclude; collection above did not.
     for entry in context.analyzed_files() {
         if entry.file.kind != WorkspaceFileKind::Astro {
             continue;
@@ -45,20 +22,12 @@ pub(crate) fn unused_component_prop(
         if decls.bail || decls.props.is_empty() {
             continue;
         }
-        // Unresolved local imports can hide calls to a same-named
-        // component in the importing app.
-        if file_stem(&entry.file.relative_path)
-            .is_some_and(|stem| unresolved_basenames.contains(&(entry.app_root, stem)))
-        {
+        let Some(usage) = context
+            .components
+            .passed_props(entry.app_root, &entry.file.relative_path)
+        else {
             continue;
-        }
-        let Some(usage) = passed.get(&entry.file.relative_path) else {
-            continue; // no enumerable call site → no evidence, skip
         };
-        if usage.bail || usage.call_sites == 0 {
-            continue;
-        }
-
         for prop in &decls.props {
             if usage.names.contains(&prop.name) {
                 continue;
@@ -75,93 +44,5 @@ pub(crate) fn unused_component_prop(
                 "Remove the unused prop from the component, or pass it where intended.",
             ));
         }
-    }
-}
-
-struct Collected<'a> {
-    passed: BTreeMap<PathBuf, PassedProps>,
-    /// (importing app, component name) for unresolved local imports.
-    unresolved_basenames: BTreeSet<(&'a Path, &'a str)>,
-}
-
-/// One pass over the whole workspace: for each component file, what props were
-/// passed to it and from how many call sites.
-fn collect_passed_props<'a>(context: &AnalysisContext<'a>) -> Collected<'a> {
-    let mut passed: BTreeMap<PathBuf, PassedProps> = BTreeMap::new();
-    let mut unresolved_basenames = BTreeSet::new();
-
-    for entry in context.all_files() {
-        // Map each imported local name to the component file it resolves to.
-        let mut local_to_file: BTreeMap<&str, PathBuf> = BTreeMap::new();
-        for import in &entry.facts.imports {
-            match context.resolve_local_component(&entry.file.relative_path, &import.source) {
-                Some(target) => {
-                    for name in &import.local_names {
-                        local_to_file.insert(name.as_ref(), target.clone());
-                    }
-                }
-                None if context.is_local_import(&entry.file.relative_path, &import.source) => {
-                    if let Some(stem) = specifier_stem(&import.source) {
-                        unresolved_basenames.insert((entry.app_root, stem));
-                    }
-                }
-                None => {}
-            }
-        }
-        if !local_to_file.is_empty() {
-            walk_usages(&entry.facts.tree, &local_to_file, &mut passed);
-        }
-    }
-
-    Collected {
-        passed,
-        unresolved_basenames,
-    }
-}
-
-fn file_stem(path: &Path) -> Option<&str> {
-    path.file_stem().and_then(|s| s.to_str())
-}
-
-/// The final path segment of an import specifier, without extension
-/// (`~/components/Card.astro` → `Card`).
-fn specifier_stem(source: &str) -> Option<&str> {
-    let last = source.rsplit('/').next()?;
-    let stem = last.split('.').next().unwrap_or(last);
-    (!stem.is_empty()).then_some(stem)
-}
-
-fn walk_usages(
-    nodes: &[tree::Node],
-    local_to_file: &BTreeMap<&str, PathBuf>,
-    passed: &mut BTreeMap<PathBuf, PassedProps>,
-) {
-    for node in nodes {
-        let tree::Node::Element(element) = node else {
-            continue;
-        };
-
-        if matches!(element.kind, tree::TagKind::ComponentCandidate) {
-            if let Some(target) = local_to_file.get(element.name.as_ref()) {
-                let usage = passed.entry(target.clone()).or_default();
-                usage.call_sites += 1;
-                for attr in &element.attributes {
-                    match attr {
-                        tree::AttributeOrSpread::Attribute(attribute) => {
-                            usage.names.insert(attribute.name.clone());
-                        }
-                        tree::AttributeOrSpread::Shorthand(slot) => {
-                            // `<Comp {title} />` passes prop `title`.
-                            usage.names.insert(slot.raw.trim().into());
-                        }
-                        tree::AttributeOrSpread::Spread(_) => {
-                            usage.bail = true;
-                        }
-                    }
-                }
-            }
-        }
-
-        walk_usages(&element.children, local_to_file, passed);
     }
 }

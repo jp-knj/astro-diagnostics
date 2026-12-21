@@ -394,6 +394,7 @@ mod tests {
 
     fn astro_assets_import(locals: &[&str]) -> Vec<ImportFact> {
         vec![ImportFact {
+            escapes: BTreeSet::new(),
             bindings: None,
             source: "astro:assets".into(),
             local_names: locals.iter().map(|name| Box::from(*name)).collect(),
