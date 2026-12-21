@@ -185,3 +185,43 @@ fn contract_reports_are_rendered_artifacts_not_a_compiler_or_lsp_surface() {
         "the public artifact is a human-readable report, not an auto-fix or LSP protocol",
     );
 }
+
+#[test]
+fn individual_rule_selection_reproduces_the_default_report() {
+    let rules = [
+        "broken-absolute-link",
+        "broken-built-link",
+        "broken-link-fragment",
+        "broken-relative-link",
+        "client-load-overuse",
+        "duplicate-frontmatter-title",
+        "frontmatter-missing-title",
+        "heading-level-skipped",
+        "image-missing-alt-text",
+        "image-missing-dimensions",
+        "island-without-client-directive",
+        "oversized-frontmatter",
+        "parse-warning",
+        "too-many-hydrated-islands",
+        "unused-component-prop",
+        "unused-local-import",
+    ];
+    for app in ["facts-app", "multiline-import-app", "too-many-islands-app"] {
+        let all = fixture(app).all_rules().check_json();
+        for rule in rules {
+            let selected = fixture(app).only_rule(rule).check_json();
+            let expected = all["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|diagnostic| diagnostic["rule"] == rule)
+                .collect::<Vec<_>>();
+            assert_eq!(selected["workspace"], all["workspace"]);
+            assert_eq!(
+                selected["diagnostics"],
+                serde_json::json!(expected),
+                "{app} / {rule}"
+            );
+        }
+    }
+}
