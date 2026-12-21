@@ -9,20 +9,13 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use crate::{
-    analysis::{AnalysisContext, Rule, RuleKind},
-    astro::tree,
-    repo::WorkspaceFileKind,
-    span::Span,
-    Diagnostic, Severity,
+    analysis::AnalysisContext, astro::tree, repo::WorkspaceFileKind, span::Span, Diagnostic,
+    Severity,
 };
-
-pub(crate) struct UnusedComponentPropRule;
-
-pub(crate) static UNUSED_COMPONENT_PROP_RULE: UnusedComponentPropRule = UnusedComponentPropRule;
 
 /// What every call site passed to one component file, aggregated across the app.
 #[derive(Default)]
@@ -33,77 +26,69 @@ struct PassedProps {
     bail: bool,
 }
 
-impl Rule for UnusedComponentPropRule {
-    fn kind(&self) -> RuleKind {
-        RuleKind::UnusedComponentProp
-    }
+pub(crate) fn unused_component_prop(
+    context: &AnalysisContext<'_>,
+    rule_id: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let Collected {
+        passed,
+        unresolved_basenames,
+    } = collect_passed_props(context);
 
-    fn run(&self, context: &AnalysisContext<'_>) -> Vec<Diagnostic> {
-        let Collected {
-            passed,
-            unresolved_basenames,
-        } = collect_passed_props(context);
-
-        let mut diagnostics = Vec::new();
-        // Reporting honors --include/--exclude; collection above did not.
-        for entry in context.analyzed_files() {
-            if entry.file.kind != WorkspaceFileKind::Astro {
-                continue;
-            }
-            let decls = &entry.facts.prop_declarations;
-            if decls.bail || decls.props.is_empty() {
-                continue;
-            }
-            // Sound-first: if a same-named component is imported through an
-            // unresolvable specifier (an alias/bare import we don't follow in
-            // v1), call sites may be hidden — skip to avoid false positives.
-            if file_stem(&entry.file.relative_path)
-                .is_some_and(|stem| unresolved_basenames.contains(stem))
-            {
-                continue;
-            }
-            let Some(usage) = passed.get(&entry.file.relative_path) else {
-                continue; // no enumerable call site → no evidence, skip
-            };
-            if usage.bail || usage.call_sites == 0 {
-                continue;
-            }
-
-            for prop in &decls.props {
-                if usage.names.contains(&prop.name) {
-                    continue;
-                }
-                diagnostics.push(entry.diagnostic(
-                    self.id(),
-                    Severity::Warning,
-                    prop.line,
-                    Span::empty(0),
-                    format!(
-                        "Prop `{}` is declared but never passed by any of its {} call site(s) (dead prop).",
-                        prop.name, usage.call_sites
-                    ),
-                    "Remove the unused prop from the component, or pass it where intended.",
-                ));
-            }
+    // Reporting honors --include/--exclude; collection above did not.
+    for entry in context.analyzed_files() {
+        if entry.file.kind != WorkspaceFileKind::Astro {
+            continue;
+        }
+        let decls = &entry.facts.prop_declarations;
+        if decls.bail || decls.props.is_empty() {
+            continue;
+        }
+        // Unresolved local imports can hide calls to a same-named
+        // component in the importing app.
+        if file_stem(&entry.file.relative_path)
+            .is_some_and(|stem| unresolved_basenames.contains(&(entry.app_root, stem)))
+        {
+            continue;
+        }
+        let Some(usage) = passed.get(&entry.file.relative_path) else {
+            continue; // no enumerable call site → no evidence, skip
+        };
+        if usage.bail || usage.call_sites == 0 {
+            continue;
         }
 
-        diagnostics
+        for prop in &decls.props {
+            if usage.names.contains(&prop.name) {
+                continue;
+            }
+            diagnostics.push(entry.diagnostic(
+                rule_id,
+                Severity::Warning,
+                prop.line,
+                Span::empty(0),
+                format!(
+                    "Prop `{}` is declared but never passed by any of its {} call site(s) (dead prop).",
+                    prop.name, usage.call_sites
+                ),
+                "Remove the unused prop from the component, or pass it where intended.",
+            ));
+        }
     }
 }
 
-struct Collected {
+struct Collected<'a> {
     passed: BTreeMap<PathBuf, PassedProps>,
-    /// Basenames of project-local component imports we couldn't resolve (alias /
-    /// bare specifiers). Used to bail same-named components whose call sites may
-    /// be hidden.
-    unresolved_basenames: BTreeSet<String>,
+    /// (importing app, component name) for unresolved local imports.
+    unresolved_basenames: BTreeSet<(&'a Path, &'a str)>,
 }
 
 /// One pass over the whole workspace: for each component file, what props were
 /// passed to it and from how many call sites.
-fn collect_passed_props(context: &AnalysisContext<'_>) -> Collected {
+fn collect_passed_props<'a>(context: &AnalysisContext<'a>) -> Collected<'a> {
     let mut passed: BTreeMap<PathBuf, PassedProps> = BTreeMap::new();
-    let mut unresolved_basenames: BTreeSet<String> = BTreeSet::new();
+    let mut unresolved_basenames = BTreeSet::new();
 
     for entry in context.all_files() {
         // Map each imported local name to the component file it resolves to.
@@ -115,9 +100,9 @@ fn collect_passed_props(context: &AnalysisContext<'_>) -> Collected {
                         local_to_file.insert(name.as_ref(), target.clone());
                     }
                 }
-                None if context.is_local_import(&import.source) => {
+                None if context.is_local_import(&entry.file.relative_path, &import.source) => {
                     if let Some(stem) = specifier_stem(&import.source) {
-                        unresolved_basenames.insert(stem.to_owned());
+                        unresolved_basenames.insert((entry.app_root, stem));
                     }
                 }
                 None => {}
@@ -134,7 +119,7 @@ fn collect_passed_props(context: &AnalysisContext<'_>) -> Collected {
     }
 }
 
-fn file_stem(path: &std::path::Path) -> Option<&str> {
+fn file_stem(path: &Path) -> Option<&str> {
     path.file_stem().and_then(|s| s.to_str())
 }
 

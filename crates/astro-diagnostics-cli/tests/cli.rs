@@ -914,6 +914,87 @@ fn check_detects_unused_import_via_tsconfig_path_alias() {
 }
 
 #[test]
+fn unused_import_only_uses_aliases_visible_from_the_importing_app() {
+    let repo = AstroRepo::new("sibling-imports");
+    repo.file("docs/astro.config.mjs", "export default {};");
+    repo.file("shop/astro.config.mjs", "export default {};");
+    repo.file(
+        "docs/tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@ui/*":["./src/components/*"]}}}"#,
+    );
+    repo.file("docs/src/components/Card.astro", "<div />");
+    for app in ["docs", "shop"] {
+        repo.file(
+            &format!("{app}/src/pages/index.astro"),
+            "---\nimport Card from '@ui/Card';\n---\n<p>Hello</p>",
+        );
+    }
+
+    let json = check_json_for_rule(&repo, "unused-local-import");
+    let diagnostics = diagnostics_for_rule(&json, "unused-local-import");
+    assert_eq!(diagnostics.len(), 1, "{json:#?}");
+    assert_eq!(diagnostics[0]["path"], "docs/src/pages/index.astro");
+}
+
+#[test]
+fn unresolved_component_only_suppresses_prop_findings_in_its_own_app() {
+    let repo = AstroRepo::new("sibling-props");
+    for app in ["docs", "shop"] {
+        repo.file(&format!("{app}/astro.config.mjs"), "export default {};");
+        repo.file(
+            &format!("{app}/src/components/Card.astro"),
+            "---\ninterface Props {\n  title: string;\n}\n---\n<div />",
+        );
+        repo.file(
+            &format!("{app}/src/pages/index.astro"),
+            "---\nimport Card from '../components/Card.astro';\n---\n<Card />",
+        );
+    }
+    repo.file(
+        "shop/src/pages/other.astro",
+        "---\nimport Card from './missing/Card.astro';\n---\n<Card title='Hi' />",
+    );
+
+    let json = check_json_for_rule(&repo, "unused-component-prop");
+    let diagnostics = diagnostics_for_rule(&json, "unused-component-prop");
+    assert_eq!(diagnostics.len(), 1, "{json:#?}");
+    assert_eq!(diagnostics[0]["path"], "docs/src/components/Card.astro");
+}
+
+#[test]
+fn nested_app_prefers_its_own_alias_and_can_fall_back_to_the_root() {
+    let repo = AstroRepo::new("nested-aliases");
+    for prefix in ["", "docs/"] {
+        repo.file(&format!("{prefix}astro.config.mjs"), "export default {};");
+        repo.file(
+            &format!("{prefix}tsconfig.json"),
+            r#"{"compilerOptions":{"paths":{"@ui/*":["./src/components/*"]}}}"#,
+        );
+    }
+    let component = "---\ninterface Props {\n  title: string;\n}\n---\n<div />";
+    repo.file("src/components/Card.astro", component);
+    repo.file("src/components/Link.astro", component);
+    repo.file("docs/src/components/Card.astro", component);
+    repo.file(
+        "docs/src/pages/index.astro",
+        "---\nimport Card from '@ui/Card.astro';\nimport Link from '@ui/Link.astro';\n---\n<Card /><Link />",
+    );
+
+    let json = check_json_for_rule(&repo, "unused-component-prop");
+    let paths = diagnostics_for_rule(&json, "unused-component-prop")
+        .into_iter()
+        .map(|d| d["path"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        paths,
+        [
+            "docs/src/components/Card.astro",
+            "src/components/Link.astro"
+        ]
+    );
+}
+
+#[test]
 fn unused_component_prop_reports_props_no_caller_passes() {
     let repo = AstroRepo::new("unused-component-prop");
     repo.file("astro.config.mjs", "export default {};\n");
@@ -1135,6 +1216,80 @@ fn baseline_saved_report_enables_diff_without_rechecking_base() {
         .arg("warning")
         .run();
     assert_exit(&output, 1);
+}
+
+#[test]
+fn baseline_and_diff_share_output_and_use_the_head_threshold() {
+    let base = AstroRepo::new("compare-base");
+    let head = AstroRepo::new("compare-head");
+    for repo in [&base, &head] {
+        repo.file("astro.config.mjs", "export default {};");
+        repo.file("src/pages/index.astro", "<h1>Hello</h1>");
+    }
+    head.file("astro-diagnostics.toml", "fail-on = \"warning\"\n");
+    head.file("src/content/untitled.md", "---\n---\nBody\n");
+    let baseline = base.path().join("baseline.json");
+    let save = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(base.path())
+        .arg("--save-baseline")
+        .arg(&baseline)
+        .run();
+    assert_exit(&save, 0);
+
+    let from_file = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(head.path())
+        .arg("--baseline")
+        .arg(&baseline);
+    let from_checkout = AstroDiagnosticsCli::new()
+        .arg("diff")
+        .arg("--base")
+        .arg(base.path())
+        .arg("--head")
+        .arg(head.path());
+
+    let compare = |command: AstroDiagnosticsCli, name: &str| {
+        let html = base.path().join(name);
+        let output = command
+            .arg("--json")
+            .arg("-")
+            .arg("--html")
+            .arg(&html)
+            .arg("--verbose")
+            .run();
+        assert_exit(&output, 1);
+        assert_eq!(stdout_json(&output)["changes"][0]["kind"], "new");
+        assert!(stderr(&output).contains("Completed diff with 1 change"));
+        (output.stdout, fs::read(html).unwrap())
+    };
+    assert_eq!(
+        compare(from_file, "baseline.html"),
+        compare(from_checkout, "diff.html")
+    );
+}
+
+#[test]
+fn report_write_errors_are_printed_once_before_any_text_output() {
+    let repo = AstroRepo::new("write-error");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file("src/pages/index.astro", "<h1>Hello</h1>");
+    let check = AstroDiagnosticsCli::new().arg("check").arg(repo.path());
+    let diff = AstroDiagnosticsCli::new()
+        .arg("diff")
+        .arg("--base")
+        .arg(repo.path())
+        .arg("--head")
+        .arg(repo.path());
+    for command in [check, diff] {
+        let output = command
+            .arg("--json")
+            .arg(repo.path().join("missing/report.json"))
+            .run();
+        assert_exit(&output, 2);
+        assert!(output.stdout.is_empty());
+        assert_eq!(stderr(&output).matches("report.json").count(), 1);
+    }
 }
 
 #[test]
