@@ -33,6 +33,9 @@ pub(crate) fn unused_local_import(
 }
 
 fn identifier_is_used(entry: &AnalyzedFile<'_>, identifier: &str) -> bool {
+    if let Some(unused) = &entry.facts.unused_imports {
+        return !unused.contains(identifier);
+    }
     // Import spans are source-absolute and ordered. Skip only those ranges:
     // a side-effect import can end without a semicolon or a "from" clause.
     let mut start = 0;

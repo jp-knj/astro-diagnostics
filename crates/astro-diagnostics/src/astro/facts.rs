@@ -1,7 +1,7 @@
 //! Per-file fact records and the workspace-wide fact store.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -31,6 +31,8 @@ pub(crate) struct Facts {
     pub(crate) frontmatter: BTreeMap<Box<str>, Box<str>>,
     pub(crate) frontmatter_non_empty_lines: usize,
     pub(crate) imports: Vec<ImportFact>,
+    /// Absent for MDX or recovered syntax, where rules use the source scanner.
+    pub(crate) unused_imports: Option<BTreeSet<Box<str>>>,
     pub(crate) headings: Vec<HeadingFact>,
     pub(crate) islands: Vec<IslandUse>,
     pub(crate) links: Vec<LinkFact>,
