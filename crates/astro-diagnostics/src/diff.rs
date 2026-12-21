@@ -1,6 +1,9 @@
 //! Diagnostic diffing between two reports.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use crate::{
     CheckReport, Diagnostic, DiagnosticChange, DiagnosticChangeKind, DiagnosticFingerprint,
@@ -10,18 +13,18 @@ use crate::{
 pub(crate) fn compare(base: &CheckReport, head: &CheckReport) -> DiffReport {
     let base_by_fingerprint = fingerprint_index(&base.diagnostics);
     let head_by_fingerprint = fingerprint_index(&head.diagnostics);
-    let fingerprints = base_by_fingerprint
+    let occurrences = base_by_fingerprint
         .keys()
         .chain(head_by_fingerprint.keys())
         .copied()
         .collect::<BTreeSet<_>>();
 
-    let mut changes = Vec::with_capacity(fingerprints.len());
+    let mut changes = Vec::with_capacity(occurrences.len());
 
-    for fingerprint in fingerprints {
+    for occurrence in occurrences {
         match (
-            base_by_fingerprint.get(fingerprint),
-            head_by_fingerprint.get(fingerprint),
+            base_by_fingerprint.get(&occurrence),
+            head_by_fingerprint.get(&occurrence),
         ) {
             (None, Some(diagnostic)) => changes.push(DiagnosticChange {
                 kind: DiagnosticChangeKind::New,
@@ -52,11 +55,22 @@ pub(crate) fn compare(base: &CheckReport, head: &CheckReport) -> DiffReport {
     DiffReport::new(base.workspace.clone(), head.workspace.clone(), changes)
 }
 
-fn fingerprint_index(diagnostics: &[Diagnostic]) -> BTreeMap<&DiagnosticFingerprint, &Diagnostic> {
-    diagnostics
-        .iter()
-        .map(|diagnostic| (&diagnostic.fingerprint, diagnostic))
-        .collect()
+fn fingerprint_index(
+    diagnostics: &[Diagnostic],
+) -> BTreeMap<(&DiagnosticFingerprint, usize), &Diagnostic> {
+    // Identical source spans can recur in one file. Pair the most severe
+    // occurrences first, preserving source order for ties. The ordinal is
+    // local to this comparison and never changes the saved fingerprint.
+    let mut ordered: Vec<_> = diagnostics.iter().collect();
+    ordered.sort_by_key(|diagnostic| Reverse(diagnostic.severity));
+    let mut counts = BTreeMap::new();
+    let mut index = BTreeMap::new();
+    for diagnostic in ordered {
+        let ordinal = counts.entry(&diagnostic.fingerprint).or_insert(0);
+        index.insert((&diagnostic.fingerprint, *ordinal), diagnostic);
+        *ordinal += 1;
+    }
+    index
 }
 
 fn compare_changes(left: &DiagnosticChange, right: &DiagnosticChange) -> std::cmp::Ordering {
@@ -136,6 +150,46 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn repeated_spans_keep_each_added_and_removed_occurrence() {
+        let first = diagnostic("repeated", Severity::Warning);
+        let mut second = first.clone();
+        second.line = NonZeroU32::new(7);
+        let single = report(vec![first.clone()]);
+        let double = report(vec![first, second]);
+
+        let added = compare(&single, &double);
+        assert_eq!(added.changes.len(), 2);
+        assert_eq!(added.changes[0].kind, DiagnosticChangeKind::New);
+        assert_eq!(added.changes[0].diagnostic.line, NonZeroU32::new(7));
+        assert_eq!(added.changes[1].kind, DiagnosticChangeKind::Unchanged);
+
+        let removed = compare(&double, &single);
+        assert_eq!(removed.changes.len(), 2);
+        assert_eq!(removed.changes[0].kind, DiagnosticChangeKind::Unchanged);
+        assert_eq!(removed.changes[1].kind, DiagnosticChangeKind::Improved);
+        assert_eq!(removed.changes[1].diagnostic.line, NonZeroU32::new(7));
+    }
+
+    #[test]
+    fn repeated_spans_match_by_severity_even_when_reordered() {
+        let warning = diagnostic("repeated", Severity::Warning);
+        let error = diagnostic("repeated", Severity::Error);
+        let base = report(vec![warning.clone(), error.clone()]);
+        let reordered = report(vec![error.clone(), warning]);
+        let unchanged = compare(&base, &reordered);
+        assert_eq!(unchanged.changes.len(), 2);
+        assert!(unchanged
+            .changes
+            .iter()
+            .all(|change| change.kind == DiagnosticChangeKind::Unchanged));
+
+        let worse = compare(&base, &report(vec![error.clone(), error]));
+        assert_eq!(worse.changes.len(), 2);
+        assert_eq!(worse.changes[0].kind, DiagnosticChangeKind::Worsened);
+        assert_eq!(worse.changes[1].kind, DiagnosticChangeKind::Unchanged);
     }
 
     fn report(diagnostics: Vec<Diagnostic>) -> CheckReport {
