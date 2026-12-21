@@ -4,9 +4,11 @@ Find broken links, missing image dimensions, unused imports, and hydration
 issues in Astro, Markdown, and MDX. Run it alongside `astro check`.
 
 ```sh
-cargo install astro-diagnostics-cli --locked
+cargo install --git https://github.com/jp-knj/astro-diagnostics --locked astro-diagnostics-cli
 astro-diagnostics check .
 ```
+
+For prebuilt binaries and local npm installs, see the [CLI guide](docs/cli.md#installation).
 
 If your app has a fresh `dist/`, the same command also checks rendered links.
 

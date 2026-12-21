@@ -1,7 +1,36 @@
 # CLI guide
 
-Install with `cargo install astro-diagnostics-cli --locked`. Run commands
-from an Astro project or a workspace containing multiple Astro apps.
+Run commands from an Astro project or a workspace containing multiple Astro apps.
+
+## Installation
+
+From a checkout, run `cargo install --path crates/astro-diagnostics-cli --locked`.
+Rustup uses the pinned toolchain. Cargo fetches Astro’s Oxc fork from Git.
+The crates.io version 0.0.3 uses the earlier parser.
+
+The **CLI packages** workflow builds macOS (arm64 and x64), Linux (glibc,
+arm64 and x64) and Windows (x64 MSVC) artifacts. Download the artifact for
+your system from a trusted workflow run and unzip it. Extract the standalone
+`.tar.gz` and put the executable on your PATH, or use the two local npm
+tarballs with Node 18 or newer. Run this from your project, substituting
+the directory and platform for your download.
+
+```sh
+npm install --save-dev /path/to/astro-diagnostics-0.0.3.tgz /path/to/astro-diagnostics-darwin-arm64-0.0.3.tgz
+npx --no-install astro-diagnostics check .
+```
+
+Keep optional dependencies enabled. The wrapper invokes the matching
+binary without downloading anything at runtime. To build and verify the
+packages locally, run the following from a checkout.
+
+```sh
+cargo build --release --locked -p astro-diagnostics-cli
+node npm/pack.mjs
+node npm/test.mjs
+```
+
+The files are written to `target/npm/`. The workflow does not publish to a registry.
 
 ## Checks and reports
 

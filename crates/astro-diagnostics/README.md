@@ -1,7 +1,8 @@
 # astro-diagnostics
 
 Analyze Astro, Markdown, and MDX files from Rust. For the command-line tool,
-install [astro-diagnostics-cli](https://crates.io/crates/astro-diagnostics-cli).
+see the [installation guide](https://github.com/jp-knj/astro-diagnostics/blob/main/docs/cli.md#installation).
+The current source uses a pinned revision of Astro’s Oxc fork.
 
 ```rust
 use astro_diagnostics::{check, render_text, CheckRequest, Error};
