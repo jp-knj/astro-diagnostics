@@ -42,6 +42,7 @@ pub(crate) fn parse_recovery_warning(
 
 fn warning_line(warning: &ParseWarning) -> Option<NonZeroU32> {
     match warning {
+        ParseWarning::AstroSyntax { line } => *line,
         ParseWarning::InvalidFrontmatterEntry { line, .. } => NonZeroU32::new(*line),
         _ => None,
     }
@@ -51,6 +52,7 @@ fn warning_line(warning: &ParseWarning) -> Option<NonZeroU32> {
 /// warning's kind plus its content, never its position.
 fn stable_key(warning: &ParseWarning) -> String {
     match warning {
+        ParseWarning::AstroSyntax { .. } => "astro-syntax".to_owned(),
         ParseWarning::UnterminatedFrontmatter => "unterminated-frontmatter".to_owned(),
         ParseWarning::UnterminatedAstroFrontmatter => "unterminated-astro-frontmatter".to_owned(),
         ParseWarning::InvalidFrontmatterEntry { content, .. } => {

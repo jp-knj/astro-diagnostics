@@ -10,6 +10,7 @@ mod islands;
 mod lexer;
 mod links;
 mod masking;
+mod native;
 mod offset;
 mod props;
 mod slug;
@@ -44,7 +45,7 @@ use imports::{extract_imports, ImportFact};
 use islands::extract_islands_from_tree;
 use links::{extract_attribute_links, extract_markdown_links, extract_rendered_attribute_links};
 use masking::{mask_fenced_code_blocks, splice_masked_body};
-use props::extract_prop_declarations;
+
 use slug::derive_slug;
 use suppress::extract_suppressions;
 
@@ -137,33 +138,52 @@ fn read_source_file(path: &Path) -> Result<String, Error> {
 }
 
 fn parse_astro_file(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
-    let (script, script_offset, body, mut parse_warnings) = split_astro_frontmatter(source);
-    let body_masked = mask_fenced_code_blocks(body);
-    // Full-length masked source: extractor spans and lines come out
-    // source-absolute (the frontmatter region is blanked).
-    let masked = splice_masked_body(source, &body_masked);
-
-    let mut headings = extract_markdown_headings(&masked, source);
-    headings.extend(extract_html_headings(&masked, source));
-
-    let (tree, tree_warnings) = tree::parse_template(&masked);
-    parse_warnings.extend(tree_warnings);
-
+    let (
+        tree,
+        imports,
+        unused_imports,
+        prop_declarations,
+        headings,
+        images,
+        suppressions,
+        parse_warnings,
+    ) = match native::parse(source) {
+        Ok(module) => {
+            let headings = headings::native_headings(&module.elements, source);
+            let images = images::native_images(&module.elements, source);
+            (
+                module.elements,
+                module.imports,
+                Some(module.unused),
+                module.props,
+                headings,
+                images,
+                module.suppressions,
+                Vec::new(),
+            )
+        }
+        Err(warning) => {
+            let (script, offset, body, mut warnings) = split_astro_frontmatter(source);
+            let masked = splice_masked_body(source, &mask_fenced_code_blocks(body));
+            let (tree, recovered) = tree::parse_template(&masked);
+            warnings.extend(recovered);
+            if warnings.is_empty() {
+                warnings.push(warning);
+            }
+            (
+                tree,
+                shift_import_facts(extract_imports(script), offset, source),
+                None,
+                PropDeclarations::default(),
+                extract_html_headings(&masked, source),
+                extract_image_tags(&masked, 0),
+                extract_suppressions(&masked),
+                warnings,
+            )
+        }
+    };
     let links = extract_attribute_links(&tree, source);
-    // The script is a sub-slice, so its facts need shifting to source coords.
-    let resolved = if script.contains("import") && parse_warnings.is_empty() {
-        imports::semantic::analyze(script, source, &tree)
-    } else {
-        None
-    };
-    let (imports, unused_imports) = match resolved {
-        Some(module) => (module.imports, Some(module.unused)),
-        None => (extract_imports(script), None),
-    };
-    let imports = shift_import_facts(imports, script_offset, source);
     let component_images = extract_component_images(&tree, &imports, source);
-    let mut prop_declarations = extract_prop_declarations(script);
-    shift_prop_lines(&mut prop_declarations, script_offset, source);
 
     Facts {
         frontmatter: BTreeMap::new(),
@@ -173,13 +193,13 @@ fn parse_astro_file(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
         headings,
         islands: extract_islands_from_tree(&tree, source),
         links,
-        images: extract_image_tags(&masked, 0),
+        images,
         component_images,
         tree,
         prop_declarations,
         slug: derive_slug(app, file),
         parse_warnings,
-        suppressions: extract_suppressions(&masked),
+        suppressions,
     }
 }
 
@@ -193,18 +213,6 @@ fn shift_import_facts(
         import.line = offset::line_number(source, import.span.start);
     }
     imports
-}
-
-fn shift_prop_lines(declarations: &mut PropDeclarations, offset: usize, source: &str) {
-    let line_base = offset::line_number(source, offset).map_or(0, |line| line.get() - 1);
-    if line_base == 0 {
-        return;
-    }
-    for prop in &mut declarations.props {
-        prop.line = prop
-            .line
-            .and_then(|line| std::num::NonZeroU32::new(line.get() + line_base));
-    }
 }
 
 fn parse_markdown_file(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
@@ -283,6 +291,30 @@ mod tests {
             kind,
         };
         (app, file)
+    }
+
+    #[test]
+    fn astro_without_frontmatter_visits_nested_tags_and_real_comments_only() {
+        let (app, file) = stub_app_and_file(WorkspaceFileKind::Astro);
+        let source = r"<script>const fake = '<img><!-- astro-diagnostics-ignore-file -->'</script>
+<!-- astro-diagnostics-ignore image-missing-alt-text -->
+{rows.map(x => <><img src={x} {alt} /><img {...attrs} /><h2>Title</h2><a href={'/docs'} /></>)}";
+        let facts = parse_astro_file(&app, &file, source);
+        assert_eq!(facts.suppressions.len(), 1);
+        assert_eq!(facts.images.len(), 1);
+        assert_eq!(facts.images[0].alt.as_deref(), Some("alt"));
+        assert_eq!(facts.links.len(), 1);
+        assert_eq!(facts.headings[0].text.as_ref(), "Title");
+    }
+
+    #[test]
+    fn syntax_recovery_keeps_useful_markup_and_the_original_line() {
+        let (app, file) = stub_app_and_file(WorkspaceFileKind::Astro);
+        let result = parse_astro_file(&app, &file, "---\nconst x = ;\n---\n<img />");
+        assert_eq!(result.images.len(), 1);
+        assert!(
+            matches!(&result.parse_warnings[..],[ParseWarning::AstroSyntax{line:Some(n)}] if n.get()==2)
+        );
     }
 
     #[test]

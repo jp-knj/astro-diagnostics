@@ -34,24 +34,15 @@ astro-diagnostics-cli (clap, exit codes, astro-diagnostics.toml merge)
 
 ### Parsing and import usage
 
-The template parser in `astro/tree/` recovers from incomplete markup and
-records absolute byte ranges for elements, attributes and expressions.
-Targeted scanners still handle Markdown, images and props. A component
-inside a `.map()` expression has no element node in the template tree.
+The Astro compiler's Oxc fork parses frontmatter and template together.
+The semantic builder resolves component references and nested callback
+bindings in the same file. Browser scripts have their own scope. The arena
+is dropped after extraction. Only source ranges, declarations, unused names
+and the template elements needed by checks survive.
 
-For Astro files with imports, `astro/imports/semantic.rs` builds a temporary
-TSX module from the original frontmatter and the template's component names
-and expressions. Biome resolves references in this shared scope, including
-nested callbacks. Text, comments and client script bodies cannot mark imports
-as used. The analysis keeps only import facts and unused names. Diagnostic
-ranges come from the original script.
-
-MDX, recovered templates and unsupported TSX syntax use the existing
-scanner and identifier checks. These checks can miss unused imports when
-the name also occurs in text or an unrelated scope.
-
-The island interactivity check separately uses Biome's JSX/TSX parser for
-hooks, event props and browser globals in imported components.
+The template visitor also finds JSX inside expressions. Each opening tag
+appears once, even in a loop. MDX, rendered HTML and syntax recovery still
+use the markup parser. JSX/TSX component interactivity is analyzed separately.
 
 ### Rule registry
 
@@ -153,8 +144,7 @@ False negatives are acceptable; false positives erode trust in a CI gate.
 
 ## Known gaps (accepted for now)
 
-- Components inside `{…}` expressions are invisible to tree-based extraction
-  (mitigated by the string scanners where it matters most).
+- MDX template expressions are opaque to the markup parser.
 - `tsconfig.json` `extends` chains are not followed when collecting path
   aliases.
 - `.astro` frontmatter is not parsed into key/values (frontmatter rules are

@@ -50,23 +50,23 @@ pub(super) fn extract_suppressions(masked: &str) -> Vec<Suppression> {
         cursor = body_start + close_rel + "-->".len();
 
         let body = masked[body_start..body_start + close_rel].trim();
-        let mut tokens = body.split_whitespace();
-        let scope = match tokens.next() {
-            Some("astro-diagnostics-ignore-file") => SuppressionScope::File,
-            Some("astro-diagnostics-ignore") => match line_number(masked, comment_start) {
-                Some(line) => SuppressionScope::Line(line),
-                None => continue,
-            },
-            _ => continue,
-        };
-
-        suppressions.push(Suppression {
-            rules: tokens.map(Box::from).collect(),
-            scope,
-        });
+        suppressions.extend(comment(body, masked, comment_start));
     }
 
     suppressions
+}
+
+pub(super) fn comment(body: &str, source: &str, start: usize) -> Option<Suppression> {
+    let mut tokens = body.split_whitespace();
+    let scope = match tokens.next()? {
+        "astro-diagnostics-ignore-file" => SuppressionScope::File,
+        "astro-diagnostics-ignore" => SuppressionScope::Line(line_number(source, start)?),
+        _ => return None,
+    };
+    Some(Suppression {
+        rules: tokens.map(Box::from).collect(),
+        scope,
+    })
 }
 
 #[cfg(test)]
