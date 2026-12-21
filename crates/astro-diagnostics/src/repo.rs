@@ -116,10 +116,15 @@ fn discover_apps(root: &Path) -> Result<Vec<App>, Error> {
     let mut apps: Vec<App> = Vec::new();
     let mut pending = vec![(root.to_path_buf(), None::<usize>)];
     while !pending.is_empty() {
-        let batch = pending
-            .par_iter()
-            .map(|(dir, owner)| read_directory(root, dir, owner.map(|i| apps[i].root.as_path())))
-            .collect::<Vec<_>>();
+        let read = |(dir, owner): &(PathBuf, Option<usize>)| {
+            read_directory(root, dir, owner.map(|i| apps[i].root.as_path()))
+        };
+        // Avoid a round trip through the pool for narrow directory levels.
+        let batch: Vec<_> = if pending.len() < 4 {
+            pending.iter().map(read).collect()
+        } else {
+            pending.par_iter().map(read).collect()
+        };
         let mut next = Vec::new();
         for ((dir, inherited), result) in pending.into_iter().zip(batch) {
             let Directory {
@@ -147,10 +152,10 @@ fn discover_apps(root: &Path) -> Result<Vec<App>, Error> {
     }
     // File numbers and public ordering follow component-wise path order.
     apps.sort_unstable_by(|a, b| a.root.cmp(&b.root));
-    apps.par_iter_mut().for_each(|app| {
+    for app in &mut apps {
         app.files
             .par_sort_unstable_by(|a, b| a.relative_path.cmp(&b.relative_path));
-    });
+    }
     Ok(apps)
 }
 
