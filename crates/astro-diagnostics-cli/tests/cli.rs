@@ -562,6 +562,32 @@ fn unused_import_checks_mdx_between_imports_and_after_a_stylesheet() {
 }
 
 #[test]
+fn island_rule_distinguishes_shadowed_globals_from_aliased_hooks() {
+    let repo = AstroRepo::new("island-bindings");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file(
+        "src/pages/index.astro",
+        "---\nimport Label from './Label.tsx';\nimport Counter from './Counter.tsx';\n---\n<Label /><Counter />",
+    );
+    repo.file(
+        "src/pages/Label.tsx",
+        "export default function Label({ window }) { return <span>{window}</span>; }",
+    );
+    repo.file(
+        "src/pages/Counter.tsx",
+        "import { useState as state } from 'react'; export default function Counter() { const [n] = state<number>(0); return <b>{n}</b>; }",
+    );
+
+    let json = check_json_for_rule_with_exit(&repo, "island-without-client-directive", 1);
+    let diagnostics = diagnostics_for_rule(&json, "island-without-client-directive");
+    assert_eq!(diagnostics.len(), 1, "{json:#?}");
+    assert!(diagnostics[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("`Counter`"));
+}
+
+#[test]
 fn island_without_client_directive_survives_complex_attribute_expressions() {
     let repo = AstroRepo::new("island-complex-attrs");
     repo.file("astro.config.mjs", "export default {};\n");
