@@ -136,7 +136,7 @@ pub(super) fn standalone(file: FileFacts) -> FileFacts {
     analysis.files.pop().unwrap()
 }
 
-pub(super) fn workspace(ws: &mut WorkspaceAnalysis) {
+pub(super) fn escapes(ws: &WorkspaceAnalysis) -> BTreeSet<(usize, Span)> {
     let mut unsafe_objects = BTreeSet::new();
     for (id, f) in ws.files.iter().enumerate() {
         for reference in f
@@ -154,14 +154,30 @@ pub(super) fn workspace(ws: &mut WorkspaceAnalysis) {
             }
         }
     }
+    unsafe_objects
+}
+
+pub(super) fn workspace(ws: &mut WorkspaceAnalysis) {
+    selected(ws, &vec![true; ws.files.len()], escapes(ws));
+}
+
+pub(super) fn selected(
+    ws: &mut WorkspaceAnalysis,
+    dirty: &[bool],
+    unsafe_objects: BTreeSet<(usize, Span)>,
+) {
     let mut evaluator = Evaluator {
+        dirty,
         ws,
         unsafe_objects,
         visiting: BTreeSet::new(),
         cache: ws.files.iter().map(|_| BTreeMap::new()).collect(),
     };
     for (id, file) in ws.files.iter().enumerate() {
-        for &span in file.recipes.keys() {
+        if !dirty[id] {
+            continue;
+        }
+        for &span in ws.recipes[id].keys() {
             evaluator.value(id, span, 0);
         }
         for binding in file
@@ -176,7 +192,10 @@ pub(super) fn workspace(ws: &mut WorkspaceAnalysis) {
         }
     }
     let cache = evaluator.cache;
-    for (f, values) in ws.files.iter_mut().zip(cache) {
+    for ((f, values), &changed) in ws.files.iter_mut().zip(cache).zip(dirty) {
+        if !changed {
+            continue;
+        }
         f.values = values;
         assemble(f);
     }
@@ -184,6 +203,7 @@ pub(super) fn workspace(ws: &mut WorkspaceAnalysis) {
 
 struct Evaluator<'a> {
     ws: &'a WorkspaceAnalysis,
+    dirty: &'a [bool],
     unsafe_objects: BTreeSet<(usize, Span)>,
     visiting: BTreeSet<(usize, Span)>,
     cache: Vec<BTreeMap<Span, StaticValue>>,
@@ -206,20 +226,29 @@ impl Evaluator<'_> {
         }
     }
     fn value(&mut self, file: usize, span: Span, depth: usize) -> StaticValue {
+        if !self.dirty[file] {
+            return self.ws.files[file]
+                .values
+                .get(&span)
+                .cloned()
+                .unwrap_or(Unknown(Unresolved));
+        }
         if let Some(value) = self.cache[file].get(&span) {
             return value.clone();
         }
         if depth > 64 {
             return Unknown(Limit);
         }
+        // A lookup from another module must not add a synthetic value to
+        // this file. Explicit import values are recorded separately.
+        let Some(expr) = self.ws.recipes[file].get(&span) else {
+            return Unknown(Unresolved);
+        };
         let site = (file, span);
         if !self.visiting.insert(site) {
             return Unknown(UnknownReason::Cycle);
         }
-        let mut result = self.ws.files[file]
-            .recipes
-            .get(&span)
-            .map_or(Unknown(Unresolved), |expr| self.expr(file, expr, depth));
+        let mut result = self.expr(file, expr, depth);
         if matches!(result, Object(_) | PartialObject { .. }) && self.unsafe_objects.contains(&site)
         {
             result = Unknown(UnknownReason::MutatedOrEscaped);
@@ -371,7 +400,15 @@ fn concatenate(items: impl IntoIterator<Item = StaticValue>) -> StaticValue {
 }
 
 fn assemble(file: &mut FileFacts) {
+    if let Some(astro) = &mut file.astro {
+        astro.images.clear();
+        astro.links.clear();
+        astro.ids.clear();
+    }
     for el in &mut file.elements {
+        el.effective.clear();
+        el.origins.clear();
+        el.uncertainty = None;
         // Astro renders duplicate HTML attributes literally. HTML parsing keeps
         // the first occurrence, whereas JSX/component props use the last one.
         let html = file.astro.is_some() && el.name.starts_with(char::is_lowercase);
@@ -452,10 +489,10 @@ fn assemble(file: &mut FileFacts) {
             } else {
                 file.values.get(&el.span)
             };
+            heading.text = None;
             if let Some(StaticValue::String(s)) = value {
                 heading.text = Some(s.split_whitespace().collect::<Vec<_>>().join(" "));
             }
         }
     }
-    file.recipes.clear();
 }

@@ -23,8 +23,8 @@ use super::{
 #[derive(Debug, Default)]
 pub(crate) struct FactsStore {
     pub(crate) analysis: crate::WorkspaceAnalysis,
-    by_path: HashMap<PathBuf, Facts>,
-    sources: HashMap<PathBuf, Box<str>>,
+    pub(crate) by_path: HashMap<PathBuf, Facts>,
+    pub(crate) sources: HashMap<PathBuf, Box<str>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,24 +47,35 @@ pub(crate) struct Facts {
 }
 
 pub(crate) fn collect_source_facts(workspace: &Workspace) -> crate::WorkspaceAnalysis {
-    collect(workspace, false).analysis
+    collect(workspace, Mode::Sources).analysis
 }
 
 pub(crate) fn collect_facts(workspace: &Workspace) -> FactsStore {
-    collect(workspace, true)
+    collect(workspace, Mode::Check)
 }
 
-fn extract_file(
+pub(crate) fn collect_session(workspace: &Workspace) -> FactsStore {
+    collect(workspace, Mode::Session)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Sources,
+    Check,
+    Session,
+}
+
+pub(crate) fn extract_file(
     app: &App,
     file: &WorkspaceFile,
-    include_pages: bool,
+    input: Result<String, crate::Error>,
 ) -> (Option<crate::FileFacts>, Option<Facts>, Box<str>) {
     let path = &file.relative_path;
     let native = matches!(
         file.kind,
         WorkspaceFileKind::Astro | WorkspaceFileKind::Component
     );
-    match super::read_source_file(&file.absolute_path) {
+    match input {
         Ok(source) => {
             let snapshot = native.then(|| {
                 crate::facts::extract::file(path, &source).expect("indexed source extension")
@@ -74,12 +85,7 @@ fn extract_file(
                 WorkspaceFileKind::Mdx => Some(super::parse_mdx_file(app, file, &source)),
                 _ => None,
             };
-            let source = if include_pages && file.kind != WorkspaceFileKind::Component {
-                source.into_boxed_str()
-            } else {
-                Box::default()
-            };
-            (snapshot, page, source)
+            (snapshot, page, source.into_boxed_str())
         }
         Err(error) => {
             let message = match error {
@@ -95,15 +101,16 @@ fn extract_file(
                 });
                 f
             });
-            let page = (include_pages && file.kind != WorkspaceFileKind::Component)
+            let page = (file.kind != WorkspaceFileKind::Component)
                 .then(|| super::unreadable_file_facts(app, file, &message));
             (snapshot, page, "".into())
         }
     }
 }
 
-fn collect(workspace: &Workspace, include_pages: bool) -> FactsStore {
+fn collect(workspace: &Workspace, mode: Mode) -> FactsStore {
     use rayon::prelude::*;
+    let include_pages = mode != Mode::Sources;
 
     let files = workspace
         .apps
@@ -117,7 +124,17 @@ fn collect(workspace: &Workspace, include_pages: bool) -> FactsStore {
         .collect::<Vec<_>>();
     let extracted = files
         .par_iter()
-        .map(|&(app, file)| extract_file(app, file, include_pages))
+        .map(|&(app, file)| {
+            let (snapshot, page, source) =
+                extract_file(app, file, super::read_source_file(&file.absolute_path));
+            match mode {
+                Mode::Sources => (snapshot, None, Box::default()),
+                Mode::Check if file.kind == WorkspaceFileKind::Component => {
+                    (snapshot, page, Box::default())
+                }
+                _ => (snapshot, page, source),
+            }
+        })
         .collect::<Vec<_>>();
     let mut store = FactsStore::default();
     if include_pages {
@@ -143,12 +160,15 @@ fn collect(workspace: &Workspace, include_pages: bool) -> FactsStore {
             );
             store.by_path.insert(path.clone(), page);
         }
-        if include_pages && file.kind != WorkspaceFileKind::Component {
+        if mode == Mode::Session || (include_pages && file.kind != WorkspaceFileKind::Component) {
             store.sources.insert(path.clone(), source);
         }
     }
     store.analysis = crate::WorkspaceAnalysis::from_files(snapshots);
     store.analysis.link(workspace, &mdx);
+    if mode != Mode::Session {
+        store.analysis.discard_recipes();
+    }
     if !include_pages {
         return store;
     }

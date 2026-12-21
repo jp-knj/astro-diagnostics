@@ -72,4 +72,30 @@ and element IDs belong to one snapshot. Source spans are half-open UTF-8 byte
 ranges. `FileFacts::line` gives the one-based line at a byte offset.
 The synthetic default export of an Astro component uses `Span::empty(0)`.
 
+## Recheck after edits
+
+Keep a `WorkspaceSession` open when processing repeated edits. It retains
+source text and parsed expressions in memory. Pass every changed path
+relative to the workspace root, including both paths of a rename.
+
+```rust,no_run
+use astro_diagnostics::{CheckOptions, Error, WorkspaceSession};
+use std::path::Path;
+
+fn main() -> Result<(), Error> {
+    let mut session = WorkspaceSession::open(Path::new("."))?;
+    // After a watcher reports a change on disk:
+    let update = session.update(["src/settings.ts"])?;
+    println!("Parsed {:?}, evaluated {:?}", update.parsed, update.evaluated);
+    let report = session.check(&CheckOptions::default())?;
+    println!("{} diagnostics", report.diagnostics.len());
+    Ok(())
+}
+```
+
+If the list of changes is incomplete, call `session.refresh()?` to discover
+files and compare their contents. Use `session.analysis()` to query the
+updated facts. Each `session.check()` runs rules across the workspace so
+that edits to link targets and component callers affect unchanged pages.
+
 [API documentation](https://docs.rs/astro-diagnostics/) · [Rules](https://github.com/jp-knj/astro-diagnostics/blob/main/docs/cli.md#rules)

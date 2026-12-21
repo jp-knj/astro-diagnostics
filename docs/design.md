@@ -173,6 +173,26 @@ inputs. Fragment checks share a lazily initialized anchor set per target,
 including pages outside the report filters. The report order comes from
 ordered inputs and the final diagnostic sort. Hash maps are used for lookup.
 
+### Incremental analysis
+
+`WorkspaceSession` retains source text and lowered expressions in memory.
+`update` reads the paths supplied by a watcher. `refresh` discovers the
+workspace again and compares file contents, so equal timestamps or file
+sizes cannot hide edits. New paths, removals and configuration changes
+trigger discovery. If the inventory or import aliases change, the session
+relinks all modules and reuses unchanged parses within the same app.
+
+For an ordinary source edit, the session follows imports and re-exports
+back to their consumers, including imports of previously missing bindings.
+It relinks affected MDX imports and reevaluates static values in affected
+modules. If a consumer starts or stops mutating an imported object, its
+producer and other consumers also need new values. A check rebuilds global
+rule inputs and reruns diagnostics, including checks on incoming links.
+
+The CLI uses one session for both directories of a `diff`. It reuses parsed
+files and resolves imports against each checkout's root. A standalone `check`
+still starts from disk. Neither command writes a cache to the project.
+
 ### Measuring workspace performance
 
 The benchmark uses 1,024 generated pages and 64 components by default.
@@ -190,6 +210,12 @@ same batch on the same snapshot, and an independent `check` call. The last
 column excludes CLI startup and report rendering. For comparisons, use the
 same checkout, thread count and build profile, then compare the CLI JSON
 byte for byte.
+
+The generated fixture also measures edits to one page and a settings module
+imported by every page. It reports the time to update facts, the combined
+time to update and run diagnostics, and the time for a fresh check. Each
+edit must produce identical JSON in both runs. The benchmark never edits
+a checkout supplied through `ASTRO_BENCH_ROOT`.
 
 ### Sound-first policy
 

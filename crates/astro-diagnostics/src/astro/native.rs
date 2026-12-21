@@ -33,7 +33,7 @@ fn unused(f: &FileFacts) -> BTreeSet<Box<str>> {
         .collect()
 }
 
-pub(super) fn project(app: &App, file: &WorkspaceFile, source: &str, f: &FileFacts) -> Facts {
+pub(crate) fn project(app: &App, file: &WorkspaceFile, source: &str, f: &FileFacts) -> Facts {
     let astro = f.astro.as_ref().expect("Astro snapshot");
     let mut warnings = Vec::new();
     if let Some(issue) = f.issues.first() {

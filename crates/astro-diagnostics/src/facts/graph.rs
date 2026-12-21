@@ -30,9 +30,12 @@ pub struct WorkspaceAnalysis {
     // Files, link tables and evaluation caches share the same snapshot-local
     // file numbers. Iterate the sorted files for deterministic source order.
     pub(super) files: Vec<FileFacts>,
+    // Lowered expressions are working state, separate from the public facts.
+    // Sessions keep them for relinking namespace members and reevaluation.
+    pub(super) recipes: Vec<BTreeMap<Span, evaluate::Expr>>,
     pub(super) by_path: HashMap<PathBuf, usize>,
     pub(super) links: Vec<FileLinks>,
-    mdx_imports: HashMap<(PathBuf, String), Target>,
+    pub(super) mdx_imports: HashMap<PathBuf, HashMap<String, Target>>,
     references: OnceLock<HashMap<Location, Vec<Location>>>,
     callers: OnceLock<HashMap<Location, Vec<(usize, usize)>>>,
 }
@@ -46,12 +49,20 @@ impl WorkspaceAnalysis {
             .map(|(i, f)| (f.path.clone(), i))
             .collect();
         let links = files.iter().map(|_| FileLinks::default()).collect();
+        let recipes = files
+            .iter_mut()
+            .map(|f| std::mem::take(&mut f.recipes))
+            .collect();
         Self {
             files,
+            recipes,
             by_path,
             links,
             ..Self::default()
         }
+    }
+    pub(crate) fn discard_recipes(&mut self) {
+        self.recipes = Vec::new();
     }
     pub fn files(&self) -> impl Iterator<Item = &FileFacts> {
         self.files.iter()
@@ -118,13 +129,22 @@ impl WorkspaceAnalysis {
         })
     }
     pub(crate) fn mdx_import(&self, path: &Path, source: &str) -> Option<&Resolution> {
-        self.mdx_imports
-            .get(&(path.into(), source.into()))?
-            .as_ref()
-            .ok()
+        self.mdx_imports.get(path)?.get(source)?.as_ref().ok()
     }
     pub(crate) fn link(&mut self, workspace: &Workspace, mdx: &[(PathBuf, String)]) {
         self.import_aliases = collect_import_aliases(workspace);
+        self.relink(workspace, mdx, 0..self.files.len());
+        evaluate::workspace(self);
+    }
+
+    pub(super) fn relink(
+        &mut self,
+        workspace: &Workspace,
+        mdx: &[(PathBuf, String)],
+        ids: impl Iterator<Item = usize>,
+    ) {
+        self.references.take();
+        self.callers.take();
         let resolver = ModuleResolver {
             workspace,
             import_aliases: &self.import_aliases,
@@ -137,12 +157,16 @@ impl WorkspaceAnalysis {
             visiting: BTreeSet::new(),
         };
         for (path, source) in mdx {
-            self.mdx_imports.insert(
-                (path.clone(), source.clone()),
-                linker.import(path, source, "default"),
-            );
+            self.mdx_imports
+                .entry(path.clone())
+                .or_default()
+                .insert(source.clone(), linker.import(path, source, "default"));
         }
-        for (f, links) in self.files.iter().zip(&mut self.links) {
+        for id in ids {
+            let f = &self.files[id];
+            let links = &mut self.links[id];
+            links.targets.clear();
+            links.members.clear();
             let path = &f.path;
             let site = |span| Location {
                 path: path.clone(),
@@ -192,7 +216,7 @@ impl WorkspaceAnalysis {
                 }
             }
             let mut members = BTreeSet::new();
-            for expr in f.recipes.values() {
+            for expr in self.recipes[id].values() {
                 expr.members(&mut members);
             }
             for e in &f.elements {
@@ -214,7 +238,6 @@ impl WorkspaceAnalysis {
             }
             resolve_elements(f, links);
         }
-        evaluate::workspace(self);
     }
 }
 

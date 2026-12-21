@@ -1,7 +1,8 @@
 //! Run with `RAYON_NUM_THREADS=4 cargo bench --locked -p astro-diagnostics --bench workspace`.
 //! Set `ASTRO_BENCH_ROOT` to measure an existing checkout instead.
 use astro_diagnostics::{
-    analyze_workspace, check, facts::Location, CheckOptions, CheckRequest, Span,
+    analyze_workspace, check, facts::Location, render_json, CheckOptions, CheckRequest, Span,
+    WorkspaceSession,
 };
 use std::{
     fmt::Write,
@@ -98,7 +99,41 @@ fn main() {
     // Each component use has an import, an opening name and a closing name.
     // Each component also has one re-export.
     measure(&root, &targets, Some((PAGES * 2, PAGES * 6 + COMPONENTS)));
+    measure_edits(&root);
     fs::remove_dir_all(root).unwrap();
+}
+
+// Only edit the generated fixture. ASTRO_BENCH_ROOT is always read-only.
+fn measure_edits(root: &Path) {
+    let request = CheckRequest {
+        root: root.to_owned(),
+        options: CheckOptions::default(),
+    };
+    let mut session = WorkspaceSession::open(root).unwrap();
+    for (file, find, replacement, affected) in [
+        ("src/pages/page0.astro", "id=\"next\"", "id=\"last\"", 1),
+        ("src/settings.ts", "width: 40,", "", PAGES + 1),
+    ] {
+        let path = root.join(file);
+        let original = fs::read_to_string(&path).unwrap();
+        let edited = original.replace(find, replacement);
+        println!("{file} ({affected} evaluated) update update+check check (milliseconds)");
+        for i in 0..6 {
+            fs::write(&path, if i % 2 == 0 { &edited } else { &original }).unwrap();
+            let (change, update) = time(|| session.update([file]).unwrap());
+            assert_eq!(change.parsed, [Path::new(file)]);
+            assert_eq!(change.evaluated.len(), affected);
+            let (report, diagnostics) = time(|| session.check(&request.options).unwrap());
+            let (fresh, full) = time(|| check(&request).unwrap());
+            assert_eq!(render_json(&report), render_json(&fresh));
+            if i != 0 {
+                for duration in [update, update + diagnostics, full] {
+                    print!("{:.4} ", duration.as_secs_f64() * 1000.0);
+                }
+                println!();
+            }
+        }
+    }
 }
 
 fn measure(root: &Path, targets: &[Location], mut expected: Option<(usize, usize)>) {
