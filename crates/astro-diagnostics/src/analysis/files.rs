@@ -20,6 +20,7 @@ pub(super) struct AnalysisFiles<'a> {
 /// A borrowed view of a page, including its eligibility for reporting.
 #[derive(Clone, Copy)]
 pub(crate) struct AnalyzedFile<'a> {
+    pub(super) app_root: &'a Path,
     pub file: &'a WorkspaceFile,
     pub facts: &'a Facts,
     pub source: &'a str,
@@ -55,6 +56,7 @@ impl<'a> AnalysisFiles<'a> {
                 }
 
                 pages.push(AnalyzedFile {
+                    app_root: &app.relative_root,
                     file,
                     included,
                     facts: facts.get(path).expect("every page has facts"),

@@ -18,22 +18,29 @@ use super::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ImportAlias {
     /// App root relative to the workspace (`.` for a root app).
-    pub(super) app_relative_root: PathBuf,
+    app_relative_root: PathBuf,
     /// Import-specifier prefix with the `*` stripped (`@/`).
-    pub(super) prefix: String,
+    prefix: String,
     /// Workspace-relative directory the prefix maps to (`src/`).
-    pub(super) target: PathBuf,
+    target: PathBuf,
+}
+
+impl ImportAlias {
+    fn suffix<'a>(&self, from_file: &Path, source: &'a str) -> Option<&'a str> {
+        let suffix = source.strip_prefix(&self.prefix)?;
+        file_is_in_app(from_file, &self.app_relative_root).then_some(suffix)
+    }
 }
 
 impl AnalysisContext<'_> {
     /// Whether an import specifier resolves into the project (a relative path or
     /// a configured tsconfig path alias) rather than an npm package.
-    pub(crate) fn is_local_import(&self, source: &str) -> bool {
+    pub(crate) fn is_local_import(&self, from_file: &Path, source: &str) -> bool {
         is_relative_import_source(source)
             || self
                 .import_aliases
                 .iter()
-                .any(|alias| source.starts_with(alias.prefix.as_str()))
+                .any(|alias| alias.suffix(from_file, source).is_some())
     }
 
     /// Resolves an alias import (`@/components/Counter.tsx`) to an existing
@@ -41,19 +48,8 @@ impl AnalysisContext<'_> {
     /// most specific app first, so a root app's `@/*` cannot shadow a nested
     /// app's identical alias; the first candidate present in the index wins.
     fn resolve_aliased_component(&self, from_file: &Path, source: &str) -> Option<PathBuf> {
-        let mut matching = self
-            .import_aliases
-            .iter()
-            .filter(|alias| {
-                source.starts_with(alias.prefix.as_str())
-                    && file_is_in_app(from_file, &alias.app_relative_root)
-            })
-            .collect::<Vec<_>>();
-        matching
-            .sort_by_key(|alias| std::cmp::Reverse(alias.app_relative_root.components().count()));
-
-        matching.into_iter().find_map(|alias| {
-            let rest = &source[alias.prefix.len()..];
+        self.import_aliases.iter().find_map(|alias| {
+            let rest = alias.suffix(from_file, source)?;
             let joined = normalize_relative_path(&alias.target.join(rest));
             self.find_existing_candidate(&joined)
         })
@@ -179,7 +175,11 @@ fn is_relative_import_source(source: &str) -> bool {
 /// `src/`), scoped to that app. Known gap: `extends` chains are not followed.
 pub(super) fn collect_import_aliases(workspace: &Workspace) -> Vec<ImportAlias> {
     let mut aliases = Vec::new();
-    for app in &workspace.apps {
+    // Order apps once. Absolute roots distinguish a root app (`.`) from a
+    // direct child, whose relative paths both have one component.
+    let mut apps: Vec<_> = workspace.apps.iter().collect();
+    apps.sort_by_key(|app| std::cmp::Reverse(app.root.components().count()));
+    for app in apps {
         for (key, value) in read_tsconfig_paths(&app.root) {
             let prefix = key.trim_end_matches('*');
             if prefix.is_empty() {
