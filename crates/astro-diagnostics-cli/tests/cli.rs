@@ -488,6 +488,53 @@ fn check_reports_unused_local_import() {
 }
 
 #[test]
+fn unused_import_keeps_references_after_semicolonless_side_effect_imports() {
+    let repo = AstroRepo::new("side-effect-imports");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "src/pages/index.astro",
+        r#"---
+import Card from './Card.astro'
+import {
+  label as title,
+  unused,
+} from './labels'
+import './theme.css'
+import "reset.css"
+const heading = title
+---
+<Card>{heading}</Card>
+"#,
+    );
+
+    let json = check_json_for_rule(&repo, "unused-local-import");
+    let diagnostics = diagnostics_for_rule(&json, "unused-local-import");
+
+    assert_eq!(diagnostics.len(), 1, "{json:#?}");
+    assert_eq!(diagnostics[0]["line"], 3);
+    assert_eq!(
+        diagnostics[0]["message"],
+        "Local import `unused` is never used."
+    );
+}
+
+#[test]
+fn unused_import_checks_mdx_between_imports_and_after_a_stylesheet() {
+    let repo = AstroRepo::new("mdx-side-effect-import");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "src/pages/guide.mdx",
+        "---\ntitle: Café\n---\nimport Intro from './Intro.astro'\n\n<Intro />\n\nimport Note from './Note.astro'\nimport './theme.css'\n\n<Note />\n",
+    );
+
+    let json = check_json_for_rule(&repo, "unused-local-import");
+    assert!(
+        diagnostics_for_rule(&json, "unused-local-import").is_empty(),
+        "{json:#?}"
+    );
+}
+
+#[test]
 fn island_without_client_directive_survives_complex_attribute_expressions() {
     let repo = AstroRepo::new("island-complex-attrs");
     repo.file("astro.config.mjs", "export default {};\n");
@@ -1446,12 +1493,10 @@ fn check_ignores_placeholder_anchor_links_in_build_output() {
     let message = diagnostics[0]["message"].as_str().unwrap_or_default();
     assert!(message.contains("#missing"), "{message}");
     assert!(
-        !diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic["message"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("`#_`")),
+        !diagnostics.iter().any(|diagnostic| diagnostic["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("`#_`")),
         "placeholder `#_` must not be reported: {json:#?}"
     );
 }
