@@ -44,6 +44,36 @@ The default threshold is `error`. Set `--fail-on` to `info`, `warning`, or `erro
 | 1 | At least one finding reached the failure threshold |
 | 2 | The command could not run or write its output |
 
+## Profile a run
+
+Use `--profile` for a timing tree on stderr. Each parallel batch lists up
+to five slow files or rules. Use `--profile-json FILE` for every source,
+rule invocation and cache counter. The flags can be combined.
+
+```sh
+astro-diagnostics check . --profile
+astro-diagnostics check . --profile-json timings.json --json -
+astro-diagnostics diff --base ../main-checkout --head . --profile --profile-json diff-times.json
+```
+
+The CLI measures from loading configuration through rendering and writing
+the requested reports. It excludes process startup, argument parsing and
+output of the profile itself. A saved baseline adds loading and comparison
+to the tree. A directory diff shows both checks and the refresh in between.
+
+Read the parent time to see how long a phase took. **Work** adds durations
+of tasks that can run concurrently, so it can exceed that time. For
+example, two rules that each run for 5 ms can finish together in 5 ms.
+Rule times include waiting for shared indexes. The cache rows count each
+build once, even if several rules needed the result.
+
+The profile file contains workspace-relative filenames and timings. It
+omits source text and diagnostic messages. Choose a separate path from
+baselines and report files. `-` is reserved for diagnostic JSON. Findings
+that cause exit code 1 still produce a profile. An invalid profile path or
+failed write gives exit code 2. See the [profile format](design.md#performance-profiles)
+for the fields and timing boundaries.
+
 ## Rules
 
 | Rule | What it reports |

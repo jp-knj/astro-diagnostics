@@ -2238,3 +2238,155 @@ fn parallel_fragment_checks_share_excluded_targets_and_keep_report_order() {
     assert_eq!(warnings.len(), 12);
     assert!(warnings.iter().all(|d| d["line"] == 2));
 }
+
+#[test]
+fn profile_is_separate_from_diagnostics_and_saved_reports() {
+    let repo = AstroRepo::new("profile-output");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file("src/content/page.mdx", "# Secret page title\n");
+    let profile = repo.path().join("timings.json");
+    let baseline = repo.path().join("baseline.json");
+    let html = repo.path().join("report.html");
+    let check = || {
+        AstroDiagnosticsCli::new()
+            .arg("check")
+            .arg(repo.path())
+            .arg("--json")
+            .arg("-")
+            .arg("--html")
+            .arg(&html)
+            .arg("--save-baseline")
+            .arg(&baseline)
+            .arg("--fail-on")
+            .arg("warning")
+    };
+    let before = check().run();
+    assert_exit(&before, 1);
+    let saved = fs::read(&baseline).unwrap();
+    let rendered = fs::read(&html).unwrap();
+    let after = check()
+        .arg("--profile")
+        .arg("--profile-json")
+        .arg(&profile)
+        .run();
+    assert_exit(&after, 1);
+    assert_eq!(after.stdout, before.stdout);
+    assert_eq!(fs::read(&baseline).unwrap(), saved);
+    assert_eq!(fs::read(&html).unwrap(), rendered);
+    let text = stderr(&after);
+    for label in [
+        "Performance profile",
+        "Slowest files",
+        "Slowest rules",
+        "save_baseline",
+    ] {
+        assert!(text.contains(label), "{text}");
+    }
+    let data = fs::read_to_string(&profile).unwrap();
+    assert!(!data.contains("Secret page title"));
+    let data: Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(data["schema_version"], 1);
+    assert_eq!(data["root"]["name"], "cli_check");
+    assert_eq!(data["root"]["children"][0]["name"], "configuration");
+
+    let compare = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(repo.path())
+        .arg("--baseline")
+        .arg(&baseline)
+        .arg("--profile-json")
+        .arg(&profile)
+        .arg("--json")
+        .arg("-")
+        .run();
+    assert_exit(&compare, 0);
+    assert!(compare.stderr.is_empty());
+    assert!(stdout_json(&compare)["changes"].is_array());
+    let data: Value = serde_json::from_slice(&fs::read(&profile).unwrap()).unwrap();
+    let names = data["root"]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|phase| phase["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        [
+            "configuration",
+            "check",
+            "load_baseline",
+            "compare",
+            "report"
+        ]
+    );
+}
+
+#[test]
+fn profile_writes_cannot_replace_a_baseline_or_report() {
+    let repo = AstroRepo::new("profile-collision");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file("out.json", "untouched");
+    let path = repo.path().join("out.json");
+    let check = || {
+        AstroDiagnosticsCli::new()
+            .arg("check")
+            .arg(repo.path())
+            .arg("--profile-json")
+    };
+    for flag in ["--json", "--html", "--save-baseline", "--baseline"] {
+        let result = check()
+            .arg(&path)
+            .arg(flag)
+            .arg(repo.path().join("./out.json"))
+            .run();
+        assert_exit(&result, 2);
+        assert!(stderr(&result).contains("--profile-json"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "untouched");
+    }
+    assert_exit(&check().arg("-").run(), 2);
+    let failed = check().arg(repo.path().join("absent/profile.json")).run();
+    assert_exit(&failed, 2);
+    assert!(stderr(&failed).contains("profile.json"));
+}
+
+#[test]
+fn diff_profile_reports_each_checkout_and_preserves_stdout() {
+    let base = AstroRepo::new("profile-base");
+    let head = AstroRepo::new("profile-head");
+    for repo in [&base, &head] {
+        repo.file("astro.config.mjs", "export default {};");
+        repo.file("src/a.md", "# Unchanged");
+        repo.file("src/pages/page.md", "# Page");
+    }
+    head.file("src/pages/page.md", "[missing](./absent.md)");
+    let profile = head.path().join("time.json");
+    let diff = || {
+        AstroDiagnosticsCli::new()
+            .arg("diff")
+            .arg("--base")
+            .arg(base.path())
+            .arg("--head")
+            .arg(head.path())
+            .arg("--json")
+            .arg("-")
+    };
+    let before = diff().run();
+    let measured = diff().arg("--profile-json").arg(&profile).run();
+    assert_exit(&measured, 1);
+    assert_eq!(measured.stdout, before.stdout);
+    assert_eq!(measured.stderr, before.stderr);
+    let data: Value = serde_json::from_slice(&fs::read(profile).unwrap()).unwrap();
+    let diff = &data["root"]["children"][1];
+    assert_eq!(diff["name"], "diff");
+    let phases = diff["children"].as_array().unwrap();
+    let refresh = phases.iter().find(|p| p["name"] == "head_refresh").unwrap();
+    assert_eq!(refresh["counts"]["reparsed"], 1);
+    let sources = refresh["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "sources")
+        .unwrap();
+    assert_eq!(sources["counts"]["reused"], 1);
+    assert_eq!(phases.last().unwrap()["name"], "compare");
+}

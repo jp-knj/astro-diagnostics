@@ -226,6 +226,42 @@ The CLI uses one session for both directories of a `diff`. It reuses parsed
 files and resolves imports against each checkout's root. A standalone `check`
 still starts from disk. Neither command writes a cache to the project.
 
+### Performance profiles
+
+A recorder follows one invocation through the pipeline. It holds the
+current phase, independent of the fact store and diagnostic report.
+Parallel source and rule tasks write to disjoint slots in the input order.
+Each check has its own counters for the shared component, unused import
+and anchor caches. Only the closure that initializes a cache records the
+build. Other requests, including concurrent waiters, count as reuses.
+Without profiling, the pipeline skips clock reads, timing buffers and
+cache counters.
+
+Profile JSON v1 has `schema_version`, `threads` (Rayon pool size) and
+`root`. The CLI wraps the library operation in a command phase. The
+format is independent of the diagnostic and baseline schemas.
+
+- Each phase has `name` and inclusive `wall_ns`. Each occurrence is a
+  separate node. `children` follow execution order. Phase totals include
+  coordination and work between instrumented steps.
+- `sources` and `rules` also have `work_ns`, the sum of item durations.
+  All times use monotonic elapsed nanoseconds, including waits. Never add
+  work to the parent time or interpret it as CPU time.
+- `files` gives each relative path, kind, byte count and status
+  (`parsed`, `reused`, `unreadable`). Read, byte comparison, UTF-8
+  validation, Oxc parsing and semantics, Markdown scanning (`mask_ns`),
+  MDX template parsing and remaining extraction time partition the file
+  duration. The scan also collects headings and imports. Reused sources
+  only have read and comparison time. Public assets have no source read.
+- `rules` preserves repeated IDs and counts findings before suppression.
+  The enclosing analysis counts diagnostics after suppression. The cache
+  build durations in `caches` are included in rule time and can overlap.
+- Phase-specific `counts` include read attempts, source status totals
+  and the number of modules evaluated. Updates record `reparsed` and
+  `evaluated` from the matching `WorkspaceUpdate`, including attempts
+  on unreadable files, plus `rebuilt` (0 or 1) for inventory changes.
+  Empty maps and lists are omitted.
+
 ### Measuring workspace performance
 
 The benchmark uses 1,024 generated pages and 64 components by default.
@@ -252,6 +288,22 @@ imported by every page. It reports the time to update facts, the combined
 time to update and run diagnostics, and the time for a fresh check. Each
 edit must produce identical JSON in both runs. The benchmark never edits
 a checkout supplied through `ASTRO_BENCH_ROOT`.
+
+Set `ASTRO_BENCH_PROFILE_DIR` to save separate JSON profiles after
+the timed benchmark. Use an output directory outside the input checkout.
+The benchmark records a one-shot check, opening a session, first and
+repeated checks and a refresh. For the generated site it also records the
+page and shared-module updates and their checks.
+
+```sh
+ASTRO_BENCH_PROFILE_DIR="$PWD/target/profiles" RAYON_NUM_THREADS=4 cargo bench --locked -p astro-diagnostics --bench workspace
+```
+
+For overhead comparisons, warm each release binary, then rotate the order
+of the previous binary, the new binary and the new binary with `--profile`
+over 36 samples with the same inputs and thread count. Compare medians
+and quartiles, checking identical diagnostic output and exit codes.
+Keep machine-dependent timing thresholds out of CI.
 
 ### Sound-first policy
 

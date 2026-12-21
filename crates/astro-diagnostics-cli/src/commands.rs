@@ -13,6 +13,7 @@ use astro_diagnostics::{
 };
 
 use crate::cli::{CheckCommand, Command, CommonOptions, DiffCommand, JsonOutputTarget};
+use crate::profile::CommandTimer;
 
 const EXIT_DIAGNOSTICS: u8 = 1;
 const EXIT_INVOCATION_ERROR: u8 = 2;
@@ -35,31 +36,43 @@ fn run_check(command: CheckCommand) -> Result<ExitCode, Error> {
         baseline,
         options,
     } = command;
-    let check_options = load_options(&path, &options)?;
+    let mut timer = CommandTimer::new(&options, &[baseline.as_deref(), save_baseline.as_deref()])?;
+    let check_options = timer.phase("configuration", || load_options(&path, &options))?;
     let threshold = check_options.fail_on;
 
     if options.verbose {
         eprintln!("Loading workspace from {}...", path.display());
     }
 
-    let report = astro_diagnostics::check(&CheckRequest {
+    let request = CheckRequest {
         root: path,
         options: check_options,
-    })?;
+    };
+    let report = timer.analyze(
+        || astro_diagnostics::check(&request),
+        || astro_diagnostics::profile::check(&request),
+    )?;
 
     if let Some(path) = save_baseline {
-        write_file(&path, astro_diagnostics::render_json(&report))?;
+        timer.phase("save_baseline", || {
+            write_file(&path, astro_diagnostics::render_json(&report))
+        })?;
         if options.verbose {
             eprintln!("Saved baseline to {}.", path.display());
         }
     }
 
-    if let Some(path) = baseline {
-        let diff = astro_diagnostics::diff_reports(&load_baseline(&path)?, &report);
-        return finish_diff(&diff, &options, threshold);
-    }
-
-    finish_check(&report, &options, threshold)
+    let code = if let Some(path) = baseline {
+        let base = timer.phase("load_baseline", || load_baseline(&path))?;
+        let diff = timer.phase("compare", || {
+            astro_diagnostics::diff_reports(&base, &report)
+        });
+        timer.phase("report", || finish_diff(&diff, &options, threshold))?
+    } else {
+        timer.phase("report", || finish_check(&report, &options, threshold))?
+    };
+    timer.finish(&options, "cli_check")?;
+    Ok(code)
 }
 
 fn run_diff(command: DiffCommand) -> Result<ExitCode, Error> {
@@ -69,7 +82,8 @@ fn run_diff(command: DiffCommand) -> Result<ExitCode, Error> {
         options,
     } = command;
     // The head checkout owns the config for both versions.
-    let check_options = load_options(&head, &options)?;
+    let mut timer = CommandTimer::new(&options, &[])?;
+    let check_options = timer.phase("configuration", || load_options(&head, &options))?;
     let threshold = check_options.fail_on;
 
     if options.verbose {
@@ -80,12 +94,18 @@ fn run_diff(command: DiffCommand) -> Result<ExitCode, Error> {
         );
     }
 
-    let report = astro_diagnostics::diff(&DiffRequest {
+    let request = DiffRequest {
         base,
         head,
         options: check_options,
-    })?;
-    finish_diff(&report, &options, threshold)
+    };
+    let report = timer.analyze(
+        || astro_diagnostics::diff(&request),
+        || astro_diagnostics::profile::diff(&request),
+    )?;
+    let code = timer.phase("report", || finish_diff(&report, &options, threshold))?;
+    timer.finish(&options, "cli_diff")?;
+    Ok(code)
 }
 
 fn load_options(root: &Path, options: &CommonOptions) -> Result<CheckOptions, Error> {

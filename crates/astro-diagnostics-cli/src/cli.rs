@@ -72,6 +72,14 @@ pub(crate) struct CommonOptions {
     #[arg(long = "fail-on", value_enum)]
     pub(crate) fail_on: Option<SeverityArg>,
 
+    /// Print phase timings, cache use and slowest files and rules to stderr.
+    #[arg(long)]
+    pub(crate) profile: bool,
+
+    /// Write the full performance profile to a separate JSON file.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) profile_json: Option<PathBuf>,
+
     #[arg(long)]
     pub(crate) verbose: bool,
 }
