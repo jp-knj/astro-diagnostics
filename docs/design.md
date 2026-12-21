@@ -31,7 +31,7 @@ astro-diagnostics-cli (clap, exit codes, astro-diagnostics.toml merge)
        astro:     fact extraction — per-file Facts (imports, headings, islands,
                   links, images, component_images, props, tree, parse_warnings)
        analysis:  AnalysisContext (path/alias resolution, thresholds,
-                  route index, suppression, interactivity memo) + 15 rules
+                  route index, suppression, interactivity memo) and rules
        diff:      fingerprint-indexed comparison of two CheckReports
        report:    text / JSON (schema v1, stable) / HTML renderers
        config:    astro-diagnostics.toml (fail-on, disabled-rules, thresholds)
