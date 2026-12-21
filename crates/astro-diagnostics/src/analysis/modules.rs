@@ -1,6 +1,7 @@
 //! Resolve imports once, then retain just the evidence consumed by rules.
 use super::{rules::component_interactivity, AnalysisContext};
 use crate::astro::tree::{AttributeOrSpread, Node};
+use crate::astro::{FactKind, Needs};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::Statement;
 use oxc_parser::Parser;
@@ -30,16 +31,10 @@ struct Target {
 }
 
 impl ComponentIndex {
-    pub(super) fn build(context: &AnalysisContext<'_>) -> Self {
+    pub(super) fn build(context: &AnalysisContext<'_>, needs: &Needs) -> Self {
         let mut index = Self::default();
-        let props = context
-            .rules
-            .iter()
-            .any(|r| r.id == "unused-component-prop");
-        let islands = context
-            .rules
-            .iter()
-            .any(|r| r.id == "island-without-client-directive");
+        let props = needs.contains(&FactKind::Props);
+        let islands = needs.contains(&FactKind::Interactivity);
         if !props && !islands {
             return index;
         }
@@ -93,12 +88,11 @@ impl ComponentIndex {
                         )
                     {
                         let exports = activity.entry(target.path.clone()).or_insert_with(|| {
-                            context
-                                .facts
-                                .source(&target.path)
+                            std::fs::read_to_string(context.workspace.root.join(&target.path))
+                                .ok()
                                 .map(|source| {
                                     component_interactivity::interactive_exports(
-                                        source,
+                                        &source,
                                         &target.path,
                                     )
                                 })

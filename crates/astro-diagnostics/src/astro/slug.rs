@@ -2,7 +2,7 @@
 
 use crate::repo::{App, WorkspaceFile};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Slug(Box<str>);
 
 impl Slug {

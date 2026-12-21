@@ -20,7 +20,7 @@ Out of scope, permanently:
 ```
 astro-diagnostics-cli (clap, exit codes, astro-diagnostics.toml merge)
   └─ astro-diagnostics (library)
-       pipeline:  load_workspace → collect_facts → build_context → run rules
+       pipeline:  select → load_workspace → collect_facts → build_context → run rules
        repo:      app-root discovery (astro.config.*), monorepo-aware,
                   file classification (Astro/Markdown/Mdx/Component/PublicAsset)
        astro:     fact extraction — per-file Facts (imports, headings, islands,
@@ -52,10 +52,10 @@ skips those targets.
 
 ### Rule registry
 
-Each entry in `analysis/registry.rs` pairs a stable id and description with
-a check function. Context construction validates the requested ids and
-selects the rules once. The same selection controls whether to discover
-build output and which checks append to the shared diagnostics list.
+Each entry in `analysis/registry.rs` declares the facts its check uses.
+The pipeline validates rule IDs before loading files, then extracts the union
+of those facts. The selected rules retain their original order and duplicates.
+Only prop analysis keeps template elements after extraction.
 
 ### Fingerprints and diffing
 

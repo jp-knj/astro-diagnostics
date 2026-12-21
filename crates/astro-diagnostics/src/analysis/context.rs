@@ -8,7 +8,7 @@ use std::{
 use glob::Pattern;
 
 use crate::{
-    astro::{Facts, FactsStore},
+    astro::{FactKind, Facts, FactsStore},
     built_site::BuiltSiteCheck,
     config::Thresholds,
     fingerprint,
@@ -21,7 +21,7 @@ use super::{
     files::{matches_filters, AnalysisFiles, AnalyzedFile},
     modules::ComponentIndex,
     paths::{is_content_markdown_file, posix_path},
-    registry::{known_rule, selected_rules, Rule, BROKEN_BUILT_LINK},
+    registry::{known_rule, Rule, Selection},
     resolve::{collect_import_aliases, ImportAlias},
     routes::{build_route_indexes, RouteIndex},
 };
@@ -81,15 +81,27 @@ pub(crate) fn build_context<'a>(
     workspace: &'a Workspace,
     facts: &'a FactsStore,
     options: &CheckOptions,
+    selection: Selection,
 ) -> Result<AnalysisContext<'a>, Error> {
     let include_patterns = compile_patterns(&options.include)?;
     let exclude_patterns = compile_patterns(&options.exclude)?;
     let files = AnalysisFiles::new(workspace, facts, &include_patterns, &exclude_patterns);
-    let import_aliases = collect_import_aliases(workspace);
+    let Selection { rules, needs } = selection;
+    let import_aliases = if needs.contains(&FactKind::Props)
+        || needs.contains(&FactKind::References)
+        || needs.contains(&FactKind::Interactivity)
+    {
+        collect_import_aliases(workspace)
+    } else {
+        Vec::new()
+    };
     let overrides = compile_overrides(&options.overrides)?;
-    let route_indexes = build_route_indexes(workspace);
-    let rules = selected_rules(&options.rules)?;
-    let built_sites = if rules.iter().any(|rule| rule.id == BROKEN_BUILT_LINK) {
+    let route_indexes = if needs.contains(&FactKind::Routes) {
+        build_route_indexes(workspace)
+    } else {
+        Vec::new()
+    };
+    let built_sites = if needs.contains(&FactKind::BuiltSite) {
         workspace
             .apps
             .iter()
@@ -116,7 +128,7 @@ pub(crate) fn build_context<'a>(
         built_sites,
         components: ComponentIndex::default(),
     };
-    context.components = ComponentIndex::build(&context);
+    context.components = ComponentIndex::build(&context, &needs);
     Ok(context)
 }
 
