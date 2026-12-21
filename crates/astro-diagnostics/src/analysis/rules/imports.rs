@@ -10,7 +10,7 @@ pub(crate) fn unused_local_import(
 ) {
     for entry in context.analyzed_files() {
         for import in &entry.facts.imports {
-            if !context.is_local_import(&import.source) {
+            if !context.is_local_import(&entry.file.relative_path, &import.source) {
                 continue;
             }
 

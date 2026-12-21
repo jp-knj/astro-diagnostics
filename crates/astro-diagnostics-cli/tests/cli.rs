@@ -806,6 +806,87 @@ fn check_detects_unused_import_via_tsconfig_path_alias() {
 }
 
 #[test]
+fn unused_import_only_uses_aliases_visible_from_the_importing_app() {
+    let repo = AstroRepo::new("sibling-imports");
+    repo.file("docs/astro.config.mjs", "export default {};");
+    repo.file("shop/astro.config.mjs", "export default {};");
+    repo.file(
+        "docs/tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@ui/*":["./src/components/*"]}}}"#,
+    );
+    repo.file("docs/src/components/Card.astro", "<div />");
+    for app in ["docs", "shop"] {
+        repo.file(
+            &format!("{app}/src/pages/index.astro"),
+            "---\nimport Card from '@ui/Card';\n---\n<p>Hello</p>",
+        );
+    }
+
+    let json = check_json_for_rule(&repo, "unused-local-import");
+    let diagnostics = diagnostics_for_rule(&json, "unused-local-import");
+    assert_eq!(diagnostics.len(), 1, "{json:#?}");
+    assert_eq!(diagnostics[0]["path"], "docs/src/pages/index.astro");
+}
+
+#[test]
+fn unresolved_component_only_suppresses_prop_findings_in_its_own_app() {
+    let repo = AstroRepo::new("sibling-props");
+    for app in ["docs", "shop"] {
+        repo.file(&format!("{app}/astro.config.mjs"), "export default {};");
+        repo.file(
+            &format!("{app}/src/components/Card.astro"),
+            "---\ninterface Props {\n  title: string;\n}\n---\n<div />",
+        );
+        repo.file(
+            &format!("{app}/src/pages/index.astro"),
+            "---\nimport Card from '../components/Card.astro';\n---\n<Card />",
+        );
+    }
+    repo.file(
+        "shop/src/pages/other.astro",
+        "---\nimport Card from './missing/Card.astro';\n---\n<Card title='Hi' />",
+    );
+
+    let json = check_json_for_rule(&repo, "unused-component-prop");
+    let diagnostics = diagnostics_for_rule(&json, "unused-component-prop");
+    assert_eq!(diagnostics.len(), 1, "{json:#?}");
+    assert_eq!(diagnostics[0]["path"], "docs/src/components/Card.astro");
+}
+
+#[test]
+fn nested_app_prefers_its_own_alias_and_can_fall_back_to_the_root() {
+    let repo = AstroRepo::new("nested-aliases");
+    for prefix in ["", "docs/"] {
+        repo.file(&format!("{prefix}astro.config.mjs"), "export default {};");
+        repo.file(
+            &format!("{prefix}tsconfig.json"),
+            r#"{"compilerOptions":{"paths":{"@ui/*":["./src/components/*"]}}}"#,
+        );
+    }
+    let component = "---\ninterface Props {\n  title: string;\n}\n---\n<div />";
+    repo.file("src/components/Card.astro", component);
+    repo.file("src/components/Link.astro", component);
+    repo.file("docs/src/components/Card.astro", component);
+    repo.file(
+        "docs/src/pages/index.astro",
+        "---\nimport Card from '@ui/Card.astro';\nimport Link from '@ui/Link.astro';\n---\n<Card /><Link />",
+    );
+
+    let json = check_json_for_rule(&repo, "unused-component-prop");
+    let paths = diagnostics_for_rule(&json, "unused-component-prop")
+        .into_iter()
+        .map(|d| d["path"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        paths,
+        [
+            "docs/src/components/Card.astro",
+            "src/components/Link.astro"
+        ]
+    );
+}
+
+#[test]
 fn unused_component_prop_reports_props_no_caller_passes() {
     let repo = AstroRepo::new("unused-component-prop");
     repo.file("astro.config.mjs", "export default {};\n");
