@@ -13,16 +13,9 @@ use std::{
 };
 
 use crate::{
-    analysis::{AnalysisContext, Rule, RuleKind},
-    astro::tree,
-    repo::WorkspaceFileKind,
-    span::Span,
-    Diagnostic, Severity,
+    analysis::AnalysisContext, astro::tree, repo::WorkspaceFileKind, span::Span, Diagnostic,
+    Severity,
 };
-
-pub(crate) struct UnusedComponentPropRule;
-
-pub(crate) static UNUSED_COMPONENT_PROP_RULE: UnusedComponentPropRule = UnusedComponentPropRule;
 
 /// What every call site passed to one component file, aggregated across the app.
 #[derive(Default)]
@@ -33,61 +26,56 @@ struct PassedProps {
     bail: bool,
 }
 
-impl Rule for UnusedComponentPropRule {
-    fn kind(&self) -> RuleKind {
-        RuleKind::UnusedComponentProp
-    }
+pub(crate) fn unused_component_prop(
+    context: &AnalysisContext<'_>,
+    rule_id: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let Collected {
+        passed,
+        unresolved_basenames,
+    } = collect_passed_props(context);
 
-    fn run(&self, context: &AnalysisContext<'_>) -> Vec<Diagnostic> {
-        let Collected {
-            passed,
-            unresolved_basenames,
-        } = collect_passed_props(context);
-
-        let mut diagnostics = Vec::new();
-        // Reporting honors --include/--exclude; collection above did not.
-        for entry in context.analyzed_files() {
-            if entry.file.kind != WorkspaceFileKind::Astro {
-                continue;
-            }
-            let decls = &entry.facts.prop_declarations;
-            if decls.bail || decls.props.is_empty() {
-                continue;
-            }
-            // Sound-first: if a same-named component is imported through an
-            // unresolvable specifier (an alias/bare import we don't follow in
-            // v1), call sites may be hidden — skip to avoid false positives.
-            if file_stem(&entry.file.relative_path)
-                .is_some_and(|stem| unresolved_basenames.contains(stem))
-            {
-                continue;
-            }
-            let Some(usage) = passed.get(&entry.file.relative_path) else {
-                continue; // no enumerable call site → no evidence, skip
-            };
-            if usage.bail || usage.call_sites == 0 {
-                continue;
-            }
-
-            for prop in &decls.props {
-                if usage.names.contains(&prop.name) {
-                    continue;
-                }
-                diagnostics.push(entry.diagnostic(
-                    self.id(),
-                    Severity::Warning,
-                    prop.line,
-                    Span::empty(0),
-                    format!(
-                        "Prop `{}` is declared but never passed by any of its {} call site(s) (dead prop).",
-                        prop.name, usage.call_sites
-                    ),
-                    "Remove the unused prop from the component, or pass it where intended.",
-                ));
-            }
+    // Reporting honors --include/--exclude; collection above did not.
+    for entry in context.analyzed_files() {
+        if entry.file.kind != WorkspaceFileKind::Astro {
+            continue;
+        }
+        let decls = &entry.facts.prop_declarations;
+        if decls.bail || decls.props.is_empty() {
+            continue;
+        }
+        // Sound-first: if a same-named component is imported through an
+        // unresolvable specifier (an alias/bare import we don't follow in
+        // v1), call sites may be hidden — skip to avoid false positives.
+        if file_stem(&entry.file.relative_path)
+            .is_some_and(|stem| unresolved_basenames.contains(stem))
+        {
+            continue;
+        }
+        let Some(usage) = passed.get(&entry.file.relative_path) else {
+            continue; // no enumerable call site → no evidence, skip
+        };
+        if usage.bail || usage.call_sites == 0 {
+            continue;
         }
 
-        diagnostics
+        for prop in &decls.props {
+            if usage.names.contains(&prop.name) {
+                continue;
+            }
+            diagnostics.push(entry.diagnostic(
+                rule_id,
+                Severity::Warning,
+                prop.line,
+                Span::empty(0),
+                format!(
+                    "Prop `{}` is declared but never passed by any of its {} call site(s) (dead prop).",
+                    prop.name, usage.call_sites
+                ),
+                "Remove the unused prop from the component, or pass it where intended.",
+            ));
+        }
     }
 }
 
