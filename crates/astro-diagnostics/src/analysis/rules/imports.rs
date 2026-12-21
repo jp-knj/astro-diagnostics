@@ -1,44 +1,34 @@
 use crate::{
-    analysis::{contains_identifier_token, AnalysisContext, AnalyzedFile, Rule, RuleKind},
+    analysis::{contains_identifier_token, AnalysisContext, AnalyzedFile},
     Diagnostic, Severity,
 };
 
-pub(crate) struct UnusedLocalImportRule;
+pub(crate) fn unused_local_import(
+    context: &AnalysisContext<'_>,
+    rule_id: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for entry in context.analyzed_files() {
+        for import in &entry.facts.imports {
+            if !context.is_local_import(&entry.file.relative_path, &import.source) {
+                continue;
+            }
 
-pub(crate) static UNUSED_LOCAL_IMPORT_RULE: UnusedLocalImportRule = UnusedLocalImportRule;
-
-impl Rule for UnusedLocalImportRule {
-    fn kind(&self) -> RuleKind {
-        RuleKind::UnusedLocalImport
-    }
-
-    fn run(&self, context: &AnalysisContext<'_>) -> Vec<Diagnostic> {
-        let mut diagnostics = Vec::new();
-
-        for entry in context.analyzed_files() {
-            for import in &entry.facts.imports {
-                if !context.is_local_import(&entry.file.relative_path, &import.source) {
+            for local_name in &import.local_names {
+                if identifier_is_used(&entry, local_name) {
                     continue;
                 }
 
-                for local_name in &import.local_names {
-                    if identifier_is_used(&entry, local_name) {
-                        continue;
-                    }
-
-                    diagnostics.push(entry.diagnostic(
-                        self.id(),
-                        Severity::Warning,
-                        import.line,
-                        import.span,
-                        format!("Local import `{local_name}` is never used."),
-                        "Remove the unused import or use it in the template.",
-                    ));
-                }
+                diagnostics.push(entry.diagnostic(
+                    rule_id,
+                    Severity::Warning,
+                    import.line,
+                    import.span,
+                    format!("Local import `{local_name}` is never used."),
+                    "Remove the unused import or use it in the template.",
+                ));
             }
         }
-
-        diagnostics
     }
 }
 
