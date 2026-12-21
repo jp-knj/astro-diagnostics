@@ -9,7 +9,7 @@ pub(crate) fn island_without_client_directive(
 ) {
     for entry in context.analyzed_files() {
         for island in &entry.facts.islands {
-            if island.client_directive.is_some() {
+            if island.shadowed || island.client_directive.is_some() {
                 continue;
             }
 
