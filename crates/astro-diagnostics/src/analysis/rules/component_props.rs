@@ -28,14 +28,15 @@ pub(crate) fn unused_component_prop(
         else {
             continue;
         };
+        let file = context.facts.analysis.file(&entry.file.relative_path);
         for prop in &decls.props {
-            if usage.names.contains(&prop.name) {
+            if !usage.unused(&prop.name) {
                 continue;
             }
             diagnostics.push(entry.diagnostic(
                 rule_id,
                 Severity::Warning,
-                prop.line,
+                file.and_then(|f| f.line(prop.span.start)),
                 Span::empty(0),
                 format!(
                     "Prop `{}` is declared but never passed by any of its {} call site(s) (dead prop).",

@@ -17,3 +17,39 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+
+  proofs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: leanprover/lean-action@841eaf6e2f0625d0822542fb7d8c2ebde453927c # v1
+        with:
+          lake-package-directory: proofs
+          auto-config: false
+          build: true
+      - working-directory: proofs
+        run: |
+          lake env lean -DwarningAsError=true --run Main.lean > "$RUNNER_TEMP/decisions.txt"
+          diff -u ../crates/astro-diagnostics/src/facts/decisions.txt "$RUNNER_TEMP/decisions.txt"
+
+  astro-reference:
+    runs-on: ubuntu-latest
+    env:
+      ASTRO_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.22.3'
+      - working-directory: tests/astro-build
+        run: |
+          npm ci
+          npm run build
+          node reference.mjs > "$RUNNER_TEMP/astro-reference.json"
+      - run: cargo test --locked -p astro-diagnostics --test file_facts -- --ignored
+        env:
+          ASTRO_REFERENCE: ${{ runner.temp }}/astro-reference.json

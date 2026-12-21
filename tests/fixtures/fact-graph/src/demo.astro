@@ -1,0 +1,14 @@
+---
+import * as UI from "./ui";
+import * as cfg from "./config";
+import { theme } from "./ambiguous";
+import { circular } from "./loop";
+import { candidate } from "./candidate";
+import { candidate as explicit } from "./candidate.ts";
+import raw from "./ui.tsx?raw";
+import type { Hidden } from "./ui";
+---
+<UI.Toggle client:idle />
+<UI.Label />
+{items.map(UI => <UI.Toggle />)}
+<div title={cfg.name + "!"} data-a={theme} data-b={circular} data-c={candidate} data-d={explicit} data-e={raw} />

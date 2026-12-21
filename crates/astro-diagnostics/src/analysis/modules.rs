@@ -1,10 +1,10 @@
-//! Resolve imports once, then retain just the evidence consumed by rules.
-use super::{rules::component_interactivity, AnalysisContext};
-use crate::astro::tree::{AttributeOrSpread, Node};
-use oxc_allocator::Allocator;
-use oxc_ast::ast::Statement;
-use oxc_parser::Parser;
-use oxc_span::SourceType;
+//! Collect evidence by resolved declaration, including excluded callers.
+use super::AnalysisContext;
+use crate::{
+    astro::tree::{AttributeOrSpread, Node},
+    facts::{Presence, Resolution, UnknownReason, WorkspaceAnalysis},
+    Span,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -14,144 +14,184 @@ use std::{
 pub(super) struct ComponentIndex {
     passed: BTreeMap<PathBuf, PassedProps>,
     unknown: BTreeMap<PathBuf, BTreeSet<String>>,
-    interactive: BTreeMap<PathBuf, BTreeSet<String>>,
+    interactive: BTreeMap<PathBuf, BTreeSet<Span>>,
 }
 
 #[derive(Default)]
 pub(super) struct PassedProps {
-    pub names: BTreeSet<Box<str>>,
+    names: BTreeSet<String>,
     pub call_sites: usize,
-    uncertain: bool,
+    uncertain: Option<UnknownReason>,
 }
-
-struct Target {
-    path: PathBuf,
-    export: String,
+impl PassedProps {
+    pub(super) fn unused(&self, name: &str) -> bool {
+        Presence::known(self.names.contains(name))
+            .merge(self.uncertain.map_or(Presence::Absent, Presence::Unknown))
+            .report_unused(self.call_sites, true)
+    }
 }
 
 impl ComponentIndex {
     pub(super) fn build(context: &AnalysisContext<'_>) -> Self {
         let mut index = Self::default();
-        let props = context
-            .rules
-            .iter()
-            .any(|r| r.id == "unused-component-prop");
-        let islands = context
-            .rules
-            .iter()
-            .any(|r| r.id == "island-without-client-directive");
-        if !props && !islands {
+        if !context.rules.iter().any(|r| {
+            matches!(
+                r.id,
+                "unused-component-prop" | "island-without-client-directive"
+            )
+        }) {
             return index;
         }
-        let mut graph = ModuleGraph::default();
-        let mut activity = BTreeMap::new();
-        for entry in context.all_files() {
+        let ws = &context.facts.analysis;
+        for app in &context.workspace.apps {
+            for file in &app.files {
+                let path = &file.relative_path;
+                let Some(f) = ws.file(path) else { continue };
+                let complete = f.server_complete();
+                for import in &f.module.imports {
+                    if !context.is_local_import(path, &import.source) {
+                        continue;
+                    }
+                    for b in import
+                        .bindings
+                        .iter()
+                        .filter(|b| !b.type_only && b.exported != "*")
+                    {
+                        match ws.resolve(path, b.span) {
+                            Ok(target) if b.escapes || !complete => {
+                                let reason = if complete {
+                                    UnknownReason::Dynamic
+                                } else {
+                                    UnknownReason::Syntax
+                                };
+                                let usage = index
+                                    .passed
+                                    .entry(target.definition.path.clone())
+                                    .or_default();
+                                usage.uncertain = Some(reason);
+                            }
+                            Ok(_) => {}
+                            Err(_) => index.unresolved(
+                                &app.relative_root,
+                                &import.source,
+                                &b.name,
+                                &b.exported,
+                            ),
+                        }
+                    }
+                }
+                for el in &f.elements {
+                    if let Ok(target) = ws.resolve(path, el.name_span) {
+                        if !complete {
+                            index
+                                .passed
+                                .entry(target.definition.path.clone())
+                                .or_default()
+                                .uncertain = Some(UnknownReason::Syntax);
+                            continue;
+                        }
+                        index.record(
+                            ws,
+                            path,
+                            target,
+                            el.opening,
+                            el.properties().keys().cloned(),
+                            el.uncertainty,
+                        );
+                    }
+                }
+            }
+        }
+        for entry in context.all_files().filter(|e| !e.facts.tree.is_empty()) {
             let path = &entry.file.relative_path;
             let mut targets = BTreeMap::new();
             for import in &entry.facts.imports {
                 if !context.is_local_import(path, &import.source) {
                     continue;
                 }
-                let module = context.resolve_module(path, &import.source);
                 for local in &import.local_names {
-                    let exported = match &import.bindings {
-                        Some(bindings) => match bindings.get(local) {
-                            Some(name) => name.as_ref(),
-                            None => continue,
-                        },
-                        None => "default",
-                    };
-                    let Some(target) = module.as_ref().and_then(|file| {
-                        graph.resolve(context, file, exported, &mut BTreeSet::new())
-                    }) else {
-                        let unknown = index.unknown.entry(entry.app_root.to_owned()).or_default();
-                        if let Some(stem) = Path::new(import.source.as_ref())
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                        {
-                            unknown.insert(stem.to_owned());
-                        }
-                        unknown.insert(local.to_string());
-                        unknown.insert(exported.to_owned());
-                        continue;
-                    };
-                    if props
-                        && target.path.extension().is_some_and(|e| e == "astro")
-                        && target.export == "default"
-                    {
-                        if import.escapes.contains(local) {
-                            index
-                                .passed
-                                .entry(target.path.clone())
-                                .or_default()
-                                .uncertain = true;
-                        }
-                        targets.insert(local.as_ref(), target.path);
-                    } else if islands
-                        && component_interactivity::is_jsx_component_source(
-                            &target.path.to_string_lossy(),
-                        )
-                    {
-                        let exports = activity.entry(target.path.clone()).or_insert_with(|| {
-                            context
-                                .facts
-                                .source(&target.path)
-                                .map(|source| {
-                                    component_interactivity::interactive_exports(
-                                        source,
-                                        &target.path,
-                                    )
-                                })
-                                .unwrap_or_default()
-                        });
-                        if target.export == "*" {
-                            index
-                                .interactive
-                                .entry(path.clone())
-                                .or_default()
-                                .extend(exports.iter().map(|name| format!("{local}.{name}")));
-                        } else if exports.contains(&target.export) {
-                            index
-                                .interactive
-                                .entry(path.clone())
-                                .or_default()
-                                .insert(local.to_string());
-                        }
+                    if let Some(target) = ws.mdx_import(path, &import.source) {
+                        targets.insert(local.as_ref(), target);
+                    } else {
+                        index.unresolved(entry.app_root, &import.source, local, "default");
                     }
                 }
             }
-            if props {
-                targets.insert("Astro.self", path.clone());
-                index.record(&entry.facts.tree, &targets);
-            }
+            index.record_mdx(ws, path, &entry.facts.tree, &targets);
         }
         index
     }
 
-    fn record(&mut self, nodes: &[Node], targets: &BTreeMap<&str, PathBuf>) {
-        for node in nodes {
-            let Node::Element(el) = node else {
-                continue;
-            };
-            if let Some(file) = targets.get(el.name.as_ref()) {
-                let usage = self.passed.entry(file.clone()).or_default();
-                usage.call_sites += 1;
-                for attr in &el.attributes {
-                    match attr {
-                        AttributeOrSpread::Attribute(a) => {
-                            usage.names.insert(a.name.clone());
-                        }
-                        AttributeOrSpread::Shorthand(slot) => {
-                            usage.names.insert(slot.raw.trim().into());
-                        }
-                        AttributeOrSpread::Spread(_) => usage.uncertain = true,
-                    }
-                }
-            }
-            self.record(&el.children, targets);
+    fn unresolved(&mut self, app: &Path, source: &str, local: &str, exported: &str) {
+        let names = self.unknown.entry(app.into()).or_default();
+        if let Some(stem) = Path::new(source).file_stem().and_then(|s| s.to_str()) {
+            names.insert(stem.into());
         }
+        names.insert(local.to_owned());
+        names.insert(exported.to_owned());
     }
 
+    fn record(
+        &mut self,
+        ws: &WorkspaceAnalysis,
+        from: &Path,
+        target: &Resolution,
+        span: Span,
+        names: impl Iterator<Item = String>,
+        uncertain: Option<UnknownReason>,
+    ) {
+        let definition = &target.definition;
+        let Some(file) = ws.file(&definition.path) else {
+            return;
+        };
+        if file.astro.is_some() && definition.span == Span::empty(0) {
+            let usage = self.passed.entry(definition.path.clone()).or_default();
+            usage.call_sites += 1;
+            usage.names.extend(names);
+            usage.uncertain = usage.uncertain.or(uncertain);
+        } else if file
+            .component
+            .interactions
+            .iter()
+            .any(|i| i.declaration == definition.span)
+        {
+            self.interactive
+                .entry(from.into())
+                .or_default()
+                .insert(span);
+        }
+    }
+    fn record_mdx(
+        &mut self,
+        ws: &WorkspaceAnalysis,
+        from: &Path,
+        nodes: &[Node],
+        targets: &BTreeMap<&str, &Resolution>,
+    ) {
+        for node in nodes {
+            let Node::Element(el) = node else { continue };
+            if let Some(target) = targets.get(el.name.as_ref()) {
+                let mut names = vec![];
+                let mut uncertain = None;
+                for attr in &el.attributes {
+                    match attr {
+                        AttributeOrSpread::Attribute(a) => names.push(a.name.to_string()),
+                        AttributeOrSpread::Shorthand(s) => names.push(s.raw.trim().into()),
+                        AttributeOrSpread::Spread(_) => uncertain = Some(UnknownReason::Dynamic),
+                    }
+                }
+                self.record(
+                    ws,
+                    from,
+                    target,
+                    el.open_tag_span,
+                    names.into_iter(),
+                    uncertain,
+                );
+            }
+            self.record_mdx(ws, from, &el.children, targets);
+        }
+    }
     pub(super) fn passed_props(&self, app: &Path, path: &Path) -> Option<&PassedProps> {
         let stem = path.file_stem()?.to_str()?;
         if self
@@ -161,110 +201,11 @@ impl ComponentIndex {
         {
             return None;
         }
-        self.passed.get(path).filter(|usage| !usage.uncertain)
+        self.passed.get(path)
     }
-
-    pub(super) fn interactive(&self, from: &Path, name: &str) -> bool {
+    pub(super) fn interactive(&self, path: &Path, span: Span) -> bool {
         self.interactive
-            .get(from)
-            .is_some_and(|names| names.contains(name))
-    }
-}
-
-#[derive(Default)]
-struct ModuleGraph {
-    barrels: BTreeMap<PathBuf, Barrel>,
-}
-
-#[derive(Default)]
-struct Barrel {
-    named: BTreeMap<String, (String, String)>,
-    stars: Vec<String>,
-}
-
-impl ModuleGraph {
-    fn resolve(
-        &mut self,
-        context: &AnalysisContext<'_>,
-        path: &Path,
-        name: &str,
-        visiting: &mut BTreeSet<PathBuf>,
-    ) -> Option<Target> {
-        if !matches!(path.extension()?.to_str()?, "js" | "ts" | "mjs") {
-            return Some(Target {
-                path: path.to_owned(),
-                export: name.to_owned(),
-            });
-        }
-        if visiting.len() >= 64 || !visiting.insert(path.to_owned()) {
-            return None;
-        }
-        let barrel = self
-            .barrels
-            .entry(path.to_owned())
-            .or_insert_with(|| Barrel::read(&context.workspace.root.join(path)));
-        let edges = if let Some(edge) = barrel.named.get(name) {
-            vec![edge.clone()]
-        } else if name != "default" {
-            barrel
-                .stars
-                .iter()
-                .map(|src| (src.clone(), name.to_owned()))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mut resolved = None;
-        for (source, export) in edges {
-            if let Some(next) = context.resolve_module(path, &source) {
-                if let Some(target) = self.resolve(context, &next, &export, visiting) {
-                    if resolved.is_some() {
-                        resolved = None;
-                        break;
-                    }
-                    resolved = Some(target);
-                }
-            }
-        }
-        visiting.remove(path);
-        resolved
-    }
-}
-
-impl Barrel {
-    fn read(path: &Path) -> Self {
-        let mut result = Self::default();
-        let Ok(source) = std::fs::read_to_string(path) else {
-            return result;
-        };
-        let arena = Allocator::default();
-        let parsed = Parser::new(&arena, &source, SourceType::ts()).parse();
-        if !parsed.errors.is_empty() {
-            return result;
-        }
-        for stmt in &parsed.program.body {
-            match stmt {
-                Statement::ExportNamedDeclaration(decl) if !decl.export_kind.is_type() => {
-                    let Some(src) = &decl.source else {
-                        continue;
-                    };
-                    for spec in &decl.specifiers {
-                        if !spec.export_kind.is_type() {
-                            result.named.insert(
-                                spec.exported.name().to_string(),
-                                (src.value.to_string(), spec.local.name().to_string()),
-                            );
-                        }
-                    }
-                }
-                Statement::ExportAllDeclaration(decl)
-                    if !decl.export_kind.is_type() && decl.exported.is_none() =>
-                {
-                    result.stars.push(decl.source.value.to_string());
-                }
-                _ => {}
-            }
-        }
-        result
+            .get(path)
+            .is_some_and(|sites| sites.contains(&span))
     }
 }

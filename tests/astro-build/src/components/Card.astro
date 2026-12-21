@@ -1,0 +1,8 @@
+---
+interface Props {
+  title: string;
+  color?: string;
+}
+const { title: heading = "Example" } = Astro.props;
+---
+<article><h2>{heading}</h2><slot name="footer">fallback</slot></article>

@@ -1,6 +1,9 @@
 use std::num::NonZeroU32;
 
-use crate::{analysis::AnalysisContext, astro::ClientDirective, span::Span, Diagnostic, Severity};
+use crate::{
+    analysis::AnalysisContext, astro::ClientDirective, facts::Presence, span::Span, Diagnostic,
+    Severity,
+};
 
 pub(crate) fn island_without_client_directive(
     context: &AnalysisContext<'_>,
@@ -9,14 +12,10 @@ pub(crate) fn island_without_client_directive(
 ) {
     for entry in context.analyzed_files() {
         for island in &entry.facts.islands {
-            if island.client_directive.is_some() {
-                continue;
-            }
-
-            if !context
+            let interactive = context
                 .components
-                .interactive(&entry.file.relative_path, &island.component_name)
-            {
+                .interactive(&entry.file.relative_path, island.span);
+            if !Presence::known(island.client_directive.is_some()).report_missing(interactive) {
                 continue;
             }
 

@@ -20,8 +20,9 @@ use super::{
     warning::ParseWarning,
 };
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub(crate) struct FactsStore {
+    pub(crate) analysis: crate::WorkspaceAnalysis,
     by_path: BTreeMap<PathBuf, Facts>,
     sources: BTreeMap<PathBuf, Box<str>>,
 }
@@ -31,7 +32,7 @@ pub(crate) struct Facts {
     pub(crate) frontmatter: BTreeMap<Box<str>, Box<str>>,
     pub(crate) frontmatter_non_empty_lines: usize,
     pub(crate) imports: Vec<ImportFact>,
-    /// Absent for MDX or recovered syntax, where rules use the source scanner.
+    /// Absent for Markdown and MDX, where rules use the source scanner.
     pub(crate) unused_imports: Option<BTreeSet<Box<str>>>,
     pub(crate) headings: Vec<HeadingFact>,
     pub(crate) islands: Vec<IslandUse>,
@@ -45,78 +46,127 @@ pub(crate) struct Facts {
     pub(crate) suppressions: Vec<Suppression>,
 }
 
+pub(crate) fn collect_source_facts(workspace: &Workspace) -> crate::WorkspaceAnalysis {
+    collect(workspace, false).analysis
+}
+
 pub(crate) fn collect_facts(workspace: &Workspace) -> FactsStore {
+    collect(workspace, true)
+}
+
+fn collect(workspace: &Workspace, include_pages: bool) -> FactsStore {
     use rayon::prelude::*;
 
     let files = workspace
         .apps
         .iter()
-        .flat_map(|app| app.files.iter().map(move |file| (app, file)))
-        // Barrel modules are read on demand by the module graph.
-        .filter(|(_, file)| {
-            file.kind != WorkspaceFileKind::PublicAsset
-                && (file.kind != WorkspaceFileKind::Component
-                    || matches!(
-                        file.relative_path.extension().and_then(|e| e.to_str()),
-                        Some("jsx" | "tsx")
-                    ))
+        .flat_map(|app| app.files.iter().map(move |f| (app, f)))
+        .filter(|(_, file)| match file.kind {
+            WorkspaceFileKind::PublicAsset => false,
+            WorkspaceFileKind::Markdown | WorkspaceFileKind::Mdx => include_pages,
+            WorkspaceFileKind::Astro | WorkspaceFileKind::Component => true,
         })
         .collect::<Vec<_>>();
-
-    // Per-file extraction is independent (read + parse dominates wall clock);
-    // collecting into BTreeMaps afterwards keeps the store order-deterministic
-    // regardless of scheduling.
     let extracted = files
-        .into_par_iter()
-        .map(
-            |(app, file)| match super::read_source_file(&file.absolute_path) {
-                // Components aren't pages: keep the source in memory (island
-                // interactivity parses it) but produce no page facts.
-                Ok(source) if file.kind == WorkspaceFileKind::Component => {
-                    (file.relative_path.clone(), None, source.into_boxed_str())
-                }
+        .par_iter()
+        .map(|&(app, file)| {
+            let path = &file.relative_path;
+            let native = matches!(
+                file.kind,
+                WorkspaceFileKind::Astro | WorkspaceFileKind::Component
+            );
+            match super::read_source_file(&file.absolute_path) {
                 Ok(source) => {
-                    let facts = super::collect_file_facts(app, file, &source);
-                    (
-                        file.relative_path.clone(),
-                        Some(facts),
-                        source.into_boxed_str(),
-                    )
-                }
-                // An unreadable file (deleted mid-run, IO error, non-UTF-8) must
-                // not abort the whole check. An unreadable component reads as
-                // empty source, so island rules treat it as non-interactive; an
-                // unreadable page carries an `UnreadableSource` warning instead
-                // of facts.
-                Err(error) => {
-                    // Only the cause: the diagnostic already carries the path.
-                    let message = match &error {
-                        crate::Error::Io { message, .. } | crate::Error::Parse { message, .. } => {
-                            message.clone()
+                    let snapshot = native.then(|| {
+                        crate::facts::extract::file(path, &source)
+                            .expect("indexed source extension")
+                    });
+                    let page = match file.kind {
+                        WorkspaceFileKind::Markdown => {
+                            Some(super::parse_markdown_file(app, file, &source))
                         }
-                        other => other.to_string(),
+                        WorkspaceFileKind::Mdx => Some(super::parse_mdx_file(app, file, &source)),
+                        _ => None,
                     };
-                    let facts = (file.kind != WorkspaceFileKind::Component)
-                        .then(|| super::unreadable_file_facts(app, file, &message));
-                    (file.relative_path.clone(), facts, "".into())
+                    let source = if include_pages && file.kind != WorkspaceFileKind::Component {
+                        source.into_boxed_str()
+                    } else {
+                        Box::default()
+                    };
+                    (snapshot, page, source)
                 }
-            },
-        )
+                Err(error) => {
+                    let message = match error {
+                        crate::Error::Io { message, .. } | crate::Error::Parse { message, .. } => {
+                            message
+                        }
+                        e => e.to_string(),
+                    };
+                    let snapshot = native.then(|| {
+                        let mut f = crate::facts::extract::empty(path, "");
+                        f.lines.clear();
+                        f.issues.push(crate::facts::ParseIssue {
+                            span: crate::Span::empty(0),
+                            message: message.clone(),
+                        });
+                        f
+                    });
+                    let page = (include_pages && file.kind != WorkspaceFileKind::Component)
+                        .then(|| super::unreadable_file_facts(app, file, &message));
+                    (snapshot, page, "".into())
+                }
+            }
+        })
         .collect::<Vec<_>>();
-
-    let mut by_path = BTreeMap::new();
-    let mut sources = BTreeMap::new();
-    for (path, facts, source) in extracted {
-        if let Some(facts) = facts {
-            by_path.insert(path.clone(), facts);
+    let mut store = FactsStore::default();
+    let mut mdx = vec![];
+    for ((_, file), (snapshot, page, source)) in files.iter().zip(extracted) {
+        let path = &file.relative_path;
+        if let Some(snapshot) = snapshot {
+            store.analysis.files.insert(path.clone(), snapshot);
         }
-        sources.insert(path, source);
+        if let Some(page) = page {
+            mdx.extend(
+                page.imports
+                    .iter()
+                    .map(|i| (path.clone(), i.source.to_string())),
+            );
+            store.by_path.insert(path.clone(), page);
+        }
+        if include_pages && file.kind != WorkspaceFileKind::Component {
+            store.sources.insert(path.clone(), source);
+        }
     }
-
-    FactsStore { by_path, sources }
+    store.analysis.link(workspace, &mdx);
+    if !include_pages {
+        return store;
+    }
+    for (app, file) in files {
+        let path = &file.relative_path;
+        if file.kind == WorkspaceFileKind::Astro && !store.by_path.contains_key(path) {
+            let page = super::native::project(
+                app,
+                file,
+                &store.sources[path],
+                &store.analysis.files[path],
+            );
+            store.by_path.insert(path.clone(), page);
+        }
+    }
+    store
 }
 
 impl Facts {
+    pub(crate) fn title_known(&self) -> bool {
+        !self.is_unreadable()
+            && !self.parse_warnings.iter().any(|w| {
+                matches!(
+                    w,
+                    ParseWarning::UnterminatedFrontmatter
+                        | ParseWarning::InvalidFrontmatterEntry { .. }
+                )
+            })
+    }
     /// Whether these are placeholder facts for a file that could not be read.
     /// Rules that fire on the *absence* of facts (e.g. a missing frontmatter
     /// title) must skip such files: nothing was extracted, so absence proves

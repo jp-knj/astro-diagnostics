@@ -1,18 +1,10 @@
 //! Props that can be enumerated without evaluating code or resolving types.
+use crate::facts::extract::range;
+use crate::facts::Prop as PropDecl;
 use oxc_ast::ast::{
     BindingPattern, Declaration, Program, PropertyKey, Statement, TSSignature, TSType,
 };
 use oxc_span::GetSpan;
-use std::num::NonZeroU32;
-
-use super::offset::line_number;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PropDecl {
-    pub(crate) name: Box<str>,
-    /// 1-based line in the original source.
-    pub(crate) line: Option<NonZeroU32>,
-}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct PropDeclarations {
@@ -31,32 +23,35 @@ impl PropDeclarations {
     }
 }
 
-fn property(key: &PropertyKey<'_>, computed: bool, source: &str) -> Option<PropDecl> {
+fn property(key: &PropertyKey<'_>, computed: bool, optional: bool) -> Option<PropDecl> {
     if computed {
         return None;
     }
     Some(PropDecl {
         name: key.static_name()?.as_ref().into(),
-        line: line_number(source, key.span().start as usize),
+        span: range(key.span()),
+        optional,
+        binding: None,
+        default: None,
     })
 }
 
-fn members(items: &[TSSignature<'_>], source: &str) -> PropDeclarations {
+fn members(items: &[TSSignature<'_>]) -> PropDeclarations {
     let props = items
         .iter()
-        .map(|item| match item {
-            TSSignature::TSPropertySignature(p) => property(&p.key, p.computed, source),
-            TSSignature::TSMethodSignature(p) => property(&p.key, p.computed, source),
+        .filter_map(|item| match item {
+            TSSignature::TSPropertySignature(p) => property(&p.key, p.computed, p.optional),
+            TSSignature::TSMethodSignature(p) => property(&p.key, p.computed, p.optional),
             _ => None,
         })
-        .collect::<Option<Vec<_>>>();
-    props.map_or_else(PropDeclarations::bailed, |props| PropDeclarations {
+        .collect::<Vec<_>>();
+    PropDeclarations {
+        bail: props.len() != items.len(),
         props,
-        bail: false,
-    })
+    }
 }
 
-pub(super) fn from_program(program: &Program<'_>, source: &str) -> PropDeclarations {
+pub(crate) fn from_program(program: &Program<'_>) -> PropDeclarations {
     let mut declared = None;
     let mut inferred = PropDeclarations::default();
     for statement in &program.body {
@@ -66,10 +61,9 @@ pub(super) fn from_program(program: &Program<'_>, source: &str) -> PropDeclarati
         };
         match declaration {
             Some(Declaration::TSInterfaceDeclaration(def)) if def.id.name == "Props" => {
-                if !def.extends.is_empty() {
-                    return PropDeclarations::bailed();
-                }
-                if declared.replace(members(&def.body.body, source)).is_some() {
+                let mut own = members(&def.body.body);
+                own.bail |= !def.extends.is_empty();
+                if declared.replace(own).is_some() {
                     return PropDeclarations::bailed();
                 }
             }
@@ -77,7 +71,7 @@ pub(super) fn from_program(program: &Program<'_>, source: &str) -> PropDeclarati
                 let TSType::TSTypeLiteral(literal) = &def.type_annotation else {
                     return PropDeclarations::bailed();
                 };
-                declared = Some(members(&literal.members, source));
+                declared = Some(members(&literal.members));
             }
             Some(Declaration::VariableDeclaration(decl)) => {
                 for item in &decl.declarations {
@@ -89,15 +83,19 @@ pub(super) fn from_program(program: &Program<'_>, source: &str) -> PropDeclarati
                         continue;
                     }
                     let BindingPattern::ObjectPattern(obj) = &item.id else {
-                        return PropDeclarations::bailed();
+                        inferred.bail = true;
+                        continue;
                     };
-                    if obj.rest.is_some() {
-                        return PropDeclarations::bailed();
-                    }
+                    inferred.bail |= obj.rest.is_some();
                     for prop in &obj.properties {
-                        let Some(decl) = property(&prop.key, prop.computed, source) else {
-                            return PropDeclarations::bailed();
+                        let Some(mut decl) = property(&prop.key, prop.computed, false) else {
+                            inferred.bail = true;
+                            continue;
                         };
+                        decl.binding = prop.value.get_binding_identifier().map(|v| range(v.span));
+                        if let BindingPattern::AssignmentPattern(assign) = &prop.value {
+                            decl.default = Some(range(assign.right.span()));
+                        }
                         if !inferred.props.iter().any(|old| old.name == decl.name) {
                             inferred.props.push(decl);
                         }
@@ -107,7 +105,18 @@ pub(super) fn from_program(program: &Program<'_>, source: &str) -> PropDeclarati
             _ => {}
         }
     }
-    declared.unwrap_or(inferred)
+    if let Some(mut decls) = declared {
+        decls.bail |= inferred.bail;
+        for item in &mut decls.props {
+            if let Some(info) = inferred.props.iter().find(|p| p.name == item.name) {
+                item.binding = info.binding;
+                item.default = info.default;
+            }
+        }
+        decls
+    } else {
+        inferred
+    }
 }
 
 #[cfg(test)]
@@ -115,7 +124,7 @@ fn extract_prop_declarations(script: &str) -> PropDeclarations {
     let arena = oxc_allocator::Allocator::default();
     let parsed = oxc_parser::Parser::new(&arena, script, oxc_span::SourceType::ts()).parse();
     assert!(parsed.errors.is_empty());
-    from_program(&parsed.program, script)
+    from_program(&parsed.program)
 }
 
 #[cfg(test)]
@@ -145,7 +154,7 @@ mod tests {
         extract_prop_declarations(script)
             .props
             .into_iter()
-            .map(|p| p.name.to_string())
+            .map(|p| p.name)
             .collect()
     }
 

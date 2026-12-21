@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, num::NonZeroU32, path::Path};
 
-use crate::{analysis::AnalysisContext, span::Span, Diagnostic, Severity};
+use crate::{analysis::AnalysisContext, facts::Presence, span::Span, Diagnostic, Severity};
 
 pub(crate) fn frontmatter_missing_title(
     context: &AnalysisContext<'_>,
@@ -8,19 +8,13 @@ pub(crate) fn frontmatter_missing_title(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     for entry in context.content_markdown_files() {
-        // Nothing was extracted from an unreadable file, so a missing
-        // title proves nothing.
-        if entry.facts.is_unreadable() {
-            continue;
-        }
-
         let has_title = entry
             .facts
             .frontmatter
             .get("title")
             .is_some_and(|value| !value.trim().is_empty());
 
-        if has_title {
+        if !Presence::known(has_title).report_missing(entry.facts.title_known()) {
             continue;
         }
 
@@ -48,6 +42,9 @@ pub(crate) fn duplicate_frontmatter_title(
     let mut by_dir_title: BTreeMap<(&Path, &str), Vec<_>> = BTreeMap::new();
 
     for entry in context.content_markdown_files() {
+        if !entry.facts.title_known() {
+            continue;
+        }
         let Some(title) = entry.facts.frontmatter.get("title") else {
             continue;
         };

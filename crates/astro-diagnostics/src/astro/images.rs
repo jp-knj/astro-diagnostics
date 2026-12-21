@@ -3,7 +3,7 @@
 
 use std::{collections::BTreeSet, num::NonZeroU32};
 
-use crate::span::Span;
+use crate::{facts::Presence, span::Span};
 
 use super::{
     imports::ImportFact,
@@ -15,7 +15,7 @@ use super::{
 pub(crate) struct ImageTagFact {
     pub(crate) has_width: bool,
     pub(crate) has_height: bool,
-    pub(crate) alt: Option<Box<str>>,
+    pub(crate) nonempty_alt: Presence,
     pub(crate) line: Option<NonZeroU32>,
     pub(crate) span: Span,
 }
@@ -58,20 +58,7 @@ pub(super) fn extract_component_images(
     let locals = imports
         .iter()
         .filter(|import| import.source.as_ref() == "astro:assets")
-        .flat_map(|import| {
-            import
-                .local_names
-                .iter()
-                .filter(|local| {
-                    import.bindings.as_ref().is_none_or(|bindings| {
-                        matches!(
-                            bindings.get(*local).map(Box::as_ref),
-                            Some("Image" | "Picture")
-                        )
-                    })
-                })
-                .map(Box::as_ref)
-        })
+        .flat_map(|import| import.local_names.iter().map(Box::as_ref))
         .collect::<BTreeSet<_>>();
     if locals.is_empty() {
         return Vec::new();
@@ -145,44 +132,6 @@ fn mark_image_attribute(fact: &mut ComponentImageFact, name: &str, value: Option
     }
 }
 
-pub(super) fn native_images(nodes: &[Node], source: &str) -> Vec<ImageTagFact> {
-    nodes
-        .iter()
-        .filter_map(|node| {
-            let Node::Element(el) = node else {
-                return None;
-            };
-            if el.name.as_ref() != "img" {
-                return None;
-            }
-            let attrs = component_image_fact(el, source);
-            if attrs.has_spread {
-                return None;
-            }
-            let alt = el.attributes.iter().find_map(|attr| match attr {
-                AttributeOrSpread::Attribute(attr) if attr.name.as_ref() == "alt" => {
-                    Some(match &attr.value {
-                        AttrValue::StringLit { content, .. } => content.clone(),
-                        AttrValue::None => "".into(),
-                        AttrValue::Expression(slot) => slot.raw.clone(),
-                    })
-                }
-                AttributeOrSpread::Shorthand(slot) if slot.raw.as_ref() == "alt" => {
-                    Some(slot.raw.clone())
-                }
-                _ => None,
-            });
-            Some(ImageTagFact {
-                has_width: attrs.has_width,
-                has_height: attrs.has_height,
-                alt,
-                line: attrs.line,
-                span: attrs.span,
-            })
-        })
-        .collect()
-}
-
 pub(super) fn extract_image_tags(body: &str, body_offset: usize) -> Vec<ImageTagFact> {
     let bytes = body.as_bytes();
     let mut images = Vec::new();
@@ -204,7 +153,9 @@ pub(super) fn extract_image_tags(body: &str, body_offset: usize) -> Vec<ImageTag
         images.push(ImageTagFact {
             has_width: tag_has_attribute(contents, "width"),
             has_height: tag_has_attribute(contents, "height"),
-            alt: tag_attribute_value(contents, "alt").map(Into::into),
+            nonempty_alt: Presence::known(
+                tag_attribute_value(contents, "alt").is_some_and(|alt| !alt.trim().is_empty()),
+            ),
             line: line_number(body, tag_start),
             span: Span::new(body_offset + tag_start, body_offset + tag_end),
         });
@@ -394,8 +345,6 @@ mod tests {
 
     fn astro_assets_import(locals: &[&str]) -> Vec<ImportFact> {
         vec![ImportFact {
-            escapes: BTreeSet::new(),
-            bindings: None,
             source: "astro:assets".into(),
             local_names: locals.iter().map(|name| Box::from(*name)).collect(),
             line: None,
@@ -445,8 +394,8 @@ mod tests {
         let source = "<img src=\"x\" alt=\"Hero\" /><img src=\"y\" alt=\"\" /><img src=\"z\" />";
         let images = extract_image_tags(source, 0);
 
-        assert_eq!(images[0].alt.as_deref(), Some("Hero"));
-        assert_eq!(images[1].alt.as_deref(), Some(""));
-        assert_eq!(images[2].alt, None);
+        assert_eq!(images[0].nonempty_alt, Presence::Present);
+        assert_eq!(images[1].nonempty_alt, Presence::Absent);
+        assert_eq!(images[2].nonempty_alt, Presence::Absent);
     }
 }

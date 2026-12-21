@@ -1,5 +1,6 @@
 use crate::{
     analysis::{contains_identifier_token, AnalysisContext, AnalyzedFile},
+    facts::{FileFacts, Presence},
     Diagnostic, Severity,
 };
 
@@ -9,13 +10,19 @@ pub(crate) fn unused_local_import(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     for entry in context.analyzed_files() {
+        let complete = context
+            .facts
+            .analysis
+            .file(&entry.file.relative_path)
+            .is_none_or(FileFacts::server_complete);
         for import in &entry.facts.imports {
             if !context.is_local_import(&entry.file.relative_path, &import.source) {
                 continue;
             }
 
             for local_name in &import.local_names {
-                if identifier_is_used(&entry, local_name) {
+                if !Presence::known(identifier_is_used(&entry, local_name)).report_missing(complete)
+                {
                     continue;
                 }
 

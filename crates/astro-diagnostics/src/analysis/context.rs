@@ -22,7 +22,6 @@ use super::{
     modules::ComponentIndex,
     paths::{is_content_markdown_file, posix_path},
     registry::{known_rule, selected_rules, Rule, BROKEN_BUILT_LINK},
-    resolve::{collect_import_aliases, ImportAlias},
     routes::{build_route_indexes, RouteIndex},
 };
 
@@ -33,10 +32,6 @@ pub(crate) struct AnalysisContext<'a> {
     include_patterns: Vec<Pattern>,
     exclude_patterns: Vec<Pattern>,
     files: AnalysisFiles<'a>,
-    /// tsconfig `compilerOptions.paths` aliases (`@/*` → `./src/*`), used both
-    /// to tell local component imports from npm packages and to resolve
-    /// alias-imported components to workspace files.
-    pub(super) import_aliases: Vec<ImportAlias>,
     thresholds: Thresholds,
     /// Compiled `[[overrides]]`: path-scoped rule suppression.
     overrides: Vec<CompiledOverride>,
@@ -85,7 +80,6 @@ pub(crate) fn build_context<'a>(
     let include_patterns = compile_patterns(&options.include)?;
     let exclude_patterns = compile_patterns(&options.exclude)?;
     let files = AnalysisFiles::new(workspace, facts, &include_patterns, &exclude_patterns);
-    let import_aliases = collect_import_aliases(workspace);
     let overrides = compile_overrides(&options.overrides)?;
     let route_indexes = build_route_indexes(workspace);
     let rules = selected_rules(&options.rules)?;
@@ -109,7 +103,6 @@ pub(crate) fn build_context<'a>(
         include_patterns,
         exclude_patterns,
         files,
-        import_aliases,
         thresholds: options.thresholds,
         overrides,
         route_indexes,

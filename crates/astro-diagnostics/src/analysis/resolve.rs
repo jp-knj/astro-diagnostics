@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::{astro::LinkTarget, repo::Workspace};
+use crate::{astro::LinkTarget, facts::UnknownReason, repo::Workspace};
 
 use super::{
     context::AnalysisContext,
@@ -15,7 +15,7 @@ use super::{
 
 /// One tsconfig path alias, scoped to the app whose tsconfig declared it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ImportAlias {
+pub(crate) struct ImportAlias {
     /// App root relative to the workspace (`.` for a root app).
     app_relative_root: PathBuf,
     pattern: String,
@@ -40,6 +40,8 @@ impl AnalysisContext<'_> {
     pub(crate) fn is_local_import(&self, from_file: &Path, source: &str) -> bool {
         is_relative_import_source(source)
             || self
+                .facts
+                .analysis
                 .import_aliases
                 .iter()
                 .any(|alias| alias.suffix(from_file, source).is_some())
@@ -103,43 +105,73 @@ impl AnalysisContext<'_> {
             self.find_existing_candidate(&joined)
         })
     }
+}
 
+pub(crate) struct ModuleResolver<'a> {
+    pub(crate) workspace: &'a Workspace,
+    pub(crate) import_aliases: &'a [ImportAlias],
+    pub(crate) paths: std::collections::BTreeSet<&'a Path>,
+}
+
+impl ModuleResolver<'_> {
     /// Resolve only to indexed source files. Never probe arbitrary import paths.
-    pub(super) fn resolve_module(&self, from: &Path, specifier: &str) -> Option<PathBuf> {
-        let source = specifier.split('?').next()?;
-        if source.starts_with("./") || source.starts_with("../") {
-            let joined = self.workspace.root.join(from.parent()?).join(source);
-            return self.module_candidate(&joined);
+    pub(crate) fn resolve_module(
+        &self,
+        from: &Path,
+        specifier: &str,
+    ) -> Result<PathBuf, UnknownReason> {
+        // A Vite query may completely change a module's exports (e.g. ?raw).
+        if specifier.contains('?') {
+            return Err(UnknownReason::Unresolved);
         }
-        self.import_aliases.iter().find_map(|alias| {
-            let capture = alias.suffix(from, source)?;
-            alias.targets.iter().find_map(|target| {
-                let path = PathBuf::from(target.to_str()?.replacen('*', capture, 1));
-                self.module_candidate(&path)
-            })
-        })
+        if specifier.starts_with("./") || specifier.starts_with("../") {
+            let parent = from.parent().ok_or(UnknownReason::Unresolved)?;
+            return self.module_candidate(&self.workspace.root.join(parent).join(specifier));
+        }
+        for alias in self.import_aliases {
+            let Some(capture) = alias.suffix(from, specifier) else {
+                continue;
+            };
+            for target in &alias.targets {
+                let Some(pattern) = target.to_str() else {
+                    continue;
+                };
+                let path = PathBuf::from(pattern.replacen('*', capture, 1));
+                match self.module_candidate(&path) {
+                    Err(UnknownReason::Unresolved) => {}
+                    result => return result,
+                }
+            }
+        }
+        Err(UnknownReason::Unresolved)
     }
 
-    fn module_candidate(&self, path: &Path) -> Option<PathBuf> {
+    fn module_candidate(&self, path: &Path) -> Result<PathBuf, UnknownReason> {
         const EXTENSIONS: [&str; 6] = ["astro", "tsx", "jsx", "ts", "js", "mjs"];
         let mut clean = PathBuf::new();
         for part in path.components() {
             if part == std::path::Component::ParentDir {
                 if !clean.pop() {
-                    return None;
+                    return Err(UnknownReason::Unresolved);
                 }
             } else {
                 clean.push(part);
             }
         }
         let path = clean;
-        let relative = path.strip_prefix(&self.workspace.root).ok()?;
+        let relative = path
+            .strip_prefix(&self.workspace.root)
+            .map_err(|_| UnknownReason::Unresolved)?;
         if relative
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| EXTENSIONS.contains(&e))
         {
-            return self.file_exists(relative).then(|| relative.to_owned());
+            return self
+                .paths
+                .contains(relative)
+                .then(|| relative.to_owned())
+                .ok_or(UnknownReason::Unresolved);
         }
         for base in [relative.to_owned(), relative.join("index")] {
             let mut candidates = EXTENSIONS.iter().filter_map(|ext| {
@@ -147,13 +179,15 @@ impl AnalysisContext<'_> {
                 candidate.push(".");
                 candidate.push(ext);
                 let path = PathBuf::from(candidate);
-                self.file_exists(&path).then_some(path)
+                self.paths.contains(path.as_path()).then_some(path)
             });
             if let Some(first) = candidates.next() {
-                return candidates.next().is_none().then_some(first);
+                return crate::facts::presence::unique_target(1 + candidates.count())
+                    .then_some(first)
+                    .ok_or(UnknownReason::Ambiguous);
             }
         }
-        None
+        Err(UnknownReason::Unresolved)
     }
 }
 
@@ -163,7 +197,7 @@ fn is_relative_import_source(source: &str) -> bool {
 
 /// Resolve JSONC, baseUrl and inherited paths once per app. Keep locally
 /// declared paths useful even when an npm base config is unavailable.
-pub(super) fn collect_import_aliases(workspace: &Workspace) -> Vec<ImportAlias> {
+pub(crate) fn collect_import_aliases(workspace: &Workspace) -> Vec<ImportAlias> {
     let resolver = oxc_resolver::Resolver::default();
     let mut aliases = Vec::new();
     for app in &workspace.apps {

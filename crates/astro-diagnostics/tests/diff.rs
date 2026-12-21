@@ -32,12 +32,6 @@ fn diff_compares_workspace_reports() {
             (
                 DiagnosticChangeKind::New,
                 format!(
-                    "frontmatter-missing-title::src/content/docs/broken-frontmatter.mdx::{EMPTY_SPAN_HASH}"
-                ),
-            ),
-            (
-                DiagnosticChangeKind::New,
-                format!(
                     "heading-level-skipped::src/content/docs/getting-started.mdx::{EMPTY_SPAN_HASH}"
                 ),
             ),

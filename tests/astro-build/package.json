@@ -1,0 +1,7 @@
+{
+  "name": "astro-diagnostics-reference",
+  "private": true,
+  "type": "module",
+  "scripts": { "build": "astro build" },
+  "devDependencies": { "astro": "7", "parse5": "8" }
+}

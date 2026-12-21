@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 use std::{error::Error as StdError, fmt, num::NonZeroU32, path::PathBuf, str::FromStr};
 
 use serde::{Deserialize, Serialize};
@@ -7,7 +9,9 @@ pub(crate) mod astro;
 pub(crate) mod built_site;
 pub mod config;
 pub(crate) mod diff;
+pub mod facts;
 pub mod fingerprint;
+pub use facts::{analyze_file, analyze_workspace, FileFacts, WorkspaceAnalysis};
 pub(crate) mod pipeline;
 pub(crate) mod repo;
 pub(crate) mod report;
