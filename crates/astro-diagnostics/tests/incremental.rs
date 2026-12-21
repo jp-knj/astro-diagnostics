@@ -2,7 +2,7 @@ use astro_diagnostics::{
     analyze_workspace, check, diff, diff_reports,
     facts::{Presence, StaticValue, UnknownReason},
     render_diff_json, render_json, CheckOptions, CheckReport, CheckRequest, DiffRequest,
-    WorkspaceSession, WorkspaceUpdate,
+    RuleFilter, WorkspaceSession, WorkspaceUpdate,
 };
 use std::{
     fs,
@@ -51,6 +51,21 @@ impl App {
             options: CheckOptions::default(),
         })
         .unwrap()
+    }
+
+    fn verify_rules(&self, session: &WorkspaceSession, options: &CheckOptions) -> Vec<String> {
+        let fresh = check(&CheckRequest {
+            root: self.0.clone(),
+            options: options.clone(),
+        })
+        .unwrap();
+        let current = session.check(options).unwrap();
+        assert_eq!(render_json(&current), render_json(&fresh));
+        current
+            .diagnostics
+            .into_iter()
+            .map(|d| d.rule.as_str().to_owned())
+            .collect()
     }
 
     fn verify(&self, session: &WorkspaceSession) {
@@ -275,6 +290,189 @@ fn follows_mdx_imports_across_added_files_and_retargeted_reexports() {
     session.update(["src/view.mdx"]).unwrap();
     assert!(unused(&session));
     app_verify_diff(&base, &head, &session);
+}
+
+#[test]
+fn rechecks_excluded_anchor_targets_and_mdx_import_uses_across_filters() {
+    let app = App::new();
+    app.write("src/guide.md", "# Details");
+    let view = "import Card from './Card.astro';\n\n[link](./guide.md#details)";
+    app.write("src/view.mdx", view);
+    let mut session = WorkspaceSession::open(&app.0).unwrap();
+    let mut options = CheckOptions {
+        include: vec!["src/view.mdx".into()],
+        rules: RuleFilter::Only(vec![
+            "unused-local-import".into(),
+            "broken-link-fragment".into(),
+        ]),
+        ..CheckOptions::default()
+    };
+    assert_eq!(
+        app.verify_rules(&session, &options),
+        ["unused-local-import"]
+    );
+    app.write("src/guide.md", "# Summary");
+    session.update(["src/guide.md"]).unwrap();
+    assert_eq!(
+        app.verify_rules(&session, &options),
+        ["unused-local-import", "broken-link-fragment"]
+    );
+    app.write("src/view.mdx", &format!("{view}\n\n<Card />"));
+    session.update(["src/view.mdx"]).unwrap();
+    assert_eq!(
+        app.verify_rules(&session, &options),
+        ["broken-link-fragment"]
+    );
+    options.exclude.push("src/view.mdx".into());
+    assert!(app.verify_rules(&session, &options).is_empty());
+    options.exclude.clear();
+    app.write("src/guide.md", "<div id='details'></div>");
+    session.refresh().unwrap();
+    assert!(app.verify_rules(&session, &options).is_empty());
+    app.verify(&session);
+}
+
+#[test]
+fn cached_identifier_uses_follow_tsconfig_alias_changes() {
+    let app = App::new();
+    app.write(
+        "src/view.mdx",
+        "import Card from './Card.astro';\nimport Badge from 'ui';\n\n<Card />",
+    );
+    let mut session = WorkspaceSession::open(&app.0).unwrap();
+    let options = CheckOptions {
+        include: vec!["src/view.mdx".into()],
+        rules: RuleFilter::Only(vec!["unused-local-import".into()]),
+        ..CheckOptions::default()
+    };
+    assert!(app.verify_rules(&session, &options).is_empty());
+    app.write(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"ui":["./src/Card.astro"]}}}"#,
+    );
+    assert!(session.update(["tsconfig.json"]).unwrap().parsed.is_empty());
+    assert_eq!(
+        app.verify_rules(&session, &options),
+        ["unused-local-import"]
+    );
+    app.write("tsconfig.json", "{}");
+    session.refresh().unwrap();
+    assert!(app.verify_rules(&session, &options).is_empty());
+}
+
+#[test]
+fn nested_apps_check_absolute_links_only_against_their_own_complete_routes() {
+    let app = App::new();
+    fs::create_dir_all(app.0.join("src/pages")).unwrap();
+    fs::create_dir_all(app.0.join("nested/src/pages")).unwrap();
+    app.write("src/pages/index.md", "[root](/missing)");
+    app.write(
+        "nested/astro.config.mjs",
+        "export default {base: '/nested'};",
+    );
+    app.write("nested/src/pages/index.md", "[nested](/missing)");
+    let mut session = WorkspaceSession::open(&app.0).unwrap();
+    let options = CheckOptions {
+        rules: RuleFilter::Only(vec!["broken-absolute-link".into()]),
+        ..CheckOptions::default()
+    };
+    assert_eq!(
+        app.verify_rules(&session, &options),
+        ["broken-absolute-link"]
+    );
+    app.write("nested/astro.config.mjs", "export default {};");
+    session.refresh().unwrap();
+    assert_eq!(app.verify_rules(&session, &options).len(), 2);
+    fs::create_dir_all(app.0.join("nested/src/content")).unwrap();
+    app.write("nested/src/content/note.md", "# Note");
+    session.refresh().unwrap();
+    let report = session.check(&options).unwrap();
+    assert_eq!(report.diagnostics.len(), 1);
+    assert_eq!(
+        report.diagnostics[0].path.as_deref(),
+        Some(Path::new("src/pages/index.md"))
+    );
+}
+
+#[test]
+fn component_index_tracks_excluded_callers_and_interactive_exports() {
+    let app = App::new();
+    let button = "export default function Button() { return <button>OK</button>; }";
+    app.write("src/Button.tsx", button);
+    let caller =
+        "import Card from './Card.astro';\nimport Button from './Button';\n\n<Card />\n<Button />";
+    app.write("src/view.mdx", caller);
+    let mut session = WorkspaceSession::open(&app.0).unwrap();
+    let mut options = CheckOptions {
+        include: vec!["src/Card.astro".into()],
+        rules: RuleFilter::Only(vec![
+            "unused-component-prop".into(),
+            "island-without-client-directive".into(),
+        ]),
+        ..CheckOptions::default()
+    };
+    assert_eq!(
+        app.verify_rules(&session, &options),
+        ["unused-component-prop"]
+    );
+    app.write(
+        "src/view.mdx",
+        &caller.replace("<Card />", "<Card title='Used' />"),
+    );
+    session.update(["src/view.mdx"]).unwrap();
+    assert!(app.verify_rules(&session, &options).is_empty());
+    options.include.clear();
+    app.write(
+        "src/Button.tsx",
+        &button.replace("<button>", "<button onClick={() => show()}>"),
+    );
+    session.update(["src/Button.tsx"]).unwrap();
+    assert_eq!(
+        app.verify_rules(&session, &options),
+        ["island-without-client-directive"]
+    );
+    app.write("src/view.mdx", &format!("\n{caller}"));
+    session.update(["src/view.mdx"]).unwrap();
+    assert_eq!(
+        app.verify_rules(&session, &options),
+        ["unused-component-prop", "island-without-client-directive"]
+    );
+    app.write("src/Button.tsx", button);
+    session.update(["src/Button.tsx"]).unwrap();
+    assert_eq!(
+        app.verify_rules(&session, &options),
+        ["unused-component-prop"]
+    );
+}
+
+#[test]
+fn rechecks_astro_calls_and_values_passed_through_an_imported_spread() {
+    let app = App::new();
+    let mut session = WorkspaceSession::open(&app.0).unwrap();
+    let options = CheckOptions {
+        rules: RuleFilter::Only(vec!["unused-component-prop".into()]),
+        ..CheckOptions::default()
+    };
+    assert_eq!(
+        app.verify_rules(&session, &options),
+        ["unused-component-prop"]
+    );
+    let page = "---\nimport {Card,attrs} from './ui';\n---\n<Card {...attrs}/>";
+    app.write(
+        "src/page.astro",
+        &page.replace("{...attrs}", "title='Used'"),
+    );
+    session.update(["src/page.astro"]).unwrap();
+    assert!(app.verify_rules(&session, &options).is_empty());
+    app.write("src/page.astro", page);
+    session.update(["src/page.astro"]).unwrap();
+    assert_eq!(
+        app.verify_rules(&session, &options),
+        ["unused-component-prop"]
+    );
+    app.write("src/data.ts", "export const attrs = {title: 'Used'};");
+    session.update(["src/data.ts"]).unwrap();
+    assert!(app.verify_rules(&session, &options).is_empty());
 }
 
 #[test]

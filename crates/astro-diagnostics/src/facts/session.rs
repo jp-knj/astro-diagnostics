@@ -1,7 +1,10 @@
 //! Incremental analysis for callers that keep a workspace open across edits.
 use super::{evaluate, FileFacts, WorkspaceAnalysis};
 use crate::{
-    analysis::resolve::{collect_import_aliases, ModuleResolver},
+    analysis::{
+        resolve::{collect_import_aliases, ModuleResolver},
+        ComponentIndex,
+    },
     astro::{
         self,
         facts::{collect_session, extract_file},
@@ -56,7 +59,7 @@ impl WorkspaceSession {
         &self.store.analysis
     }
 
-    /// Rebuild global indexes and run the requested rules on current source facts.
+    /// Run the requested rules on current facts, reusing valid indexes.
     pub fn check(&self, options: &CheckOptions) -> Result<CheckReport, Error> {
         check_facts(&self.workspace, &self.store, options)
     }
@@ -177,6 +180,17 @@ impl WorkspaceSession {
             })
             .collect();
 
+        if !relink && changed.is_empty() {
+            return WorkspaceUpdate::default();
+        }
+        if relink {
+            self.store.components.take();
+        }
+        let previous = self
+            .store
+            .components
+            .get()
+            .map(|_| self.component_usage(changed.iter().map(|(path, _)| path)));
         let mut update = WorkspaceUpdate::default();
         let mut modules = Vec::new();
         let mut mdx = Vec::new();
@@ -204,16 +218,25 @@ impl WorkspaceSession {
             update.parsed.push(path);
         }
         update.parsed.sort_unstable();
-        if modules.is_empty() && !relink {
+        let ids = if modules.is_empty() && !relink {
             if !mdx.is_empty() {
                 self.store
                     .analysis
                     .relink(&self.workspace, &mdx, std::iter::empty());
             }
-            return update;
+            BTreeSet::new()
+        } else {
+            self.recompute(modules, relink, mdx)
+        };
+        // With stable bindings and no additional affected modules, the
+        // edited files are the only possible changes to component usage.
+        if let Some(before) = previous {
+            if self.store.components.get().is_some()
+                && before != self.component_usage(update.parsed.iter())
+            {
+                self.store.components.take();
+            }
         }
-
-        let ids = self.recompute(modules, relink, mdx);
         for id in ids {
             let facts = &self.store.analysis.files[id];
             let path = &facts.path;
@@ -229,6 +252,17 @@ impl WorkspaceSession {
         update
     }
 
+    fn component_usage<'a>(&self, paths: impl Iterator<Item = &'a PathBuf>) -> ComponentIndex {
+        ComponentIndex::collect(
+            &self.store,
+            paths.map(|path| {
+                let (a, i) = self.positions[path];
+                let app = &self.workspace.apps[a];
+                (app.relative_root.as_path(), &app.files[i])
+            }),
+        )
+    }
+
     fn recompute(
         &mut self,
         modules: Vec<FileFacts>,
@@ -240,6 +274,7 @@ impl WorkspaceSession {
         let mut dirty = BTreeSet::new();
         let mut relink = BTreeSet::new();
         let mut reevaluate = BTreeSet::new();
+        let edited = modules.len();
         for mut file in modules {
             let id = ws.by_path[&file.path];
             let old = &ws.files[id];
@@ -247,6 +282,9 @@ impl WorkspaceSession {
                 self.importers = None;
             }
             if !all {
+                if old.component.interactions != file.component.interactions {
+                    self.store.components.take();
+                }
                 if bindings_changed(old, &file) {
                     relink.insert(id);
                 } else if file.module.exports.iter().any(|e| !e.type_only) {
@@ -266,6 +304,7 @@ impl WorkspaceSession {
             );
             dirty.extend(0..ws.files.len());
         } else if !relink.is_empty() {
+            self.store.components.take();
             let importers = self
                 .importers
                 .get_or_insert_with(|| dependents(&self.workspace, ws, &self.store.by_path));
@@ -292,6 +331,9 @@ impl WorkspaceSession {
                 .get_or_insert_with(|| dependents(&self.workspace, ws, &self.store.by_path));
             expand(&mut reevaluate, importers);
             dirty.extend(reevaluate);
+        }
+        if dirty.len() > edited {
+            self.store.components.take();
         }
         let mut mask = vec![false; ws.files.len()];
         for &id in &dirty {

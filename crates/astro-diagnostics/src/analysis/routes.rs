@@ -1,25 +1,17 @@
 //! Statically-known route enumeration and absolute-link verification.
 
 use std::{
-    collections::BTreeSet,
-    path::{Path, PathBuf},
+    collections::{BTreeSet, HashMap},
+    path::Path,
 };
 
 use crate::repo::{App, Workspace, WorkspaceFileKind};
 
-use super::{
-    context::AnalysisContext,
-    paths::{
-        contains_identifier_token, file_is_in_app, points_to_asset, posix_path, sanitize_link_path,
-    },
-};
+use super::paths::{contains_identifier_token, points_to_asset, posix_path, sanitize_link_path};
 
-/// Statically enumerable routes of one app. `complete` is the sound-first
-/// gate: absolute links are only verified when every route the site can serve
-/// is visible to static analysis.
+/// Only apps whose entire route set is visible to static analysis get an index.
 #[derive(Debug)]
 pub(super) struct RouteIndex {
-    complete: bool,
     /// Extension-stripped page routes (`/guides/setup`) plus `public/` files
     /// verbatim (`/robots.txt`). No trailing slashes except the root `/`.
     static_routes: BTreeSet<String>,
@@ -28,18 +20,17 @@ pub(super) struct RouteIndex {
     dynamic_prefixes: Vec<String>,
 }
 
-pub(super) fn build_route_indexes(workspace: &Workspace) -> Vec<(PathBuf, RouteIndex)> {
+pub(super) fn build_route_indexes(workspace: &Workspace) -> HashMap<&Path, RouteIndex> {
     workspace
         .apps
         .iter()
-        .map(|app| (app.relative_root.clone(), build_route_index(app)))
+        .filter_map(|app| Some((app.relative_root.as_path(), build_route_index(app)?)))
         .collect()
 }
 
-fn build_route_index(app: &App) -> RouteIndex {
+fn build_route_index(app: &App) -> Option<RouteIndex> {
     let mut static_routes = BTreeSet::new();
     let mut dynamic_prefixes = Vec::new();
-    let mut has_content_collections = false;
 
     for file in &app.files {
         let app_relative = if app.relative_root == Path::new(".") {
@@ -58,7 +49,7 @@ fn build_route_index(app: &App) -> RouteIndex {
             }
             WorkspaceFileKind::Astro | WorkspaceFileKind::Markdown | WorkspaceFileKind::Mdx => {
                 if app_relative.starts_with("src/content") {
-                    has_content_collections = true;
+                    return None;
                 }
                 let Ok(page_path) = app_relative.strip_prefix("src/pages") else {
                     continue;
@@ -74,11 +65,10 @@ fn build_route_index(app: &App) -> RouteIndex {
         }
     }
 
-    RouteIndex {
-        complete: !has_content_collections && config_permits_route_enumeration(&app.root),
+    config_permits_route_enumeration(&app.root).then_some(RouteIndex {
         static_routes,
         dynamic_prefixes,
-    }
+    })
 }
 
 enum PageRoute {
@@ -148,18 +138,9 @@ fn normalize_route(path: &str) -> String {
     }
 }
 
-impl AnalysisContext<'_> {
-    /// Verifies a root-absolute link (`/guides/setup/`) against the owning
-    /// app's route index. Returns `true` (resolved) whenever verification
-    /// isn't sound: incomplete index, asset target, or unowned source file.
-    pub(crate) fn resolve_absolute_link(&self, source_path: &Path, target: &str) -> bool {
+impl RouteIndex {
+    pub(super) fn resolves(&self, target: &str) -> bool {
         if points_to_asset(target) {
-            return true;
-        }
-        let Some(index) = self.route_index_for(source_path) else {
-            return true;
-        };
-        if !index.complete {
             return true;
         }
         let Some(clean) = sanitize_link_path(target) else {
@@ -167,18 +148,9 @@ impl AnalysisContext<'_> {
         };
 
         let normalized = normalize_route(clean);
-        index.static_routes.contains(&normalized)
-            || index.dynamic_prefixes.iter().any(|prefix| {
+        self.static_routes.contains(&normalized)
+            || self.dynamic_prefixes.iter().any(|prefix| {
                 normalized.starts_with(prefix.as_str()) || format!("{normalized}/") == *prefix
             })
-    }
-
-    /// The most specific app (deepest relative root) containing `source_path`.
-    fn route_index_for(&self, source_path: &Path) -> Option<&RouteIndex> {
-        self.route_indexes
-            .iter()
-            .filter(|(root, _)| file_is_in_app(source_path, root))
-            .max_by_key(|(root, _)| root.components().count())
-            .map(|(_, index)| index)
     }
 }

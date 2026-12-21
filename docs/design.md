@@ -186,8 +186,24 @@ For an ordinary source edit, the session follows imports and re-exports
 back to their consumers, including imports of previously missing bindings.
 It relinks affected MDX imports and reevaluates static values in affected
 modules. If a consumer starts or stops mutating an imported object, its
-producer and other consumers also need new values. A check rebuilds global
-rule inputs and reruns diagnostics, including checks on incoming links.
+producer and other consumers also need new values.
+
+Each check reruns the selected rules with the current filters, thresholds
+and suppressions. It can reuse three inputs from earlier checks.
+
+- A target page owns its anchor set. Replacing the target drops that set,
+  so links from unchanged sources see new headings and explicit IDs.
+- MDX pages retain unused import names. The rule still determines which
+  imports are local using the current TypeScript aliases.
+- The component index records passed props and interactive calls across
+  the whole workspace, including excluded callers. For an isolated edit
+  the session compares the edited files' contributions before and after
+  the change. It drops the index if those contributions change, bindings
+  or interactions change, or evaluation reaches additional modules.
+  The next rule that needs the index builds it again.
+
+These inputs occupy memory for the lifetime of the corresponding facts.
+Checks still read current build output and route configuration when needed.
 
 The CLI uses one session for both directories of a `diff`. It reuses parsed
 files and resolves imports against each checkout's root. A standalone `check`
@@ -209,7 +225,8 @@ a batch of caller and reference queries including index construction, the
 same batch on the same snapshot, and an independent `check` call. The last
 column excludes CLI startup and report rendering. For comparisons, use the
 same checkout, thread count and build profile, then compare the CLI JSON
-byte for byte.
+byte for byte. The benchmark also times five checks of an already open
+session after a warm-up. Each report must match the independent check.
 
 The generated fixture also measures edits to one page and a settings module
 imported by every page. It reports the time to update facts, the combined

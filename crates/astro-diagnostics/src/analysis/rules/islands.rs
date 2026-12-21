@@ -13,7 +13,7 @@ pub(crate) fn island_without_client_directive(
     for entry in context.analyzed_files() {
         for island in &entry.facts.islands {
             let interactive = context
-                .components
+                .components()
                 .interactive(&entry.file.relative_path, island.span);
             if !Presence::known(island.client_directive.is_some()).report_missing(interactive) {
                 continue;

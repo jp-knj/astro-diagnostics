@@ -9,20 +9,38 @@ pub(crate) fn unused_local_import(
     rule_id: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    for entry in context.analyzed_files() {
+    for entry in context
+        .analyzed_files()
+        .filter(|e| !e.facts.imports.is_empty())
+    {
         let complete = context
             .facts
             .analysis
             .file(&entry.file.relative_path)
             .is_none_or(FileFacts::server_complete);
         for import in &entry.facts.imports {
-            if !context.is_local_import(&entry.file.relative_path, &import.source) {
+            if !context
+                .facts
+                .analysis
+                .is_local_import(&entry.file.relative_path, &import.source)
+            {
                 continue;
             }
 
+            // Native pages already have semantic results. For MDX, scan the
+            // source once per name, independent of the current alias config.
+            let unused = entry.facts.unused_imports.get_or_init(|| {
+                entry
+                    .facts
+                    .imports
+                    .iter()
+                    .flat_map(|i| &i.local_names)
+                    .filter(|name| !identifier_is_used(&entry, name))
+                    .cloned()
+                    .collect()
+            });
             for local_name in &import.local_names {
-                if !Presence::known(identifier_is_used(&entry, local_name)).report_missing(complete)
-                {
+                if !Presence::known(!unused.contains(local_name)).report_missing(complete) {
                     continue;
                 }
 
@@ -40,9 +58,6 @@ pub(crate) fn unused_local_import(
 }
 
 fn identifier_is_used(entry: &AnalyzedFile<'_>, identifier: &str) -> bool {
-    if let Some(unused) = &entry.facts.unused_imports {
-        return !unused.contains(identifier);
-    }
     // Import spans are source-absolute and ordered. Skip only those ranges:
     // a side-effect import can end without a semicolon or a "from" clause.
     let mut start = 0;

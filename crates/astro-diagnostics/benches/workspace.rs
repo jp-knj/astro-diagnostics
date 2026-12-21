@@ -178,4 +178,17 @@ fn measure(root: &Path, targets: &[Location], mut expected: Option<(usize, usize
     }
     let (callers, references) = expected.unwrap();
     println!("{callers} callers, {references} references");
+
+    let session = WorkspaceSession::open(root).unwrap();
+    let expected = render_json(&report);
+    assert_eq!(
+        render_json(&session.check(&request.options).unwrap()),
+        expected
+    );
+    println!("repeat session check (milliseconds)");
+    for _ in 0..5 {
+        let (again, elapsed) = time(|| session.check(&request.options).unwrap());
+        assert_eq!(render_json(&again), expected);
+        println!("{:.4}", elapsed.as_secs_f64() * 1000.0);
+    }
 }

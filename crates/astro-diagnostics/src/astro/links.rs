@@ -44,7 +44,7 @@ impl LinkTarget {
         // `paths` / astro config) are not filesystem-relative. Link checking has
         // no tsconfig in scope, so it treats them as external rather than
         // reporting false breaks; import resolution, which does read tsconfig
-        // `paths`, resolves them instead (see `AnalysisContext::is_local_import`).
+        // `paths`, resolves them instead (see `WorkspaceAnalysis::is_local_import`).
         if trimmed.starts_with('~') || trimmed.starts_with('@') {
             return Self::External(trimmed.into());
         }

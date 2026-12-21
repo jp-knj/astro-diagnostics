@@ -1,9 +1,6 @@
 //! Rule execution context, diagnostic assembly and suppression.
 
-use std::{
-    num::NonZeroU32,
-    path::{Path, PathBuf},
-};
+use std::{num::NonZeroU32, path::Path};
 
 use glob::Pattern;
 
@@ -22,7 +19,6 @@ use super::{
     modules::ComponentIndex,
     paths::{is_content_markdown_file, posix_path},
     registry::{known_rule, selected_rules, Rule, BROKEN_BUILT_LINK},
-    routes::{build_route_indexes, RouteIndex},
 };
 
 pub(crate) struct AnalysisContext<'a> {
@@ -35,12 +31,9 @@ pub(crate) struct AnalysisContext<'a> {
     thresholds: Thresholds,
     /// Compiled `[[overrides]]`: path-scoped rule suppression.
     overrides: Vec<CompiledOverride>,
-    /// Per-app statically-known routes, keyed by the app's relative root.
-    pub(super) route_indexes: Vec<(PathBuf, RouteIndex)>,
     /// Fresh `dist/` output discovered for each app. Rendered-link validation
     /// is automatic and stays silent when no build output exists.
     built_sites: Vec<BuiltSiteCheck>,
-    pub(super) components: ComponentIndex,
 }
 
 struct CompiledOverride {
@@ -81,7 +74,6 @@ pub(crate) fn build_context<'a>(
     let exclude_patterns = compile_patterns(&options.exclude)?;
     let files = AnalysisFiles::new(workspace, facts, &include_patterns, &exclude_patterns);
     let overrides = compile_overrides(&options.overrides)?;
-    let route_indexes = build_route_indexes(workspace);
     let rules = selected_rules(&options.rules)?;
     let built_sites = if rules.iter().any(|rule| rule.id == BROKEN_BUILT_LINK) {
         workspace
@@ -96,7 +88,7 @@ pub(crate) fn build_context<'a>(
         Vec::new()
     };
 
-    let mut context = AnalysisContext {
+    Ok(AnalysisContext {
         workspace,
         facts,
         rules,
@@ -105,12 +97,8 @@ pub(crate) fn build_context<'a>(
         files,
         thresholds: options.thresholds,
         overrides,
-        route_indexes,
         built_sites,
-        components: ComponentIndex::default(),
-    };
-    context.components = ComponentIndex::build(&context);
-    Ok(context)
+    })
 }
 
 fn compile_overrides(overrides: &[crate::Override]) -> Result<Vec<CompiledOverride>, Error> {
@@ -129,6 +117,17 @@ fn compile_overrides(overrides: &[crate::Override]) -> Result<Vec<CompiledOverri
 }
 
 impl<'a> AnalysisContext<'a> {
+    pub(super) fn components(&self) -> &ComponentIndex {
+        self.facts.components.get_or_init(|| {
+            let files = self.workspace.apps.iter().flat_map(|app| {
+                app.files
+                    .iter()
+                    .map(|file| (app.relative_root.as_path(), file))
+            });
+            ComponentIndex::collect(self.facts, files)
+        })
+    }
+
     pub(crate) fn workspace_summary(&self) -> WorkspaceSummary {
         let apps = self
             .files
@@ -148,13 +147,12 @@ impl<'a> AnalysisContext<'a> {
         }
     }
 
-    /// Whole-program rules need every page, including callers outside the reporting scope.
-    pub(crate) fn all_files(&self) -> impl Iterator<Item = AnalyzedFile<'a>> + '_ {
-        self.files.pages.iter().copied()
-    }
-
     pub(crate) fn analyzed_files(&self) -> impl Iterator<Item = AnalyzedFile<'a>> + '_ {
-        self.all_files().filter(|entry| entry.included)
+        self.files
+            .pages
+            .iter()
+            .copied()
+            .filter(|entry| entry.included)
     }
 
     pub(crate) fn markdown_files(&self) -> impl Iterator<Item = AnalyzedFile<'a>> + '_ {

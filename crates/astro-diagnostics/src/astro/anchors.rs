@@ -16,7 +16,7 @@ pub(crate) enum AnchorVerdict {
     Missing,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AnchorSet {
     /// Anchor ids exactly as the site serves them: slugged headings (with
     /// `-1`, `-2` duplicate counters) and explicit ids.
