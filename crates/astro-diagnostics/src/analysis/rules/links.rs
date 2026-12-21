@@ -1,6 +1,8 @@
+use rayon::prelude::*;
 use std::{
-    collections::BTreeMap,
+    collections::HashMap,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use crate::{
@@ -72,32 +74,33 @@ pub(crate) fn broken_link_fragment(
     rule_id: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    // Anchor sets are built once per target file, shared across all the
-    // source files that link into it. `None` caches "cannot verify this
-    // target" (recovered parse, non-extracted file).
-    let mut anchor_sets: BTreeMap<PathBuf, Option<AnchorSet>> = BTreeMap::new();
-
-    for entry in context.markdown_files() {
-        for link in &entry.facts.links {
-            let Some((target_path, raw_fragment)) = fragment_target(context, &entry, link) else {
-                continue;
-            };
-            let Some(fragment) = percent_decode(raw_fragment) else {
-                continue;
-            };
-            if fragment.is_empty() {
-                continue;
-            }
-
-            let set = anchor_sets
-                .entry(target_path.clone())
-                .or_insert_with(|| anchor_set_for(context, &target_path));
-            let Some(set) = set else {
-                continue;
-            };
-
-            if set.verdict(&fragment) == AnchorVerdict::Missing {
-                diagnostics.push(entry.diagnostic(
+    let sources: Vec<_> = context.markdown_files().collect();
+    if sources.is_empty() {
+        return;
+    }
+    // Filtered-out pages can still be targets. Build each anchor set lazily,
+    // once across all workers, including the unverifiable (None) case.
+    let anchors: HashMap<_, _> = context
+        .all_files()
+        .map(|entry| (entry.file.relative_path.as_path(), OnceLock::new()))
+        .collect();
+    let findings: Vec<_> = sources
+        .par_iter()
+        .flat_map_iter(|entry| {
+            entry.facts.links.iter().filter_map(|link| {
+                let (target_path, raw_fragment) = fragment_target(context, entry, link)?;
+                let fragment = percent_decode(raw_fragment)?;
+                if fragment.is_empty() {
+                    return None;
+                }
+                let set = anchors
+                    .get(target_path.as_path())?
+                    .get_or_init(|| anchor_set_for(context, &target_path))
+                    .as_ref()?;
+                if set.verdict(&fragment) != AnchorVerdict::Missing {
+                    return None;
+                }
+                Some(entry.diagnostic(
                     rule_id,
                     // Warning: slug reconstruction is newer than path
                     // verification — keep the blast radius small until it
@@ -112,10 +115,11 @@ pub(crate) fn broken_link_fragment(
                     ),
                     "Fix the fragment or add the missing heading/id, or silence with \
                      `<!-- astro-diagnostics-ignore broken-link-fragment -->`.",
-                ));
-            }
-        }
-    }
+                ))
+            })
+        })
+        .collect();
+    diagnostics.extend(findings);
 }
 
 pub(crate) fn broken_built_link(

@@ -27,3 +27,7 @@ oxc_resolver = "=11.23.0"
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "workspace"
+harness = false

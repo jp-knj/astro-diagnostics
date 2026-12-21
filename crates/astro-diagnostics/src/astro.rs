@@ -1,7 +1,7 @@
 //! Astro and Markdown fact extraction.
 
 mod anchors;
-mod facts;
+pub(crate) mod facts;
 mod frontmatter;
 mod headings;
 mod images;
@@ -10,7 +10,7 @@ mod islands;
 mod lexer;
 mod links;
 mod masking;
-mod native;
+pub(crate) mod native;
 mod offset;
 pub(crate) mod props;
 mod slug;
@@ -112,7 +112,7 @@ fn unreadable_file_facts(app: &App, file: &WorkspaceFile, message: &str) -> Fact
     }
 }
 
-fn read_source_file(path: &Path) -> Result<String, Error> {
+pub(crate) fn read_source_file(path: &Path) -> Result<String, Error> {
     let bytes = fs::read(path).map_err(|error| Error::Io {
         path: path.to_path_buf(),
         message: error.to_string(),

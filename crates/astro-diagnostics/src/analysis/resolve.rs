@@ -110,7 +110,7 @@ impl AnalysisContext<'_> {
 pub(crate) struct ModuleResolver<'a> {
     pub(crate) workspace: &'a Workspace,
     pub(crate) import_aliases: &'a [ImportAlias],
-    pub(crate) paths: std::collections::BTreeSet<&'a Path>,
+    pub(crate) paths: &'a std::collections::HashMap<PathBuf, usize>,
 }
 
 impl ModuleResolver<'_> {
@@ -169,7 +169,7 @@ impl ModuleResolver<'_> {
         {
             return self
                 .paths
-                .contains(relative)
+                .contains_key(relative)
                 .then(|| relative.to_owned())
                 .ok_or(UnknownReason::Unresolved);
         }
@@ -179,7 +179,7 @@ impl ModuleResolver<'_> {
                 candidate.push(".");
                 candidate.push(ext);
                 let path = PathBuf::from(candidate);
-                self.paths.contains(path.as_path()).then_some(path)
+                self.paths.contains_key(path.as_path()).then_some(path)
             });
             if let Some(first) = candidates.next() {
                 return crate::facts::presence::unique_target(1 + candidates.count())

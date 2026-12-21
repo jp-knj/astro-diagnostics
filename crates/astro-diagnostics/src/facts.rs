@@ -5,9 +5,11 @@ pub(crate) mod extract;
 mod graph;
 mod interaction;
 pub(crate) mod presence;
+mod session;
 
 pub use graph::{analyze_workspace, WorkspaceAnalysis};
 pub use presence::{Presence, UnknownReason};
+pub use session::{WorkspaceSession, WorkspaceUpdate};
 
 use crate::{Error, Span};
 use std::{
@@ -37,7 +39,7 @@ pub enum StaticValue {
     Unknown(UnknownReason),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Location {
     pub path: PathBuf,
     pub span: Span,

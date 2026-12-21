@@ -131,16 +131,14 @@ impl Expr {
 }
 
 pub(super) fn standalone(file: FileFacts) -> FileFacts {
-    let mut analysis = WorkspaceAnalysis::default();
-    let path = file.path.clone();
-    analysis.files.insert(path.clone(), file);
+    let mut analysis = WorkspaceAnalysis::from_files(vec![file]);
     workspace(&mut analysis);
-    analysis.files.remove(&path).unwrap()
+    analysis.files.pop().unwrap()
 }
 
-pub(super) fn workspace(ws: &mut WorkspaceAnalysis) {
+pub(super) fn escapes(ws: &WorkspaceAnalysis) -> BTreeSet<(usize, Span)> {
     let mut unsafe_objects = BTreeSet::new();
-    for (path, f) in &ws.files {
+    for (id, f) in ws.files.iter().enumerate() {
         for reference in f
             .module
             .references
@@ -148,31 +146,39 @@ pub(super) fn workspace(ws: &mut WorkspaceAnalysis) {
             .filter(|r| !r.type_only && r.escapes_object)
         {
             if let Some(span) = reference.binding {
-                unsafe_objects.insert(ws.resolve(path, span).map_or_else(
-                    |_| Location {
-                        path: path.clone(),
-                        span,
-                    },
-                    |r| r.definition.clone(),
-                ));
+                let site = match ws.links[id].targets.get(&span) {
+                    Some(Ok(r)) => (ws.by_path[&r.definition.path], r.definition.span),
+                    _ => (id, span),
+                };
+                unsafe_objects.insert(site);
             }
         }
     }
+    unsafe_objects
+}
+
+pub(super) fn workspace(ws: &mut WorkspaceAnalysis) {
+    selected(ws, &vec![true; ws.files.len()], escapes(ws));
+}
+
+pub(super) fn selected(
+    ws: &mut WorkspaceAnalysis,
+    dirty: &[bool],
+    unsafe_objects: BTreeSet<(usize, Span)>,
+) {
     let mut evaluator = Evaluator {
+        dirty,
         ws,
         unsafe_objects,
         visiting: BTreeSet::new(),
-        cache: BTreeMap::new(),
+        cache: ws.files.iter().map(|_| BTreeMap::new()).collect(),
     };
-    for (path, file) in &ws.files {
-        for span in file.recipes.keys().copied() {
-            evaluator.value(
-                &Location {
-                    path: path.clone(),
-                    span,
-                },
-                0,
-            );
+    for (id, file) in ws.files.iter().enumerate() {
+        if !dirty[id] {
+            continue;
+        }
+        for &span in ws.recipes[id].keys() {
+            evaluator.value(id, span, 0);
         }
         for binding in file
             .module
@@ -181,87 +187,102 @@ pub(super) fn workspace(ws: &mut WorkspaceAnalysis) {
             .flat_map(|i| &i.bindings)
             .filter(|b| !b.type_only)
         {
-            let site = Location {
-                path: path.clone(),
-                span: binding.span,
-            };
-            let result = evaluator.reference(&site, 0);
-            evaluator.cache.insert(site, result);
+            let result = evaluator.reference(id, binding.span, 0);
+            evaluator.cache[id].insert(binding.span, result);
         }
     }
-    for (site, value) in evaluator.cache {
-        if let Some(file) = ws.files.get_mut(&site.path) {
-            file.values.insert(site.span, value);
+    let cache = evaluator.cache;
+    for ((f, values), &changed) in ws.files.iter_mut().zip(cache).zip(dirty) {
+        if !changed {
+            continue;
         }
-    }
-    for f in ws.files.values_mut() {
+        f.values = values;
         assemble(f);
     }
 }
 
 struct Evaluator<'a> {
     ws: &'a WorkspaceAnalysis,
-    unsafe_objects: BTreeSet<Location>,
-    visiting: BTreeSet<Location>,
-    cache: BTreeMap<Location, StaticValue>,
+    dirty: &'a [bool],
+    unsafe_objects: BTreeSet<(usize, Span)>,
+    visiting: BTreeSet<(usize, Span)>,
+    cache: Vec<BTreeMap<Span, StaticValue>>,
 }
 
 impl Evaluator<'_> {
-    fn reference(&mut self, site: &Location, depth: usize) -> StaticValue {
-        match self.ws.targets.get(site) {
-            Some(Ok(r)) => self.value(&r.definition, depth + 1),
+    fn reference(&mut self, file: usize, span: Span, depth: usize) -> StaticValue {
+        match self.ws.links[file].targets.get(&span) {
+            Some(Ok(r))
+                if r.definition.span != span || r.definition.path != self.ws.files[file].path =>
+            {
+                self.value(
+                    self.ws.by_path[&r.definition.path],
+                    r.definition.span,
+                    depth + 1,
+                )
+            }
             Some(Err(reason)) => Unknown(*reason),
-            None => self.value(site, depth + 1),
+            _ => self.value(file, span, depth + 1),
         }
     }
-    fn value(&mut self, site: &Location, depth: usize) -> StaticValue {
-        if let Some(value) = self.cache.get(site) {
+    fn value(&mut self, file: usize, span: Span, depth: usize) -> StaticValue {
+        if !self.dirty[file] {
+            return self.ws.files[file]
+                .values
+                .get(&span)
+                .cloned()
+                .unwrap_or(Unknown(Unresolved));
+        }
+        if let Some(value) = self.cache[file].get(&span) {
             return value.clone();
         }
         if depth > 64 {
             return Unknown(Limit);
         }
-        if !self.visiting.insert(site.clone()) {
+        // A lookup from another module must not add a synthetic value to
+        // this file. Explicit import values are recorded separately.
+        let Some(expr) = self.ws.recipes[file].get(&span) else {
+            return Unknown(Unresolved);
+        };
+        let site = (file, span);
+        if !self.visiting.insert(site) {
             return Unknown(UnknownReason::Cycle);
         }
-        let mut result = self
-            .ws
-            .files
-            .get(&site.path)
-            .and_then(|f| f.recipes.get(&site.span))
-            .map_or(Unknown(Unresolved), |expr| {
-                self.expr(&site.path, expr, depth)
-            });
-        if matches!(result, Object(_) | PartialObject { .. }) && self.unsafe_objects.contains(site)
+        let mut result = self.expr(file, expr, depth);
+        if matches!(result, Object(_) | PartialObject { .. }) && self.unsafe_objects.contains(&site)
         {
             result = Unknown(UnknownReason::MutatedOrEscaped);
         }
-        self.visiting.remove(site);
-        self.cache.insert(site.clone(), result.clone());
+        self.visiting.remove(&site);
+        self.cache[file].insert(span, result.clone());
         result
     }
-    fn expr(&mut self, path: &Path, expr: &Expr, depth: usize) -> StaticValue {
+    fn expr(&mut self, file: usize, expr: &Expr, depth: usize) -> StaticValue {
         if depth > 64 {
             return Unknown(Limit);
         }
-        let site = |span| Location {
-            path: path.to_owned(),
-            span,
-        };
         let next = depth + 1;
         match expr {
             Expr::Value(v) => v.clone(),
-            Expr::Ref(span) => self.reference(&site(*span), depth),
+            Expr::Ref(span) => self.reference(file, *span, depth),
             Expr::Member(obj, key) => {
                 if let Expr::Ref(binding) = **obj {
-                    if let Some(target) = self.ws.members.get(&(site(binding), key.clone())) {
+                    if let Some(target) = self.ws.links[file]
+                        .members
+                        .get(&binding)
+                        .and_then(|m| m.get(key))
+                    {
                         return match target {
-                            Ok(r) => self.value(&r.definition, next),
+                            Ok(r) => self.value(
+                                self.ws.by_path[&r.definition.path],
+                                r.definition.span,
+                                next,
+                            ),
                             Err(reason) => Unknown(*reason),
                         };
                     }
                 }
-                match self.expr(path, obj, next) {
+                match self.expr(file, obj, next) {
                     Object(mut entries) => entries.remove(key).unwrap_or(Unknown(Unresolved)),
                     PartialObject {
                         mut properties,
@@ -276,7 +297,7 @@ impl Evaluator<'_> {
                 let mut uncertainty = None;
                 let mut length = 0;
                 for (key, value) in items {
-                    let v = self.expr(path, value, next);
+                    let v = self.expr(file, value, next);
                     length += weight(&v);
                     if length > 65536 {
                         return Unknown(Limit);
@@ -303,8 +324,8 @@ impl Evaluator<'_> {
                 }
             }
             Expr::Add(left, right) => {
-                let a = self.expr(path, left, next);
-                let b = self.expr(path, right, next);
+                let a = self.expr(file, left, next);
+                let b = self.expr(file, right, next);
                 match (&a, &b) {
                     (StaticValue::String(_), _) | (_, StaticValue::String(_)) => {
                         concatenate([a, b])
@@ -315,7 +336,7 @@ impl Evaluator<'_> {
                 }
             }
             Expr::Heading(parts) => {
-                concatenate(parts.iter().map(|item| match self.expr(path, item, next) {
+                concatenate(parts.iter().map(|item| match self.expr(file, item, next) {
                     StaticValue::Null | StaticValue::Boolean(_) => {
                         StaticValue::String(String::new())
                     }
@@ -323,7 +344,7 @@ impl Evaluator<'_> {
                 }))
             }
             Expr::Template(parts) => {
-                concatenate(parts.iter().map(|item| self.expr(path, item, next)))
+                concatenate(parts.iter().map(|item| self.expr(file, item, next)))
             }
         }
     }
@@ -379,7 +400,15 @@ fn concatenate(items: impl IntoIterator<Item = StaticValue>) -> StaticValue {
 }
 
 fn assemble(file: &mut FileFacts) {
+    if let Some(astro) = &mut file.astro {
+        astro.images.clear();
+        astro.links.clear();
+        astro.ids.clear();
+    }
     for el in &mut file.elements {
+        el.effective.clear();
+        el.origins.clear();
+        el.uncertainty = None;
         // Astro renders duplicate HTML attributes literally. HTML parsing keeps
         // the first occurrence, whereas JSX/component props use the last one.
         let html = file.astro.is_some() && el.name.starts_with(char::is_lowercase);
@@ -460,10 +489,10 @@ fn assemble(file: &mut FileFacts) {
             } else {
                 file.values.get(&el.span)
             };
+            heading.text = None;
             if let Some(StaticValue::String(s)) = value {
                 heading.text = Some(s.split_whitespace().collect::<Vec<_>>().join(" "));
             }
         }
     }
-    file.recipes.clear();
 }

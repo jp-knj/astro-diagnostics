@@ -11,7 +11,10 @@ pub mod config;
 pub(crate) mod diff;
 pub mod facts;
 pub mod fingerprint;
-pub use facts::{analyze_file, analyze_workspace, FileFacts, WorkspaceAnalysis};
+pub use facts::{
+    analyze_file, analyze_workspace, FileFacts, WorkspaceAnalysis, WorkspaceSession,
+    WorkspaceUpdate,
+};
 pub(crate) mod pipeline;
 pub(crate) mod repo;
 pub(crate) mod report;
