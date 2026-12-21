@@ -35,6 +35,8 @@ function pack(manifest, entry, source) {
   return result.filename
 }
 
+mkdirSync(out, { recursive: true })
+
 // A standalone download for users without Node or Rust.
 execFileSync('tar', ['-czf', join(out, name + '-' + target + '.tar.gz'),
   '-C', join(metadata.target_directory, 'release'), binary, '-C', root, 'LICENSE'])

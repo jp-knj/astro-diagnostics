@@ -31,6 +31,9 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
+      - name: Allow long snapshot paths in the Oxc checkout
+        if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
       - run: cargo build --locked --release -p astro-diagnostics-cli
       - run: node npm/pack.mjs ${{ matrix.target }}
       - run: node npm/test.mjs

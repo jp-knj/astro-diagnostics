@@ -6,6 +6,7 @@ Run commands from an Astro project or a workspace containing multiple Astro apps
 
 From a checkout, run `cargo install --path crates/astro-diagnostics-cli --locked`.
 Rustup uses the pinned toolchain. Cargo fetches Astro’s Oxc fork from Git.
+Windows source builds need Git long-path support for the Oxc checkout.
 The crates.io version 0.0.3 uses the earlier parser.
 
 The **CLI packages** workflow builds macOS (arm64 and x64), Linux (glibc,
