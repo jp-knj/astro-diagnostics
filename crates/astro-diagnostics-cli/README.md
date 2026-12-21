@@ -4,7 +4,7 @@ Check an Astro workspace for broken links, image issues, unused imports,
 and missing hydration directives.
 
 ```sh
-cargo install astro-diagnostics-cli --locked
+cargo install --git https://github.com/jp-knj/astro-diagnostics --locked astro-diagnostics-cli
 astro-diagnostics check .
 ```
 
