@@ -5,6 +5,7 @@ use std::fmt;
 /// Parser recovery warning; `Display` renders the human-readable message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ParseWarning {
+    AstroSyntax { line: Option<std::num::NonZeroU32> },
     UnterminatedFrontmatter,
     UnterminatedAstroFrontmatter,
     InvalidFrontmatterEntry { line: u32, content: Box<str> },
@@ -17,6 +18,9 @@ pub(crate) enum ParseWarning {
 impl fmt::Display for ParseWarning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AstroSyntax { .. } => {
+                f.write_str("Could not parse Astro syntax. Recovered available markup.")
+            }
             Self::UnterminatedFrontmatter => f.write_str("Unterminated frontmatter block."),
             Self::UnterminatedAstroFrontmatter => {
                 f.write_str("Unterminated Astro frontmatter block.")

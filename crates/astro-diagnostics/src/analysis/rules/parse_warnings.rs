@@ -6,52 +6,43 @@
 use std::num::NonZeroU32;
 
 use crate::{
-    analysis::{AnalysisContext, Rule, RuleKind},
+    analysis::AnalysisContext,
     astro::ParseWarning,
     fingerprint::{DiagnosticFingerprint, SpanHash},
     Diagnostic, RuleId, Severity,
 };
 
-pub(crate) struct ParseRecoveryWarningRule;
-
-pub(crate) static PARSE_RECOVERY_WARNING_RULE: ParseRecoveryWarningRule = ParseRecoveryWarningRule;
-
-impl Rule for ParseRecoveryWarningRule {
-    fn kind(&self) -> RuleKind {
-        RuleKind::ParseRecoveryWarning
-    }
-
-    fn run(&self, context: &AnalysisContext<'_>) -> Vec<Diagnostic> {
-        let mut diagnostics = Vec::new();
-
-        for entry in context.analyzed_files() {
-            for warning in &entry.facts.parse_warnings {
-                diagnostics.push(Diagnostic {
-                    rule: self.id().into(),
-                    severity: Severity::Warning,
-                    path: Some(entry.file.relative_path.clone()),
-                    line: warning_line(warning),
-                    message: warning.to_string(),
-                    help: Some(
-                        "Fix the malformed syntax; astro-diagnostics analyzes the recovered result, so \
-                         other diagnostics in this file may be incomplete."
-                            .into(),
-                    ),
-                    fingerprint: DiagnosticFingerprint::new(
-                        RuleId::new(self.id()),
-                        entry.file.relative_path.clone(),
-                        SpanHash::from_blake3(stable_key(warning).as_bytes()),
-                    ),
-                });
-            }
+pub(crate) fn parse_recovery_warning(
+    context: &AnalysisContext<'_>,
+    rule_id: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for entry in context.analyzed_files() {
+        for warning in &entry.facts.parse_warnings {
+            diagnostics.push(Diagnostic {
+                rule: rule_id.into(),
+                severity: Severity::Warning,
+                path: Some(entry.file.relative_path.clone()),
+                line: warning_line(warning),
+                message: warning.to_string(),
+                help: Some(
+                    "Fix the malformed syntax; astro-diagnostics analyzes the recovered result, so \
+                     other diagnostics in this file may be incomplete."
+                        .into(),
+                ),
+                fingerprint: DiagnosticFingerprint::new(
+                    RuleId::new(rule_id),
+                    entry.file.relative_path.clone(),
+                    SpanHash::from_blake3(stable_key(warning).as_bytes()),
+                ),
+            });
         }
-
-        diagnostics
     }
 }
 
 fn warning_line(warning: &ParseWarning) -> Option<NonZeroU32> {
     match warning {
+        ParseWarning::AstroSyntax { line } => *line,
         ParseWarning::InvalidFrontmatterEntry { line, .. } => NonZeroU32::new(*line),
         _ => None,
     }
@@ -61,6 +52,7 @@ fn warning_line(warning: &ParseWarning) -> Option<NonZeroU32> {
 /// warning's kind plus its content, never its position.
 fn stable_key(warning: &ParseWarning) -> String {
     match warning {
+        ParseWarning::AstroSyntax { .. } => "astro-syntax".to_owned(),
         ParseWarning::UnterminatedFrontmatter => "unterminated-frontmatter".to_owned(),
         ParseWarning::UnterminatedAstroFrontmatter => "unterminated-astro-frontmatter".to_owned(),
         ParseWarning::InvalidFrontmatterEntry { content, .. } => {

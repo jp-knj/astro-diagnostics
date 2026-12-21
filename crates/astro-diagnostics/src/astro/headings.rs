@@ -110,6 +110,30 @@ pub(super) fn extract_html_headings(masked: &str, raw: &str) -> Vec<HeadingFact>
     headings
 }
 
+pub(super) fn native_headings(nodes: &[super::tree::Node], source: &str) -> Vec<HeadingFact> {
+    nodes
+        .iter()
+        .filter_map(|node| {
+            let super::tree::Node::Element(el) = node else {
+                return None;
+            };
+            let [b'h', level @ b'1'..=b'6'] = el.name.as_bytes() else {
+                return None;
+            };
+            let inner = source
+                .get(el.open_tag_span.end..el.span.end)?
+                .rsplit_once("</")?
+                .0;
+            let text = normalize_whitespace(&strip_markup(inner));
+            (!text.is_empty()).then(|| HeadingFact {
+                level: level - b'0',
+                text: text.into(),
+                line: line_number(source, el.span.start),
+            })
+        })
+        .collect()
+}
+
 fn strip_markup(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
     let mut inside_tag = false;

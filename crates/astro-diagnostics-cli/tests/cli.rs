@@ -515,6 +515,114 @@ fn check_reports_unused_local_import() {
 }
 
 #[test]
+fn unused_import_resolves_bindings_instead_of_matching_text() {
+    let repo = AstroRepo::new("astro-bindings");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file(
+        "src/pages/index.astro",
+        r#"---
+import { label, title, count, Card, value } from './lib';
+const text = 'label'; // title
+const object = { count: 42 };
+function echo(value: string) { return value; }
+---
+<!-- Card -->
+<p title="title">label {object.count} {['x'].map(value => value)}</p>
+<script>console.log(Card)</script>
+"#,
+    );
+
+    let json = check_json_for_rule(&repo, "unused-local-import");
+    let diagnostics = diagnostics_for_rule(&json, "unused-local-import");
+    assert_eq!(diagnostics.len(), 5, "{json:#?}");
+    for name in ["label", "title", "count", "Card", "value"] {
+        assert!(diagnostics
+            .iter()
+            .any(|d| d["message"] == format!("Local import `{name}` is never used.")));
+    }
+}
+
+#[test]
+fn unused_import_tracks_exact_statements_and_template_expressions() {
+    let repo = AstroRepo::new("astro-references");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file(
+        "src/pages/index.astro",
+        r"---
+import { name as label, /* note */ type Props } from './data'; const text: Props = label;
+import Card from './Card.astro'; import { ignored } from './more';
+import * as UI from './ui';
+import { props, title, color, Icon, items, child } from './view';
+export { child };
+---
+<Card {...props} {title} class:list={[color]} data-label=`prefix-${label}`>
+  <UI.Button />{items.map(item => <Icon name={item} />)}
+</Card>
+",
+    );
+
+    let json = check_json_for_rule(&repo, "unused-local-import");
+    let diagnostics = diagnostics_for_rule(&json, "unused-local-import");
+    assert_eq!(diagnostics.len(), 1, "{json:#?}");
+    assert_eq!(diagnostics[0]["line"], 3);
+    assert_eq!(
+        diagnostics[0]["message"],
+        "Local import `ignored` is never used."
+    );
+}
+
+#[test]
+fn unused_import_ignores_commented_imports_and_handles_compact_syntax() {
+    let repo = AstroRepo::new("compact-import");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file(
+        "src/pages/index.astro",
+        "---\r\n/*\r\nimport Fake from './fake';\r\n*/\r\nimport{名前 as local}from'./real';\r\n---\r\n",
+    );
+
+    let json = check_json_for_rule(&repo, "unused-local-import");
+    let diagnostics = diagnostics_for_rule(&json, "unused-local-import");
+    assert_eq!(diagnostics.len(), 1, "{json:#?}");
+    assert_eq!(diagnostics[0]["line"], 5);
+    assert_eq!(
+        diagnostics[0]["message"],
+        "Local import `local` is never used."
+    );
+}
+
+#[test]
+fn unused_import_keeps_references_when_script_or_template_syntax_is_unsupported() {
+    let repo = AstroRepo::new("astro-recovery");
+    repo.file("astro.config.mjs", "export default {};");
+    for (name, source) in [
+        (
+            "script",
+            "---\nimport Card from './card';\nconst x = ;\n---\n<Card />",
+        ),
+        (
+            "unicode",
+            "---\nimport 日本語 from './card';\n---\n<日本語 />",
+        ),
+        (
+            "attribute",
+            "---\nimport Card from './card';\n---\n<Card @click='go' />",
+        ),
+        (
+            "fragment",
+            "---\nimport Fragment from './card';\n---\n<Fragment />",
+        ),
+    ] {
+        repo.file(&format!("src/pages/{name}.astro"), source);
+    }
+
+    let json = check_json_for_rule(&repo, "unused-local-import");
+    assert!(
+        diagnostics_for_rule(&json, "unused-local-import").is_empty(),
+        "{json:#?}"
+    );
+}
+
+#[test]
 fn unused_import_keeps_references_after_semicolonless_side_effect_imports() {
     let repo = AstroRepo::new("side-effect-imports");
     repo.file("astro.config.mjs", "export default {};\n");
@@ -832,6 +940,87 @@ fn check_detects_unused_import_via_tsconfig_path_alias() {
 }
 
 #[test]
+fn unused_import_only_uses_aliases_visible_from_the_importing_app() {
+    let repo = AstroRepo::new("sibling-imports");
+    repo.file("docs/astro.config.mjs", "export default {};");
+    repo.file("shop/astro.config.mjs", "export default {};");
+    repo.file(
+        "docs/tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@ui/*":["./src/components/*"]}}}"#,
+    );
+    repo.file("docs/src/components/Card.astro", "<div />");
+    for app in ["docs", "shop"] {
+        repo.file(
+            &format!("{app}/src/pages/index.astro"),
+            "---\nimport Card from '@ui/Card';\n---\n<p>Hello</p>",
+        );
+    }
+
+    let json = check_json_for_rule(&repo, "unused-local-import");
+    let diagnostics = diagnostics_for_rule(&json, "unused-local-import");
+    assert_eq!(diagnostics.len(), 1, "{json:#?}");
+    assert_eq!(diagnostics[0]["path"], "docs/src/pages/index.astro");
+}
+
+#[test]
+fn unresolved_component_only_suppresses_prop_findings_in_its_own_app() {
+    let repo = AstroRepo::new("sibling-props");
+    for app in ["docs", "shop"] {
+        repo.file(&format!("{app}/astro.config.mjs"), "export default {};");
+        repo.file(
+            &format!("{app}/src/components/Card.astro"),
+            "---\ninterface Props {\n  title: string;\n}\n---\n<div />",
+        );
+        repo.file(
+            &format!("{app}/src/pages/index.astro"),
+            "---\nimport Card from '../components/Card.astro';\n---\n<Card />",
+        );
+    }
+    repo.file(
+        "shop/src/pages/other.astro",
+        "---\nimport Card from './missing/Card.astro';\n---\n<Card title='Hi' />",
+    );
+
+    let json = check_json_for_rule(&repo, "unused-component-prop");
+    let diagnostics = diagnostics_for_rule(&json, "unused-component-prop");
+    assert_eq!(diagnostics.len(), 1, "{json:#?}");
+    assert_eq!(diagnostics[0]["path"], "docs/src/components/Card.astro");
+}
+
+#[test]
+fn nested_app_prefers_its_own_alias_and_can_fall_back_to_the_root() {
+    let repo = AstroRepo::new("nested-aliases");
+    for prefix in ["", "docs/"] {
+        repo.file(&format!("{prefix}astro.config.mjs"), "export default {};");
+        repo.file(
+            &format!("{prefix}tsconfig.json"),
+            r#"{"compilerOptions":{"paths":{"@ui/*":["./src/components/*"]}}}"#,
+        );
+    }
+    let component = "---\ninterface Props {\n  title: string;\n}\n---\n<div />";
+    repo.file("src/components/Card.astro", component);
+    repo.file("src/components/Link.astro", component);
+    repo.file("docs/src/components/Card.astro", component);
+    repo.file(
+        "docs/src/pages/index.astro",
+        "---\nimport Card from '@ui/Card.astro';\nimport Link from '@ui/Link.astro';\n---\n<Card /><Link />",
+    );
+
+    let json = check_json_for_rule(&repo, "unused-component-prop");
+    let paths = diagnostics_for_rule(&json, "unused-component-prop")
+        .into_iter()
+        .map(|d| d["path"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        paths,
+        [
+            "docs/src/components/Card.astro",
+            "src/components/Link.astro"
+        ]
+    );
+}
+
+#[test]
 fn unused_component_prop_reports_props_no_caller_passes() {
     let repo = AstroRepo::new("unused-component-prop");
     repo.file("astro.config.mjs", "export default {};\n");
@@ -1053,6 +1242,80 @@ fn baseline_saved_report_enables_diff_without_rechecking_base() {
         .arg("warning")
         .run();
     assert_exit(&output, 1);
+}
+
+#[test]
+fn baseline_and_diff_share_output_and_use_the_head_threshold() {
+    let base = AstroRepo::new("compare-base");
+    let head = AstroRepo::new("compare-head");
+    for repo in [&base, &head] {
+        repo.file("astro.config.mjs", "export default {};");
+        repo.file("src/pages/index.astro", "<h1>Hello</h1>");
+    }
+    head.file("astro-diagnostics.toml", "fail-on = \"warning\"\n");
+    head.file("src/content/untitled.md", "---\n---\nBody\n");
+    let baseline = base.path().join("baseline.json");
+    let save = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(base.path())
+        .arg("--save-baseline")
+        .arg(&baseline)
+        .run();
+    assert_exit(&save, 0);
+
+    let from_file = AstroDiagnosticsCli::new()
+        .arg("check")
+        .arg(head.path())
+        .arg("--baseline")
+        .arg(&baseline);
+    let from_checkout = AstroDiagnosticsCli::new()
+        .arg("diff")
+        .arg("--base")
+        .arg(base.path())
+        .arg("--head")
+        .arg(head.path());
+
+    let compare = |command: AstroDiagnosticsCli, name: &str| {
+        let html = base.path().join(name);
+        let output = command
+            .arg("--json")
+            .arg("-")
+            .arg("--html")
+            .arg(&html)
+            .arg("--verbose")
+            .run();
+        assert_exit(&output, 1);
+        assert_eq!(stdout_json(&output)["changes"][0]["kind"], "new");
+        assert!(stderr(&output).contains("Completed diff with 1 change"));
+        (output.stdout, fs::read(html).unwrap())
+    };
+    assert_eq!(
+        compare(from_file, "baseline.html"),
+        compare(from_checkout, "diff.html")
+    );
+}
+
+#[test]
+fn report_write_errors_are_printed_once_before_any_text_output() {
+    let repo = AstroRepo::new("write-error");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file("src/pages/index.astro", "<h1>Hello</h1>");
+    let check = AstroDiagnosticsCli::new().arg("check").arg(repo.path());
+    let diff = AstroDiagnosticsCli::new()
+        .arg("diff")
+        .arg("--base")
+        .arg(repo.path())
+        .arg("--head")
+        .arg(repo.path());
+    for command in [check, diff] {
+        let output = command
+            .arg("--json")
+            .arg(repo.path().join("missing/report.json"))
+            .run();
+        assert_exit(&output, 2);
+        assert!(output.stdout.is_empty());
+        assert_eq!(stderr(&output).matches("report.json").count(), 1);
+    }
 }
 
 #[test]
@@ -1777,4 +2040,116 @@ fn stdout(output: &Output) -> String {
 
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn inherited_aliases_resolve_index_reexports_and_nested_usages() {
+    let repo = AstroRepo::new("reexports");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file("tsconfig.json", r#"{"extends":"./config/base.json"}"#);
+    repo.file(
+        "config/base.json",
+        r#"{
+        // Inherited relative paths are based on this file.
+        "compilerOptions":{"baseUrl":"..","paths":{"@ui":["missing","src/ui"]}}
+    }"#,
+    );
+    repo.file(
+        "src/ui/Card.astro",
+        "---\nexport type Props = { title: string, color?: string };\n---\n<div/>",
+    );
+    repo.file(
+        "src/ui/Toggle.tsx",
+        "export default function Toggle(){return <input onInput={() => {}}/>}",
+    );
+    repo.file(
+        "src/ui/index.ts",
+        "export {default as Profile} from './Card'; export {default as Switch} from './Toggle';",
+    );
+    repo.file("src/pages/index.astro","---\nimport {Profile as Item, Switch} from '@ui';\n---\n{rows.map(title => <Item {title}/>)}{ok && <Switch />}");
+    let props = check_json_for_rule(&repo, "unused-component-prop");
+    let warnings = diagnostics_for_rule(&props, "unused-component-prop");
+    assert_eq!(warnings.len(), 1, "{props:#?}");
+    assert!(warnings[0]["message"].as_str().unwrap().contains("color"));
+    assert_eq!(warnings[0]["line"], 2);
+    let islands = check_json_for_rule_with_exit(&repo, "island-without-client-directive", 1);
+    assert_eq!(
+        diagnostics_for_rule(&islands, "island-without-client-directive").len(),
+        1,
+        "{islands:#?}"
+    );
+}
+
+#[test]
+fn cyclic_and_ambiguous_reexports_do_not_guess_a_component() {
+    let repo = AstroRepo::new("cycle");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file(
+        "src/a.ts",
+        "export * from './b'; export * from './one'; export * from './two';",
+    );
+    repo.file("src/b.ts", "export * from './a';");
+    for file in ["one", "two"] {
+        repo.file(
+            &format!("src/{file}.ts"),
+            &format!("export {{default as Card}} from './{file}.astro'"),
+        );
+        repo.file(
+            &format!("src/{file}.astro"),
+            "---\ninterface Props { title: string }\n---\n<div/>",
+        );
+    }
+    repo.file(
+        "src/pages/index.astro",
+        "---\nimport {Card, Unknown} from '../a';\n---\n<Card/><Unknown/>",
+    );
+    let props = check_json_for_rule(&repo, "unused-component-prop");
+    assert!(
+        diagnostics_for_rule(&props, "unused-component-prop").is_empty(),
+        "{props:#?}"
+    );
+}
+
+#[test]
+fn dynamic_component_selection_may_hide_another_call_site() {
+    let repo = AstroRepo::new("dynamic-selection");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file(
+        "src/Card.astro",
+        "---\ntype Props = {title: string}\n---\n<div/>",
+    );
+    repo.file("src/pages/index.astro","---\nimport Card from '../Card';\nconst Selected = ok ? Card : Other;\n---\n<Card/><Selected title='yes'/>");
+    let props = check_json_for_rule(&repo, "unused-component-prop");
+    assert!(
+        diagnostics_for_rule(&props, "unused-component-prop").is_empty(),
+        "{props:#?}"
+    );
+}
+
+#[test]
+fn interactive_exports_do_not_contaminate_siblings_or_shadowed_calls() {
+    let repo = AstroRepo::new("named-exports");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file(
+        "src/widgets.tsx",
+        r"
+        const Toggle=()=> <button onClick={()=>{}}/>, Caption=()=> <b/>;
+        export { Toggle as Button, Caption as Title };
+        export default Caption;
+    ",
+    );
+    repo.file(
+        "src/index.ts",
+        "export { Button as Action, Title } from './widgets';",
+    );
+    repo.file("src/pages/page.astro","---\nimport Label from '../widgets';\nimport {Action as Save, Title} from '../index';\nimport * as UI from '../widgets';\n---\n<Title/><Label/><Save/>{list.map(Save=><Save/>)}<UI.Button/><UI.Title/>");
+    let json = check_json_for_rule_with_exit(&repo, "island-without-client-directive", 1);
+    let messages = diagnostics_for_rule(&json, "island-without-client-directive");
+    assert_eq!(messages.len(), 2, "{json:#?}");
+    for name in ["Save", "UI.Button"] {
+        assert!(messages.iter().any(|m| m["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("`{name}`"))));
+    }
 }

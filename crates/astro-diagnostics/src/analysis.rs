@@ -6,6 +6,7 @@
 
 mod context;
 mod files;
+mod modules;
 mod paths;
 mod registry;
 mod resolve;
@@ -15,16 +16,15 @@ mod rules;
 pub(crate) use context::{build_context, AnalysisContext};
 pub(crate) use files::AnalyzedFile;
 pub(crate) use paths::{contains_identifier_token, has_file_derived_route};
-pub(crate) use registry::{describe_rule, Rule, RuleKind};
+pub(crate) use registry::describe_rule;
 
-use crate::{Diagnostic, Error};
+use crate::Diagnostic;
 
-pub(crate) fn run(context: &AnalysisContext<'_>) -> Result<Vec<Diagnostic>, Error> {
-    let rules = registry::selected_rules(context.rule_filter)?;
+pub(crate) fn run(context: &AnalysisContext<'_>) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
 
-    for rule in rules {
-        diagnostics.extend(rule.run(context));
+    for rule in &context.rules {
+        (rule.check)(context, rule.id, &mut diagnostics);
     }
 
     // Suppression is a display-level filter: it must not affect what facts the
@@ -32,7 +32,7 @@ pub(crate) fn run(context: &AnalysisContext<'_>) -> Result<Vec<Diagnostic>, Erro
     diagnostics.retain(|diagnostic| !context.is_suppressed(diagnostic));
 
     diagnostics.sort_by(compare_diagnostics);
-    Ok(diagnostics)
+    diagnostics
 }
 
 fn compare_diagnostics(left: &Diagnostic, right: &Diagnostic) -> std::cmp::Ordering {

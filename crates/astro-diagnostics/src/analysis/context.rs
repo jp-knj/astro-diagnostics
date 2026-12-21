@@ -1,10 +1,8 @@
 //! Rule execution context, diagnostic assembly and suppression.
 
 use std::{
-    collections::BTreeMap,
     num::NonZeroU32,
     path::{Path, PathBuf},
-    sync::Mutex,
 };
 
 use glob::Pattern;
@@ -16,22 +14,22 @@ use crate::{
     fingerprint,
     repo::{App, Workspace, WorkspaceFileKind},
     span::Span,
-    AppSummary, CheckOptions, Diagnostic, Error, RuleFilter, RuleId, Severity, WorkspaceSummary,
+    AppSummary, CheckOptions, Diagnostic, Error, RuleId, Severity, WorkspaceSummary,
 };
 
 use super::{
     files::{matches_filters, AnalysisFiles, AnalyzedFile},
+    modules::ComponentIndex,
     paths::{is_content_markdown_file, posix_path},
-    registry::{known_rule_kind, selected_rules},
+    registry::{known_rule, selected_rules, Rule, BROKEN_BUILT_LINK},
     resolve::{collect_import_aliases, ImportAlias},
     routes::{build_route_indexes, RouteIndex},
-    RuleKind,
 };
 
 pub(crate) struct AnalysisContext<'a> {
-    workspace: &'a Workspace,
+    pub(super) workspace: &'a Workspace,
     pub(super) facts: &'a FactsStore,
-    pub(super) rule_filter: &'a RuleFilter,
+    pub(super) rules: Vec<&'static Rule>,
     include_patterns: Vec<Pattern>,
     exclude_patterns: Vec<Pattern>,
     files: AnalysisFiles<'a>,
@@ -47,9 +45,7 @@ pub(crate) struct AnalysisContext<'a> {
     /// Fresh `dist/` output discovered for each app. Rendered-link validation
     /// is automatic and stays silent when no build output exists.
     built_sites: Vec<BuiltSiteCheck>,
-    /// Shared per-run memo of "is this JSX/TSX component interactive?"
-    /// (biome-parses the component source once per workspace, not per rule).
-    pub(super) interactivity: Mutex<BTreeMap<PathBuf, bool>>,
+    pub(super) components: ComponentIndex,
 }
 
 struct CompiledOverride {
@@ -84,7 +80,7 @@ impl AnalyzedFile<'_> {
 pub(crate) fn build_context<'a>(
     workspace: &'a Workspace,
     facts: &'a FactsStore,
-    options: &'a CheckOptions,
+    options: &CheckOptions,
 ) -> Result<AnalysisContext<'a>, Error> {
     let include_patterns = compile_patterns(&options.include)?;
     let exclude_patterns = compile_patterns(&options.exclude)?;
@@ -92,10 +88,8 @@ pub(crate) fn build_context<'a>(
     let import_aliases = collect_import_aliases(workspace);
     let overrides = compile_overrides(&options.overrides)?;
     let route_indexes = build_route_indexes(workspace);
-    let built_sites = if selected_rules(&options.rules)?
-        .iter()
-        .any(|rule| rule.kind() == RuleKind::BrokenBuiltLink)
-    {
+    let rules = selected_rules(&options.rules)?;
+    let built_sites = if rules.iter().any(|rule| rule.id == BROKEN_BUILT_LINK) {
         workspace
             .apps
             .iter()
@@ -108,10 +102,10 @@ pub(crate) fn build_context<'a>(
         Vec::new()
     };
 
-    Ok(AnalysisContext {
+    let mut context = AnalysisContext {
         workspace,
         facts,
-        rule_filter: &options.rules,
+        rules,
         include_patterns,
         exclude_patterns,
         files,
@@ -120,8 +114,10 @@ pub(crate) fn build_context<'a>(
         overrides,
         route_indexes,
         built_sites,
-        interactivity: Mutex::new(BTreeMap::new()),
-    })
+        components: ComponentIndex::default(),
+    };
+    context.components = ComponentIndex::build(&context);
+    Ok(context)
 }
 
 fn compile_overrides(overrides: &[crate::Override]) -> Result<Vec<CompiledOverride>, Error> {
@@ -129,7 +125,7 @@ fn compile_overrides(overrides: &[crate::Override]) -> Result<Vec<CompiledOverri
         .iter()
         .map(|entry| {
             for rule_id in &entry.disabled_rules {
-                known_rule_kind(rule_id)?;
+                known_rule(rule_id)?;
             }
             Ok(CompiledOverride {
                 paths: compile_patterns(&entry.paths)?,

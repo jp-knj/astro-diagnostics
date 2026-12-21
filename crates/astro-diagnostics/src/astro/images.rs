@@ -20,9 +20,7 @@ pub(crate) struct ImageTagFact {
     pub(crate) span: Span,
 }
 
-/// One `<Image>`/`<Picture>` (any component imported from `astro:assets`)
-/// usage in the template tree. Known gap shared with all tree consumers:
-/// components inside `{…}` expressions are opaque and not extracted.
+/// One use of an image component imported from `astro:assets`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)] // independent attribute-presence flags, not a state machine
 pub(crate) struct ComponentImageFact {
@@ -60,7 +58,20 @@ pub(super) fn extract_component_images(
     let locals = imports
         .iter()
         .filter(|import| import.source.as_ref() == "astro:assets")
-        .flat_map(|import| import.local_names.iter().map(Box::as_ref))
+        .flat_map(|import| {
+            import
+                .local_names
+                .iter()
+                .filter(|local| {
+                    import.bindings.as_ref().is_none_or(|bindings| {
+                        matches!(
+                            bindings.get(*local).map(Box::as_ref),
+                            Some("Image" | "Picture")
+                        )
+                    })
+                })
+                .map(Box::as_ref)
+        })
         .collect::<BTreeSet<_>>();
     if locals.is_empty() {
         return Vec::new();
@@ -132,6 +143,44 @@ fn mark_image_attribute(fact: &mut ComponentImageFact, name: &str, value: Option
         }
         _ => {}
     }
+}
+
+pub(super) fn native_images(nodes: &[Node], source: &str) -> Vec<ImageTagFact> {
+    nodes
+        .iter()
+        .filter_map(|node| {
+            let Node::Element(el) = node else {
+                return None;
+            };
+            if el.name.as_ref() != "img" {
+                return None;
+            }
+            let attrs = component_image_fact(el, source);
+            if attrs.has_spread {
+                return None;
+            }
+            let alt = el.attributes.iter().find_map(|attr| match attr {
+                AttributeOrSpread::Attribute(attr) if attr.name.as_ref() == "alt" => {
+                    Some(match &attr.value {
+                        AttrValue::StringLit { content, .. } => content.clone(),
+                        AttrValue::None => "".into(),
+                        AttrValue::Expression(slot) => slot.raw.clone(),
+                    })
+                }
+                AttributeOrSpread::Shorthand(slot) if slot.raw.as_ref() == "alt" => {
+                    Some(slot.raw.clone())
+                }
+                _ => None,
+            });
+            Some(ImageTagFact {
+                has_width: attrs.has_width,
+                has_height: attrs.has_height,
+                alt,
+                line: attrs.line,
+                span: attrs.span,
+            })
+        })
+        .collect()
 }
 
 pub(super) fn extract_image_tags(body: &str, body_offset: usize) -> Vec<ImageTagFact> {
@@ -345,6 +394,8 @@ mod tests {
 
     fn astro_assets_import(locals: &[&str]) -> Vec<ImportFact> {
         vec![ImportFact {
+            escapes: BTreeSet::new(),
+            bindings: None,
             source: "astro:assets".into(),
             local_names: locals.iter().map(|name| Box::from(*name)).collect(),
             line: None,

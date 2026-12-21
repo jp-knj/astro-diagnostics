@@ -9,6 +9,10 @@ use super::offset::line_number;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ImportFact {
     pub(crate) source: Box<str>,
+    /// Local runtime binding to the original export name. MDX lacks symbol data.
+    /// Runtime references outside tag names can hide dynamic call sites.
+    pub(crate) escapes: std::collections::BTreeSet<Box<str>>,
+    pub(crate) bindings: Option<std::collections::BTreeMap<Box<str>, Box<str>>>,
     pub(crate) local_names: Vec<Box<str>>,
     pub(crate) line: Option<NonZeroU32>,
     pub(crate) span: Span,
@@ -87,6 +91,8 @@ fn parse_import_line(line: &str) -> Option<ImportFact> {
         let source = extract_quoted_string(remainder)?;
         let local_names = parse_import_bindings(bindings);
         return Some(ImportFact {
+            escapes: std::collections::BTreeSet::new(),
+            bindings: None,
             source: source.into(),
             local_names,
             line: None,
@@ -96,6 +102,8 @@ fn parse_import_line(line: &str) -> Option<ImportFact> {
 
     let source = extract_quoted_string(&line["import ".len()..])?;
     Some(ImportFact {
+        escapes: std::collections::BTreeSet::new(),
+        bindings: None,
         source: source.into(),
         local_names: Vec::new(),
         line: None,
