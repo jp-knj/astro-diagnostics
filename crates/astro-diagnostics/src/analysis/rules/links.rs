@@ -1,12 +1,10 @@
 use rayon::prelude::*;
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-    sync::OnceLock,
-};
+use std::path::PathBuf;
 
 use crate::{
-    analysis::{has_file_derived_route, AnalysisContext, AnalyzedFile},
+    analysis::{
+        has_file_derived_route, routes::build_route_indexes, AnalysisContext, AnalyzedFile,
+    },
     astro::{percent_decode, AnchorSet, AnchorVerdict, LinkFact, LinkTarget},
     Diagnostic, Severity,
 };
@@ -43,12 +41,19 @@ pub(crate) fn broken_absolute_link(
     rule_id: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    let routes = build_route_indexes(context.workspace);
+    if routes.is_empty() {
+        return;
+    }
     for entry in context.markdown_files() {
+        let Some(index) = routes.get(entry.app_root) else {
+            continue;
+        };
         for link in &entry.facts.links {
             let LinkTarget::Absolute(target) = &link.target else {
                 continue;
             };
-            if context.resolve_absolute_link(&entry.file.relative_path, target) {
+            if index.resolves(target) {
                 continue;
             }
 
@@ -78,12 +83,6 @@ pub(crate) fn broken_link_fragment(
     if sources.is_empty() {
         return;
     }
-    // Filtered-out pages can still be targets. Build each anchor set lazily,
-    // once across all workers, including the unverifiable (None) case.
-    let anchors: HashMap<_, _> = context
-        .all_files()
-        .map(|entry| (entry.file.relative_path.as_path(), OnceLock::new()))
-        .collect();
     let findings: Vec<_> = sources
         .par_iter()
         .flat_map_iter(|entry| {
@@ -93,10 +92,15 @@ pub(crate) fn broken_link_fragment(
                 if fragment.is_empty() {
                     return None;
                 }
-                let set = anchors
-                    .get(target_path.as_path())?
-                    .get_or_init(|| anchor_set_for(context, &target_path))
-                    .as_ref()?;
+                // Excluded pages are still valid targets. Derive the anchors
+                // once per target revision, shared across workers and checks.
+                let (facts, source) = context.file_facts(&target_path)?;
+                if !facts.parse_warnings.is_empty() {
+                    return None;
+                }
+                let set = facts
+                    .anchors
+                    .get_or_init(|| Box::new(AnchorSet::build(&facts.headings, source)));
                 if set.verdict(&fragment) != AnchorVerdict::Missing {
                     return None;
                 }
@@ -170,14 +174,4 @@ fn fragment_target<'l>(
         }
         LinkTarget::Absolute(_) | LinkTarget::External(_) => None,
     }
-}
-
-/// `None` when the target's anchors can't be trusted: the parser had to
-/// recover (headings may be incomplete) or the file wasn't fact-extracted.
-fn anchor_set_for(context: &AnalysisContext<'_>, path: &Path) -> Option<AnchorSet> {
-    let (facts, source) = context.file_facts(path)?;
-    if !facts.parse_warnings.is_empty() {
-        return None;
-    }
-    Some(AnchorSet::build(&facts.headings, source))
 }

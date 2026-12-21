@@ -34,19 +34,19 @@ impl ImportAlias {
     }
 }
 
-impl AnalysisContext<'_> {
+impl crate::WorkspaceAnalysis {
     /// Whether an import specifier resolves into the project (a relative path or
     /// a configured tsconfig path alias) rather than an npm package.
     pub(crate) fn is_local_import(&self, from_file: &Path, source: &str) -> bool {
         is_relative_import_source(source)
             || self
-                .facts
-                .analysis
                 .import_aliases
                 .iter()
                 .any(|alias| alias.suffix(from_file, source).is_some())
     }
+}
 
+impl AnalysisContext<'_> {
     /// The first existing workspace file among a joined path's resolution
     /// candidates (verbatim, with a doc extension added, or as `index.*`).
     fn find_existing_candidate(&self, joined: &Path) -> Option<PathBuf> {
@@ -59,11 +59,11 @@ impl AnalysisContext<'_> {
         // This rule validates navigation between doc pages. Links to co-located
         // assets (images, media, fonts, downloads) point at real files that
         // aren't indexed as pages, so treat them as resolved rather than broken.
-        if points_to_asset(target.as_str()) {
-            return true;
-        }
         match target {
-            LinkTarget::Relative(_) => {
+            LinkTarget::Relative(raw) => {
+                if points_to_asset(raw) {
+                    return true;
+                }
                 let Some(clean_target) = sanitize_relative_link_target(target) else {
                     return true;
                 };

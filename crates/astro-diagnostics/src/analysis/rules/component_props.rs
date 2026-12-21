@@ -23,7 +23,7 @@ pub(crate) fn unused_component_prop(
             continue;
         }
         let Some(usage) = context
-            .components
+            .components()
             .passed_props(entry.app_root, &entry.file.relative_path)
         else {
             continue;

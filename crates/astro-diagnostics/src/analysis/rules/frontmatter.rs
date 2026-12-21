@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, num::NonZeroU32, path::Path};
+use std::{collections::HashMap, num::NonZeroU32, path::Path};
 
 use crate::{analysis::AnalysisContext, facts::Presence, span::Span, Diagnostic, Severity};
 
@@ -39,7 +39,7 @@ pub(crate) fn duplicate_frontmatter_title(
     // identical titles across different sections — and especially across
     // i18n locale trees (`docs/en/…` vs `docs/de/…`) — are expected and
     // must not be flagged.
-    let mut by_dir_title: BTreeMap<(&Path, &str), Vec<_>> = BTreeMap::new();
+    let mut by_dir_title: HashMap<(&Path, &str), Vec<_>> = HashMap::new();
 
     for entry in context.content_markdown_files() {
         if !entry.facts.title_known() {

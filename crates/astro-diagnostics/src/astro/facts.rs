@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use crate::repo::{App, Workspace, WorkspaceFile, WorkspaceFileKind};
@@ -23,6 +24,7 @@ use super::{
 #[derive(Debug, Default)]
 pub(crate) struct FactsStore {
     pub(crate) analysis: crate::WorkspaceAnalysis,
+    pub(crate) components: OnceLock<crate::analysis::ComponentIndex>,
     pub(crate) by_path: HashMap<PathBuf, Facts>,
     pub(crate) sources: HashMap<PathBuf, Box<str>>,
 }
@@ -32,8 +34,9 @@ pub(crate) struct Facts {
     pub(crate) frontmatter: BTreeMap<Box<str>, Box<str>>,
     pub(crate) frontmatter_non_empty_lines: usize,
     pub(crate) imports: Vec<ImportFact>,
-    /// Absent for Markdown and MDX, where rules use the source scanner.
-    pub(crate) unused_imports: Option<BTreeSet<Box<str>>>,
+    /// These depend only on this page. Replacing it drops both caches.
+    pub(crate) unused_imports: OnceLock<BTreeSet<Box<str>>>,
+    pub(crate) anchors: OnceLock<Box<super::AnchorSet>>,
     pub(crate) headings: Vec<HeadingFact>,
     pub(crate) islands: Vec<IslandUse>,
     pub(crate) links: Vec<LinkFact>,

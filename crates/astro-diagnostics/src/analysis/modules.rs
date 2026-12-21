@@ -1,8 +1,11 @@
 //! Collect evidence by resolved declaration, including excluded callers.
-use super::AnalysisContext;
 use crate::{
-    astro::tree::{AttributeOrSpread, Node},
+    astro::{
+        tree::{AttributeOrSpread, Node},
+        FactsStore,
+    },
     facts::{Presence, Resolution, UnknownReason, WorkspaceAnalysis},
+    repo::{WorkspaceFile, WorkspaceFileKind},
     Span,
 };
 use std::{
@@ -10,14 +13,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Default)]
-pub(super) struct ComponentIndex {
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ComponentIndex {
     passed: BTreeMap<PathBuf, PassedProps>,
     unknown: BTreeMap<PathBuf, BTreeSet<String>>,
     interactive: BTreeMap<PathBuf, BTreeSet<Span>>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct PassedProps {
     names: BTreeSet<String>,
     pub call_sites: usize,
@@ -32,92 +35,88 @@ impl PassedProps {
 }
 
 impl ComponentIndex {
-    pub(super) fn build(context: &AnalysisContext<'_>) -> Self {
+    // All inputs are independent of reporting filters and rule selection.
+    // Sessions also use this for just the edited files to compare their
+    // contributions before and after an edit.
+    pub(crate) fn collect<'a>(
+        facts: &FactsStore,
+        files: impl Iterator<Item = (&'a Path, &'a WorkspaceFile)>,
+    ) -> Self {
         let mut index = Self::default();
-        if !context.rules.iter().any(|r| {
-            matches!(
-                r.id,
-                "unused-component-prop" | "island-without-client-directive"
-            )
-        }) {
-            return index;
-        }
-        let ws = &context.facts.analysis;
-        for app in &context.workspace.apps {
-            for file in &app.files {
-                let path = &file.relative_path;
-                let Some(f) = ws.file(path) else { continue };
-                let complete = f.server_complete();
-                for import in &f.module.imports {
-                    if !context.is_local_import(path, &import.source) {
+        let ws = &facts.analysis;
+        for (app_root, file) in files {
+            let path = &file.relative_path;
+            if file.kind == WorkspaceFileKind::Mdx {
+                let Some(page) = facts.get(path).filter(|p| !p.tree.is_empty()) else {
+                    continue;
+                };
+                let mut targets = BTreeMap::new();
+                for import in &page.imports {
+                    if !ws.is_local_import(path, &import.source) {
                         continue;
                     }
-                    for b in import
-                        .bindings
-                        .iter()
-                        .filter(|b| !b.type_only && b.exported != "*")
-                    {
-                        match ws.resolve(path, b.span) {
-                            Ok(target) if b.escapes || !complete => {
-                                let reason = if complete {
-                                    UnknownReason::Dynamic
-                                } else {
-                                    UnknownReason::Syntax
-                                };
-                                let usage = index
-                                    .passed
-                                    .entry(target.definition.path.clone())
-                                    .or_default();
-                                usage.uncertain = Some(reason);
-                            }
-                            Ok(_) => {}
-                            Err(_) => index.unresolved(
-                                &app.relative_root,
-                                &import.source,
-                                &b.name,
-                                &b.exported,
-                            ),
+                    for local in &import.local_names {
+                        if let Some(target) = ws.mdx_import(path, &import.source) {
+                            targets.insert(local.as_ref(), target);
+                        } else {
+                            index.unresolved(app_root, &import.source, local, "default");
                         }
                     }
                 }
-                for el in &f.elements {
-                    if let Ok(target) = ws.resolve(path, el.name_span) {
-                        if !complete {
-                            index
-                                .passed
-                                .entry(target.definition.path.clone())
-                                .or_default()
-                                .uncertain = Some(UnknownReason::Syntax);
-                            continue;
-                        }
-                        index.record(
-                            ws,
-                            path,
-                            target,
-                            el.opening,
-                            el.properties().keys().cloned(),
-                            el.uncertainty,
-                        );
-                    }
+                if !targets.is_empty() {
+                    index.record_mdx(ws, path, &page.tree, &targets);
                 }
+                continue;
             }
-        }
-        for entry in context.all_files().filter(|e| !e.facts.tree.is_empty()) {
-            let path = &entry.file.relative_path;
-            let mut targets = BTreeMap::new();
-            for import in &entry.facts.imports {
-                if !context.is_local_import(path, &import.source) {
+            let Some(f) = ws.file(path) else { continue };
+            let complete = f.server_complete();
+            for import in &f.module.imports {
+                if !ws.is_local_import(path, &import.source) {
                     continue;
                 }
-                for local in &import.local_names {
-                    if let Some(target) = ws.mdx_import(path, &import.source) {
-                        targets.insert(local.as_ref(), target);
-                    } else {
-                        index.unresolved(entry.app_root, &import.source, local, "default");
+                for b in import
+                    .bindings
+                    .iter()
+                    .filter(|b| !b.type_only && b.exported != "*")
+                {
+                    match ws.resolve(path, b.span) {
+                        Ok(target) if b.escapes || !complete => {
+                            let reason = if complete {
+                                UnknownReason::Dynamic
+                            } else {
+                                UnknownReason::Syntax
+                            };
+                            let usage = index
+                                .passed
+                                .entry(target.definition.path.clone())
+                                .or_default();
+                            usage.uncertain = Some(reason);
+                        }
+                        Ok(_) => {}
+                        Err(_) => index.unresolved(app_root, &import.source, &b.name, &b.exported),
                     }
                 }
             }
-            index.record_mdx(ws, path, &entry.facts.tree, &targets);
+            for el in &f.elements {
+                if let Ok(target) = ws.resolve(path, el.name_span) {
+                    if !complete {
+                        index
+                            .passed
+                            .entry(target.definition.path.clone())
+                            .or_default()
+                            .uncertain = Some(UnknownReason::Syntax);
+                        continue;
+                    }
+                    index.record(
+                        ws,
+                        path,
+                        target,
+                        el.opening,
+                        el.properties().keys().cloned(),
+                        el.uncertainty,
+                    );
+                }
+            }
         }
         index
     }
