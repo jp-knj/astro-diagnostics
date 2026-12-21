@@ -16,6 +16,7 @@ pub use facts::{
     WorkspaceUpdate,
 };
 pub(crate) mod pipeline;
+pub mod profile;
 pub(crate) mod repo;
 pub(crate) mod report;
 pub mod span;
@@ -30,11 +31,11 @@ pub mod __test_support {
 }
 
 pub fn check(request: &CheckRequest) -> Result<CheckReport, Error> {
-    pipeline::check(request)
+    pipeline::check(request, &mut profile::Recorder::default())
 }
 
 pub fn diff(request: &DiffRequest) -> Result<DiffReport, Error> {
-    pipeline::diff(request)
+    pipeline::diff(request, &mut profile::Recorder::default())
 }
 
 /// Diffs two already-computed check reports (e.g. a saved baseline vs a fresh

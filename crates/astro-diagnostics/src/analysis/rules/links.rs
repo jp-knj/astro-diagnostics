@@ -98,9 +98,11 @@ pub(crate) fn broken_link_fragment(
                 if !facts.parse_warnings.is_empty() {
                     return None;
                 }
-                let set = facts
-                    .anchors
-                    .get_or_init(|| Box::new(AnchorSet::build(&facts.headings, source)));
+                let set = crate::profile::cached(
+                    &facts.anchors,
+                    context.caches.as_ref().map(|c| &c.anchors),
+                    || Box::new(AnchorSet::build(&facts.headings, source)),
+                );
                 if set.verdict(&fragment) != AnchorVerdict::Missing {
                     return None;
                 }

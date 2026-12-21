@@ -1,29 +1,35 @@
 use crate::{
-    analysis, astro, diff as diff_report, repo, CheckOptions, CheckReport, CheckRequest,
-    DiffReport, DiffRequest, Error,
+    analysis, astro, diff as diff_report, profile::Recorder, repo, CheckOptions, CheckReport,
+    CheckRequest, DiffReport, DiffRequest, Error,
 };
 
-pub(crate) fn check(request: &CheckRequest) -> Result<CheckReport, Error> {
-    let workspace = repo::load_workspace(&request.root)?;
-    let facts = astro::collect_facts(&workspace);
-    check_once(&workspace, facts, &request.options)
+pub(crate) fn check(request: &CheckRequest, r: &mut Recorder<'_>) -> Result<CheckReport, Error> {
+    let workspace = r.phase("discovery", |_| repo::load_workspace(&request.root))?;
+    let facts = astro::collect_facts(&workspace, r);
+    check_once(&workspace, facts, &request.options, r)
 }
 
-pub(crate) fn diff(request: &DiffRequest) -> Result<DiffReport, Error> {
-    let mut session = crate::WorkspaceSession::open(&request.base)?;
-    let base = session.check(&request.options)?;
-    session.refresh_from(repo::load_workspace(&request.head)?);
-    let head = session.into_report(&request.options)?;
-    Ok(diff_report::compare(&base, &head))
+pub(crate) fn diff(request: &DiffRequest, r: &mut Recorder<'_>) -> Result<DiffReport, Error> {
+    let mut session = r.phase("base_open", |r| {
+        crate::WorkspaceSession::open_with(&request.base, r)
+    })?;
+    let base = r.phase("base_check", |r| session.check_with(&request.options, r))?;
+    let head_workspace = r.phase("head_discovery", |_| repo::load_workspace(&request.head))?;
+    r.phase("head_refresh", |r| {
+        session.refresh_workspace(head_workspace, r)
+    });
+    let head = r.phase("head_check", |r| session.into_report(&request.options, r))?;
+    Ok(r.phase("compare", |_| diff_report::compare(&base, &head)))
 }
 
 pub(crate) fn check_once(
     workspace: &repo::Workspace,
     facts: astro::FactsStore,
     options: &CheckOptions,
+    r: &mut Recorder<'_>,
 ) -> Result<CheckReport, Error> {
-    let report = check_facts(workspace, &facts, options);
-    facts.release();
+    let report = check_facts(workspace, &facts, options, r);
+    r.phase("cleanup", |_| facts.release());
     report
 }
 
@@ -31,8 +37,14 @@ pub(crate) fn check_facts(
     workspace: &repo::Workspace,
     facts: &astro::FactsStore,
     options: &CheckOptions,
+    r: &mut Recorder<'_>,
 ) -> Result<CheckReport, Error> {
-    let context = analysis::build_context(workspace, facts, options)?;
-    let diagnostics = analysis::run(&context);
-    Ok(CheckReport::new(context.workspace_summary(), diagnostics))
+    r.phase("analysis", |r| {
+        let context = r.phase("context", |r| {
+            analysis::build_context(workspace, facts, options, r)
+        })?;
+        let diagnostics = analysis::run(&context, r);
+        r.count("diagnostics", diagnostics.len());
+        Ok(CheckReport::new(context.workspace_summary(), diagnostics))
+    })
 }

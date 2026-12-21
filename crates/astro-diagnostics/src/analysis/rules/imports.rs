@@ -29,16 +29,20 @@ pub(crate) fn unused_local_import(
 
             // Native pages already have semantic results. For MDX, scan the
             // source once per name, independent of the current alias config.
-            let unused = entry.facts.unused_imports.get_or_init(|| {
-                entry
-                    .facts
-                    .imports
-                    .iter()
-                    .flat_map(|i| &i.local_names)
-                    .filter(|name| !identifier_is_used(&entry, name))
-                    .cloned()
-                    .collect()
-            });
+            let unused = crate::profile::cached(
+                &entry.facts.unused_imports,
+                context.caches.as_ref().map(|c| &c.imports),
+                || {
+                    entry
+                        .facts
+                        .imports
+                        .iter()
+                        .flat_map(|i| &i.local_names)
+                        .filter(|name| !identifier_is_used(&entry, name))
+                        .cloned()
+                        .collect()
+                },
+            );
             for local_name in &import.local_names {
                 if !Presence::known(!unused.contains(local_name)).report_missing(complete) {
                     continue;

@@ -32,7 +32,11 @@ pub(crate) fn empty(path: &Path, source: &str) -> FileFacts {
     }
 }
 
-pub(crate) fn file(path: &Path, source: &str) -> Result<FileFacts, Error> {
+pub(crate) fn file(
+    path: &Path,
+    source: &str,
+    timer: &mut crate::profile::FileClock<'_>,
+) -> Result<FileFacts, Error> {
     let mut file = empty(path, source);
     let arena = Allocator::default();
     let ext = path.extension().and_then(|s| s.to_str());
@@ -71,7 +75,10 @@ pub(crate) fn file(path: &Path, source: &str) -> Result<FileFacts, Error> {
     }
     match ext {
         Some("astro") => {
-            let parsed = Parser::new(&arena, source, SourceType::astro()).parse_astro();
+            let parsed = timer.time(
+                |t| &mut t.parse_ns,
+                || Parser::new(&arena, source, SourceType::astro()).parse_astro(),
+            );
             issues!(parsed);
             let astro = file.astro.insert(AstroFacts::default());
             let Some(front) = parsed.root.frontmatter.as_ref() else {
@@ -83,8 +90,16 @@ pub(crate) fn file(path: &Path, source: &str) -> Result<FileFacts, Error> {
             if parsed.panicked {
                 return Ok(file);
             }
-            let built =
-                SemanticBuilder::new().build_astro(&parsed.root, source, &front.program.comments);
+            let built = timer.time(
+                |t| &mut t.semantic_ns,
+                || {
+                    SemanticBuilder::new().build_astro(
+                        &parsed.root,
+                        source,
+                        &front.program.comments,
+                    )
+                },
+            );
             let props = crate::astro::props::from_program(&front.program);
             file.component.props = props.props;
             file.component.incomplete_props = props.bail;
@@ -94,12 +109,18 @@ pub(crate) fn file(path: &Path, source: &str) -> Result<FileFacts, Error> {
         }
         Some("js" | "ts" | "mjs" | "jsx" | "tsx") => {
             let kind = SourceType::from_path(path).map_err(|_| unsupported())?;
-            let parsed = Parser::new(&arena, source, kind).parse();
+            let parsed = timer.time(
+                |t| &mut t.parse_ns,
+                || Parser::new(&arena, source, kind).parse(),
+            );
             issues!(parsed);
             if parsed.panicked {
                 return Ok(file);
             }
-            let built = SemanticBuilder::new().build(&parsed.program);
+            let built = timer.time(
+                |t| &mut t.semantic_ns,
+                || SemanticBuilder::new().build(&parsed.program),
+            );
             lower_program(&mut file, &parsed.program, &built.semantic);
             if interaction::is_jsx_component_source(&path.to_string_lossy()) {
                 if file.issues.is_empty() {

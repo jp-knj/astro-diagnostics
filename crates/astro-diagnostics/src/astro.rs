@@ -20,6 +20,7 @@ mod warning;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::profile::FileClock;
 use crate::repo::{App, WorkspaceFile};
 
 pub(crate) use anchors::{percent_decode, AnchorSet, AnchorVerdict};
@@ -111,13 +112,21 @@ fn parse_astro_file(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
     native::project(app, file, source, &snapshot)
 }
 
-fn parse_markdown_file(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
+fn parse_markdown_file(
+    app: &App,
+    file: &WorkspaceFile,
+    source: &str,
+    timer: &mut FileClock<'_>,
+) -> Facts {
     let parsed = parse_markdown_like(source);
     let MarkdownBody {
         masked,
         headings,
         imports,
-    } = scan_markdown(source, parsed.body, false);
+    } = timer.time(
+        |t| &mut t.mask_ns,
+        || scan_markdown(source, parsed.body, false),
+    );
 
     Facts {
         frontmatter: parsed.frontmatter,
@@ -138,17 +147,26 @@ fn parse_markdown_file(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
     }
 }
 
-fn parse_mdx_file(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
+fn parse_mdx_file(
+    app: &App,
+    file: &WorkspaceFile,
+    source: &str,
+    timer: &mut FileClock<'_>,
+) -> Facts {
     let parsed = parse_markdown_like(source);
     let MarkdownBody {
         masked,
         mut headings,
         imports,
-    } = scan_markdown(source, parsed.body, true);
+    } = timer.time(
+        |t| &mut t.mask_ns,
+        || scan_markdown(source, parsed.body, true),
+    );
     headings.extend(extract_html_headings(&masked, source));
 
     let mut parse_warnings = parsed.parse_warnings;
-    let (tree, tree_warnings) = tree::parse_template(&masked);
+    let (tree, tree_warnings) =
+        timer.time(|t| &mut t.template_ns, || tree::parse_template(&masked));
     parse_warnings.extend(tree_warnings);
 
     let mut links = extract_markdown_links(&masked, 0);
@@ -176,6 +194,7 @@ fn parse_mdx_file(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
 
 #[cfg(test)]
 mod tests {
+    use crate::profile::FileClock;
     use crate::repo::WorkspaceFileKind;
     use std::path::{Path, PathBuf};
 
@@ -257,7 +276,7 @@ mod tests {
     fn parse_markdown_file_leaves_tree_empty() {
         let (app, file) = stub_app_and_file(WorkspaceFileKind::Markdown);
         let source = "---\ntitle: Hi\n---\n\n# Heading\n\n[link](./elsewhere)";
-        let facts = parse_markdown_file(&app, &file, source);
+        let facts = parse_markdown_file(&app, &file, source, &mut FileClock::default());
         assert!(
             facts.tree.is_empty(),
             "markdown files skip the tree parser in v1"
@@ -276,7 +295,7 @@ mod tests {
             "import './theme.css';\r\n",
             "<B /><C />",
         );
-        let facts = parse_mdx_file(&app, &file, source);
+        let facts = parse_mdx_file(&app, &file, source, &mut FileClock::default());
         assert_eq!(facts.headings.len(), 1);
         let heading = &facts.headings[0];
         assert_eq!(heading.line.unwrap().get(), 9);
@@ -300,7 +319,7 @@ mod tests {
         let (app, file) = stub_app_and_file(WorkspaceFileKind::Markdown);
         let source =
             "import X from './x';\n```\n# Hidden\n```\n\n  # リンク `<img />`\n[次](./next)";
-        let facts = parse_markdown_file(&app, &file, source);
+        let facts = parse_markdown_file(&app, &file, source, &mut FileClock::default());
         assert!(facts.imports.is_empty());
         assert!(facts.images.is_empty());
         assert_eq!(facts.headings.len(), 1);
@@ -321,7 +340,7 @@ mod tests {
             "</Outer>\n",
             "<Next href='/c' />\n<Image src='/three.png' />",
         );
-        let facts = parse_mdx_file(&app, &file, source);
+        let facts = parse_mdx_file(&app, &file, source, &mut FileClock::default());
         assert_eq!(
             facts
                 .islands
@@ -353,7 +372,7 @@ mod tests {
     fn parse_mdx_file_populates_tree() {
         let (app, file) = stub_app_and_file(WorkspaceFileKind::Mdx);
         let source = "---\ntitle: Hi\n---\n\n# Heading\n\n<Counter client:load />";
-        let facts = parse_mdx_file(&app, &file, source);
+        let facts = parse_mdx_file(&app, &file, source, &mut FileClock::default());
         assert!(
             !facts.tree.is_empty(),
             "mdx body should be tree-parsed in v1"
@@ -364,7 +383,7 @@ mod tests {
     fn parse_mdx_file_extracts_string_href_like_props_as_link_facts() {
         let (app, file) = stub_app_and_file(WorkspaceFileKind::Mdx);
         let source = "---\ntitle: Hi\n---\n\n<LinkCard href=\"/guides/install/\" />\n<Card link=\"./intro/\" />";
-        let facts = parse_mdx_file(&app, &file, source);
+        let facts = parse_mdx_file(&app, &file, source, &mut FileClock::default());
         let targets = facts
             .links
             .iter()
@@ -378,7 +397,7 @@ mod tests {
     fn parse_mdx_file_ignores_expression_href_props_for_v1() {
         let (app, file) = stub_app_and_file(WorkspaceFileKind::Mdx);
         let source = "---\ntitle: Hi\n---\n\n<LinkCard href={route} />";
-        let facts = parse_mdx_file(&app, &file, source);
+        let facts = parse_mdx_file(&app, &file, source, &mut FileClock::default());
 
         assert!(facts.links.is_empty());
     }
@@ -387,7 +406,7 @@ mod tests {
     fn parse_markdown_file_records_frontmatter_non_empty_line_count() {
         let (app, file) = stub_app_and_file(WorkspaceFileKind::Markdown);
         let source = "---\ntitle: Hi\n\n# comment\nsidebar:\n---\n\nBody";
-        let facts = parse_markdown_file(&app, &file, source);
+        let facts = parse_markdown_file(&app, &file, source, &mut FileClock::default());
 
         assert_eq!(facts.frontmatter_non_empty_lines, 3);
     }
@@ -396,7 +415,7 @@ mod tests {
     fn mask_inline_code_image_inline_span_no_longer_reaches_extractor() {
         let (app, file) = stub_app_and_file(WorkspaceFileKind::Mdx);
         let source = "---\ntitle: x\n---\n\nUse `<img />` for raw HTML.\n";
-        let facts = parse_mdx_file(&app, &file, source);
+        let facts = parse_mdx_file(&app, &file, source, &mut FileClock::default());
         assert!(
             facts.images.is_empty(),
             "<img> inside an inline-code span must not reach the image extractor; got: {:?}",
