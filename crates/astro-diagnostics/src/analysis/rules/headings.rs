@@ -1,40 +1,25 @@
 use std::num::NonZeroU32;
 
-use crate::{
-    analysis::{AnalysisContext, Rule, RuleKind},
-    astro::HeadingFact,
-    span::Span,
-    Diagnostic, Severity,
-};
+use crate::{analysis::AnalysisContext, astro::HeadingFact, span::Span, Diagnostic, Severity};
 
-pub(crate) struct HeadingLevelSkippedRule;
+pub(crate) fn heading_level_skipped(
+    context: &AnalysisContext<'_>,
+    rule_id: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for entry in context.analyzed_files() {
+        let Some((prev, curr, line)) = first_level_skip(&entry.facts.headings) else {
+            continue;
+        };
 
-pub(crate) static HEADING_LEVEL_SKIPPED_RULE: HeadingLevelSkippedRule = HeadingLevelSkippedRule;
-
-impl Rule for HeadingLevelSkippedRule {
-    fn kind(&self) -> RuleKind {
-        RuleKind::HeadingLevelSkipped
-    }
-
-    fn run(&self, context: &AnalysisContext<'_>) -> Vec<Diagnostic> {
-        let mut diagnostics = Vec::new();
-
-        for entry in context.analyzed_files() {
-            let Some((prev, curr, line)) = first_level_skip(&entry.facts.headings) else {
-                continue;
-            };
-
-            diagnostics.push(entry.diagnostic(
-                self.id(),
-                Severity::Warning,
-                line,
-                Span::empty(0),
-                format!("Heading level skips from h{prev} to h{curr}."),
-                "Use consecutive heading levels so screen readers can follow the hierarchy.",
-            ));
-        }
-
-        diagnostics
+        diagnostics.push(entry.diagnostic(
+            rule_id,
+            Severity::Warning,
+            line,
+            Span::empty(0),
+            format!("Heading level skips from h{prev} to h{curr}."),
+            "Use consecutive heading levels so screen readers can follow the hierarchy.",
+        ));
     }
 }
 

@@ -16,22 +16,21 @@ use crate::{
     fingerprint,
     repo::{App, Workspace, WorkspaceFileKind},
     span::Span,
-    AppSummary, CheckOptions, Diagnostic, Error, RuleFilter, RuleId, Severity, WorkspaceSummary,
+    AppSummary, CheckOptions, Diagnostic, Error, RuleId, Severity, WorkspaceSummary,
 };
 
 use super::{
     files::{matches_filters, AnalysisFiles, AnalyzedFile},
     paths::{is_content_markdown_file, posix_path},
-    registry::{known_rule_kind, selected_rules},
+    registry::{known_rule, selected_rules, Rule, BROKEN_BUILT_LINK},
     resolve::{collect_import_aliases, ImportAlias},
     routes::{build_route_indexes, RouteIndex},
-    RuleKind,
 };
 
 pub(crate) struct AnalysisContext<'a> {
     workspace: &'a Workspace,
     pub(super) facts: &'a FactsStore,
-    pub(super) rule_filter: &'a RuleFilter,
+    pub(super) rules: Vec<&'static Rule>,
     include_patterns: Vec<Pattern>,
     exclude_patterns: Vec<Pattern>,
     files: AnalysisFiles<'a>,
@@ -84,7 +83,7 @@ impl AnalyzedFile<'_> {
 pub(crate) fn build_context<'a>(
     workspace: &'a Workspace,
     facts: &'a FactsStore,
-    options: &'a CheckOptions,
+    options: &CheckOptions,
 ) -> Result<AnalysisContext<'a>, Error> {
     let include_patterns = compile_patterns(&options.include)?;
     let exclude_patterns = compile_patterns(&options.exclude)?;
@@ -92,10 +91,8 @@ pub(crate) fn build_context<'a>(
     let import_aliases = collect_import_aliases(workspace);
     let overrides = compile_overrides(&options.overrides)?;
     let route_indexes = build_route_indexes(workspace);
-    let built_sites = if selected_rules(&options.rules)?
-        .iter()
-        .any(|rule| rule.kind() == RuleKind::BrokenBuiltLink)
-    {
+    let rules = selected_rules(&options.rules)?;
+    let built_sites = if rules.iter().any(|rule| rule.id == BROKEN_BUILT_LINK) {
         workspace
             .apps
             .iter()
@@ -111,7 +108,7 @@ pub(crate) fn build_context<'a>(
     Ok(AnalysisContext {
         workspace,
         facts,
-        rule_filter: &options.rules,
+        rules,
         include_patterns,
         exclude_patterns,
         files,
@@ -129,7 +126,7 @@ fn compile_overrides(overrides: &[crate::Override]) -> Result<Vec<CompiledOverri
         .iter()
         .map(|entry| {
             for rule_id in &entry.disabled_rules {
-                known_rule_kind(rule_id)?;
+                known_rule(rule_id)?;
             }
             Ok(CompiledOverride {
                 paths: compile_patterns(&entry.paths)?,

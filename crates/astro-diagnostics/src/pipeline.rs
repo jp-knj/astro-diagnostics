@@ -19,6 +19,6 @@ fn check_workspace(root: &Path, options: &CheckOptions) -> Result<CheckReport, E
     let workspace = repo::load_workspace(root)?;
     let facts = astro::collect_facts(&workspace);
     let context = analysis::build_context(&workspace, &facts, options)?;
-    let diagnostics = analysis::run(&context)?;
+    let diagnostics = analysis::run(&context);
     Ok(CheckReport::new(context.workspace_summary(), diagnostics))
 }
