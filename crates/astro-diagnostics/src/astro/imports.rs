@@ -9,9 +9,9 @@ use super::offset::line_number;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ImportFact {
     pub(crate) source: Box<str>,
-    /// Local runtime binding to the original export name. MDX lacks symbol data.
     /// Runtime references outside tag names can hide dynamic call sites.
     pub(crate) escapes: std::collections::BTreeSet<Box<str>>,
+    /// Local runtime binding to the original export name. MDX lacks symbol data.
     pub(crate) bindings: Option<std::collections::BTreeMap<Box<str>, Box<str>>>,
     pub(crate) local_names: Vec<Box<str>>,
     pub(crate) line: Option<NonZeroU32>,

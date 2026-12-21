@@ -21,7 +21,7 @@ pub(super) struct ComponentIndex {
 pub(super) struct PassedProps {
     pub names: BTreeSet<Box<str>>,
     pub call_sites: usize,
-    spread: bool,
+    uncertain: bool,
 }
 
 struct Target {
@@ -80,7 +80,11 @@ impl ComponentIndex {
                         && target.export == "default"
                     {
                         if import.escapes.contains(local) {
-                            index.passed.entry(target.path.clone()).or_default().spread = true;
+                            index
+                                .passed
+                                .entry(target.path.clone())
+                                .or_default()
+                                .uncertain = true;
                         }
                         targets.insert(local.as_ref(), target.path);
                     } else if islands
@@ -140,7 +144,7 @@ impl ComponentIndex {
                         AttributeOrSpread::Shorthand(slot) => {
                             usage.names.insert(slot.raw.trim().into());
                         }
-                        AttributeOrSpread::Spread(_) => usage.spread = true,
+                        AttributeOrSpread::Spread(_) => usage.uncertain = true,
                     }
                 }
             }
@@ -157,7 +161,7 @@ impl ComponentIndex {
         {
             return None;
         }
-        self.passed.get(path).filter(|usage| !usage.spread)
+        self.passed.get(path).filter(|usage| !usage.uncertain)
     }
 
     pub(super) fn interactive(&self, from: &Path, name: &str) -> bool {
