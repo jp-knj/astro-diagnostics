@@ -103,9 +103,10 @@ pub(super) fn extract_markdown_links(body: &str, body_offset: usize) -> Vec<Link
     let mut cursor = 0;
 
     let mut line_cursor = LineCursor::new(body);
-    while let Some(open_bracket_offset) = body[cursor..].find('[') {
+    let bytes = body.as_bytes();
+    while let Some(open_bracket_offset) = memchr::memchr(b'[', &bytes[cursor..]) {
         let open_bracket = cursor + open_bracket_offset;
-        let Some(close_bracket_offset) = body[open_bracket + 1..].find(']') else {
+        let Some(close_bracket_offset) = memchr::memchr(b']', &bytes[open_bracket + 1..]) else {
             break;
         };
         let close_bracket = open_bracket + 1 + close_bracket_offset;

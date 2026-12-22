@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use super::{lexer, warning::ParseWarning};
 
+#[derive(Default)]
 pub(super) struct ParsedMarkdownLike<'a> {
     pub(super) frontmatter: BTreeMap<Box<str>, Box<str>>,
     pub(super) frontmatter_non_empty_lines: usize,
@@ -12,57 +13,46 @@ pub(super) struct ParsedMarkdownLike<'a> {
 }
 
 pub(super) fn parse_markdown_like(source: &str) -> ParsedMarkdownLike<'_> {
+    let plain = ParsedMarkdownLike {
+        body: source,
+        ..ParsedMarkdownLike::default()
+    };
     // Astro tolerates blank lines before the opening fence, so skip them
     // (and count them: frontmatter warnings carry source line numbers).
     let mut fence_start = 0;
-    let mut skipped_lines: u32 = 0;
-    while let Some(line_end) = find_line_end(source, fence_start) {
-        if !source[fence_start..line_end].trim().is_empty() {
-            break;
-        }
-        fence_start = line_end;
-        skipped_lines += 1;
-    }
-
-    let Some(first_line_end) = find_line_end(source, fence_start) else {
-        return ParsedMarkdownLike {
-            frontmatter: BTreeMap::new(),
-            frontmatter_non_empty_lines: 0,
-            body: source,
-            parse_warnings: Vec::new(),
+    let mut skipped_lines = 0;
+    let first_line_end = loop {
+        let Some(end) = find_line_end(source, fence_start) else {
+            return plain;
         };
+        let line = &source[fence_start..end];
+        if trim_line(line) == "---" {
+            break end;
+        }
+        if !line.trim().is_empty() {
+            return plain;
+        }
+        fence_start = end;
+        skipped_lines += 1;
     };
 
-    if trim_line(&source[fence_start..first_line_end]) != "---" {
-        return ParsedMarkdownLike {
-            frontmatter: BTreeMap::new(),
-            frontmatter_non_empty_lines: 0,
-            body: source,
-            parse_warnings: Vec::new(),
-        };
-    }
-
+    // Locate the closing fence before interpreting entries. With no terminator,
+    // the rest of the file is body text and must not produce YAML warnings.
     let mut cursor = first_line_end;
     while let Some(next_line_end) = find_line_end(source, cursor) {
         let line = &source[cursor..next_line_end];
         if trim_line(line) == "---" {
             let block = &source[first_line_end..cursor];
-            return ParsedMarkdownLike {
-                frontmatter: parse_frontmatter_map(block),
-                frontmatter_non_empty_lines: count_non_empty_frontmatter_lines(block),
-                body: &source[next_line_end..],
-                parse_warnings: frontmatter_warnings(block, skipped_lines),
-            };
+            return parse_frontmatter(block, skipped_lines, &source[next_line_end..]);
         }
 
         cursor = next_line_end;
     }
 
     ParsedMarkdownLike {
-        frontmatter: BTreeMap::new(),
-        frontmatter_non_empty_lines: 0,
         body: &source[first_line_end..],
         parse_warnings: vec![ParseWarning::UnterminatedFrontmatter],
+        ..plain
     }
 }
 
@@ -121,8 +111,7 @@ fn find_line_end(source: &str, start: usize) -> Option<usize> {
         return None;
     }
 
-    let remainder = &source[start..];
-    match remainder.find('\n') {
+    match memchr::memchr(b'\n', &source.as_bytes()[start..]) {
         Some(offset) => Some(start + offset + 1),
         None => Some(source.len()),
     }
@@ -132,79 +121,46 @@ fn trim_line(line: &str) -> &str {
     line.trim_end_matches(['\r', '\n'])
 }
 
-fn parse_frontmatter_map(block: &str) -> BTreeMap<Box<str>, Box<str>> {
-    let mut frontmatter = BTreeMap::new();
-
-    for line in block.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-
-        let Some((key, value)) = trimmed.split_once(':') else {
-            continue;
-        };
-
-        let key = key.trim();
-        if key.is_empty() {
-            continue;
-        }
-
-        frontmatter.insert(key.into(), unquote(value.trim()).into());
-    }
-
-    frontmatter
-}
-
-fn count_non_empty_frontmatter_lines(block: &str) -> usize {
-    block.lines().filter(|line| !line.trim().is_empty()).count()
-}
-
-fn frontmatter_warnings(block: &str, lines_before_fence: u32) -> Vec<ParseWarning> {
-    let mut warnings = Vec::new();
-
+fn parse_frontmatter<'a>(
+    block: &str,
+    lines_before_fence: u32,
+    body: &'a str,
+) -> ParsedMarkdownLike<'a> {
+    let mut parsed = ParsedMarkdownLike {
+        body,
+        ..ParsedMarkdownLike::default()
+    };
     for (index, line) in block.lines().enumerate() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() {
             continue;
         }
-        // Indented lines are YAML structure — nested mappings, sequence items,
-        // and block-scalar continuations (`description: >-`) — never top-level
-        // entries, so they must not be validated as `key: value`.
-        if line.starts_with([' ', '\t']) {
+        parsed.frontmatter_non_empty_lines += 1;
+        if trimmed.starts_with('#') {
             continue;
         }
-        // A top-level sequence item is valid YAML.
-        if trimmed.starts_with('-') {
-            continue;
-        }
-        // Flow collections (`{}` placeholder frontmatter, `{a: 1}`, `[...]`)
-        // are valid YAML documents.
-        if trimmed.starts_with(['{', '[']) {
-            continue;
+        if let Some((key, value)) = trimmed.split_once(':') {
+            let key = key.trim();
+            if !key.is_empty() {
+                parsed
+                    .frontmatter
+                    .insert(key.into(), unquote(value.trim()).into());
+                continue;
+            }
         }
 
-        // The block starts one line after the opening `---`, which itself
-        // sits after any skipped blank lines.
-        let line_number = index as u32 + 2 + lines_before_fence;
-
-        if let Some((key, _)) = trimmed.split_once(':') {
-            if key.trim().is_empty() {
-                warnings.push(ParseWarning::InvalidFrontmatterEntry {
-                    line: line_number,
+        // Indented YAML, sequence items and flow collections don't require
+        // a top-level key. Only validate the remaining lines as key/value pairs.
+        if !line.starts_with([' ', '\t']) && !trimmed.starts_with(['-', '{', '[']) {
+            parsed
+                .parse_warnings
+                .push(ParseWarning::InvalidFrontmatterEntry {
+                    line: index as u32 + 2 + lines_before_fence,
                     content: trimmed.into(),
                 });
-            }
-            continue;
         }
-
-        warnings.push(ParseWarning::InvalidFrontmatterEntry {
-            line: line_number,
-            content: trimmed.into(),
-        });
     }
-
-    warnings
+    parsed
 }
 
 fn unquote(value: &str) -> &str {
@@ -237,22 +193,52 @@ tags:
 - one
 - two
 ";
+        let parsed = parse_frontmatter(block, 0, "");
         assert!(
-            frontmatter_warnings(block, 0).is_empty(),
-            "indented continuations, nested keys, and sequence items are valid YAML: {:?}",
-            frontmatter_warnings(block, 0)
+            parsed.parse_warnings.is_empty(),
+            "{:?}",
+            parsed.parse_warnings
         );
+        assert_eq!(parsed.frontmatter_non_empty_lines, 9);
+        assert_eq!(parsed.frontmatter["label"].as_ref(), "チュートリアル");
     }
 
     #[test]
     fn top_level_line_without_colon_is_still_invalid() {
         let block = "title: x\nthis is not yaml\n";
-        let warnings = frontmatter_warnings(block, 0);
+        let warnings = parse_frontmatter(block, 0, "").parse_warnings;
         assert_eq!(warnings.len(), 1);
         // Block line 2 = source line 3 (the opening `---` is source line 1).
         assert!(matches!(
             &warnings[0],
             ParseWarning::InvalidFrontmatterEntry { line: 3, .. }
+        ));
+    }
+
+    #[test]
+    fn comments_and_invalid_entries_count_but_do_not_populate_the_map() {
+        let parsed = parse_markdown_like(
+            "\r\n---\r\n# title: hidden\r\n\t\r\n: missing key\r\ntitle: old\r\ntitle: 'new'\r\n---\r\nBody",
+        );
+        assert_eq!(parsed.body, "Body");
+        assert_eq!(parsed.frontmatter_non_empty_lines, 4);
+        assert_eq!(parsed.frontmatter.len(), 1);
+        assert_eq!(parsed.frontmatter["title"].as_ref(), "new");
+        assert!(matches!(
+            parsed.parse_warnings.as_slice(),
+            [ParseWarning::InvalidFrontmatterEntry { line: 5, .. }]
+        ));
+    }
+
+    #[test]
+    fn unterminated_block_keeps_all_entries_in_the_body() {
+        let parsed = parse_markdown_like("\n---\ntitle: example\ninvalid");
+        assert_eq!(parsed.body, "title: example\ninvalid");
+        assert_eq!(parsed.frontmatter_non_empty_lines, 0);
+        assert!(parsed.frontmatter.is_empty());
+        assert!(matches!(
+            parsed.parse_warnings.as_slice(),
+            [ParseWarning::UnterminatedFrontmatter]
         ));
     }
 

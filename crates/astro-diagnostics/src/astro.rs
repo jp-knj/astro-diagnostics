@@ -330,6 +330,26 @@ mod tests {
     }
 
     #[test]
+    fn mdx_rejects_tag_prefixes_and_keeps_offsets_after_inline_code() {
+        let (app, file) = stub_app_and_file(WorkspaceFileKind::Mdx);
+        let source = concat!(
+            "<header><h2x>skip</h2x></header>\n",
+            "`<h1>skip</h1>`<h2>使い方 `code`</h2>\r\n",
+            "<img-icon />`<img />`<img alt='例'/>[次](./next)\n",
+            "<img",
+        );
+        let facts = parse_mdx_file(&app, &file, source, &mut FileClock::default());
+        assert_eq!(facts.headings.len(), 1);
+        assert_eq!(facts.headings[0].text.as_ref(), "使い方 `code`");
+        assert_eq!(facts.headings[0].line.unwrap().get(), 2);
+        assert_eq!(facts.images.len(), 1);
+        assert_eq!(facts.images[0].span.slice(source), "<img alt='例'/>");
+        assert_eq!(facts.images[0].line.unwrap().get(), 3);
+        assert_eq!(facts.links.len(), 1);
+        assert_eq!(facts.links[0].span.slice(source), "[次](./next)");
+    }
+
+    #[test]
     fn nested_mdx_elements_keep_source_lines_across_siblings_and_attributes() {
         let (app, file) = stub_app_and_file(WorkspaceFileKind::Mdx);
         let source = concat!(

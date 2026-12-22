@@ -141,19 +141,19 @@ pub(super) fn extract_image_tags(body: &str, body_offset: usize) -> Vec<ImageTag
     let mut images = Vec::new();
     let mut cursor = 0;
 
-    while let Some(offset) = body[cursor..].find('<') {
-        cursor += offset;
-        if !looks_like_img_tag_start(bytes, cursor) {
-            cursor += 1;
+    while let Some(offset) = memchr::memmem::find(&bytes[cursor..], b"<img") {
+        let tag_start = cursor + offset;
+        cursor = tag_start + 4;
+        if !matches!(bytes.get(cursor), Some(b) if b.is_ascii_whitespace() || *b == b'/' || *b == b'>')
+        {
             continue;
         }
 
-        let tag_start = cursor;
-        let Some(close_offset) = body[cursor..].find('>') else {
+        let Some(close_offset) = memchr::memchr(b'>', &bytes[cursor..]) else {
             break;
         };
         let tag_end = cursor + close_offset + 1;
-        let contents = &body[cursor + 4..cursor + close_offset];
+        let contents = &body[cursor..cursor + close_offset];
 
         images.push(ImageTagFact {
             has_width: tag_has_attribute(contents, "width"),
@@ -169,11 +169,6 @@ pub(super) fn extract_image_tags(body: &str, body_offset: usize) -> Vec<ImageTag
     }
 
     images
-}
-
-fn looks_like_img_tag_start(bytes: &[u8], i: usize) -> bool {
-    bytes[i..].starts_with(b"<img")
-        && matches!(bytes.get(i + 4), Some(b) if b.is_ascii_whitespace() || *b == b'/' || *b == b'>')
 }
 
 /// Skips quoted and `{...}` values so attribute *values* aren't matched as names.

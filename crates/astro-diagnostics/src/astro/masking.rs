@@ -18,24 +18,31 @@ pub(super) struct MarkdownBody {
 /// Make one full-length buffer and collect line-based facts while the fence
 /// state, source offset and line number are already known.
 pub(super) fn scan_markdown(source: &str, body: &str, mdx: bool) -> MarkdownBody {
-    let prefix = &source[..source.len() - body.len()];
-    let mut masked = String::with_capacity(source.len());
-    push_masked_line(&mut masked, prefix);
-    let first_line = memchr::memchr_iter(b'\n', prefix.as_bytes()).count() as u32 + 1;
+    let (mut masked, mut number) = mask_prefix(source, body.len());
     let mut active_fence = None;
     let mut headings = Vec::new();
     let mut imports = Vec::new();
     let mut collector = ImportCollector::default();
 
-    for (i, line) in body.split_inclusive('\n').enumerate() {
-        let trimmed = line.trim_start();
+    // Each iteration preserves the byte length of one line.
+    // The output length is also the absolute offset of the next line.
+    while masked.len() < source.len() {
+        let remaining = &source[masked.len()..];
+        number += 1;
+        if remaining.starts_with('\n') {
+            masked.push('\n');
+            continue;
+        }
         if let Some((marker, length)) = active_fence {
-            push_masked_line(&mut masked, line);
-            if is_closing_fence(trimmed, marker, length) {
+            let line = push_masked_line(&mut masked, remaining);
+            if is_closing_fence(line.trim_start(), marker, length) {
                 active_fence = None;
             }
             continue;
         }
+        let end = memchr::memchr(b'\n', remaining.as_bytes()).map_or(remaining.len(), |i| i + 1);
+        let line = &remaining[..end];
+        let trimmed = line.trim_start();
         if let Some(fence) = opening_fence(trimmed) {
             active_fence = Some(fence);
             push_masked_line(&mut masked, line);
@@ -47,7 +54,6 @@ pub(super) fn scan_markdown(source: &str, body: &str, mdx: bool) -> MarkdownBody
         if trimmed.is_empty() {
             continue;
         }
-        let number = first_line + i as u32;
         if trimmed.starts_with('#') {
             if let Some(heading) = markdown_heading(trimmed, number) {
                 headings.push(heading);
@@ -73,47 +79,36 @@ pub(super) fn scan_markdown(source: &str, body: &str, mdx: bool) -> MarkdownBody
 /// (so `` `x` `` can contain single backticks).
 fn push_inline_code_masked(output: &mut String, line: &str) {
     let bytes = line.as_bytes();
-    let mut i = 0;
-
-    while let Some(next) = memchr::memchr(b'`', &bytes[i..]) {
-        output.push_str(&line[i..i + next]);
-        i += next;
-
-        // Count the backtick run starting at `i`.
-        let run_start = i;
-        while i < bytes.len() && bytes[i] == b'`' {
-            i += 1;
+    // Copy the delimiters together with the adjacent prose. An unmatched
+    // opening run stays in the untouched tail of the line.
+    let mut copied = 0;
+    let mut cursor = 0;
+    'spans: while let Some(next) = memchr::memchr(b'`', &bytes[cursor..]) {
+        let open = cursor + next;
+        let content = backtick_run_end(bytes, open);
+        let length = content - open;
+        cursor = content;
+        while let Some(next) = memchr::memchr(b'`', &bytes[cursor..]) {
+            let close = cursor + next;
+            cursor = backtick_run_end(bytes, close);
+            if cursor - close == length {
+                output.push_str(&line[copied..content]);
+                push_spaces(output, close - content);
+                copied = close;
+                continue 'spans;
+            }
         }
-        let run_len = i - run_start;
-        let content_start = i;
-
-        // Find the closing run of exactly `run_len` backticks on this line.
-        let mut scan = content_start;
-        let close_start = loop {
-            let Some(next) = memchr::memchr(b'`', &bytes[scan..]) else {
-                break None;
-            };
-            scan += next;
-            let candidate = scan;
-            while scan < bytes.len() && bytes[scan] == b'`' {
-                scan += 1;
-            }
-            if scan - candidate == run_len {
-                break Some(candidate);
-            }
-        };
-
-        let Some(close_start) = close_start else {
-            output.push_str(&line[run_start..]);
-            return;
-        };
-
-        output.push_str(&line[run_start..content_start]);
-        push_spaces(output, close_start - content_start);
-        output.push_str(&line[close_start..close_start + run_len]);
-        i = close_start + run_len;
+        break;
     }
-    output.push_str(&line[i..]);
+    output.push_str(&line[copied..]);
+}
+
+fn backtick_run_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = start + 1;
+    while bytes.get(end) == Some(&b'`') {
+        end += 1;
+    }
+    end
 }
 
 /// Rebuilds a full-length masked source from an already-masked body: the
@@ -121,9 +116,7 @@ fn push_inline_code_masked(output: &mut String, line: &str) {
 /// masked body is appended. Running extractors on the result makes every span
 /// and line number source-absolute without per-extractor offset bookkeeping.
 pub(super) fn splice_masked_body(source: &str, masked_body: &str) -> String {
-    let prefix_len = source.len() - masked_body.len();
-    let mut output = String::with_capacity(source.len());
-    push_masked_line(&mut output, &source[..prefix_len]);
+    let (mut output, _) = mask_prefix(source, masked_body.len());
     output.push_str(masked_body);
     debug_assert_eq!(output.len(), source.len());
     output
@@ -144,15 +137,33 @@ fn is_closing_fence(line: &str, marker: u8, minimum_length: usize) -> bool {
     length >= minimum_length && line[length..].trim().is_empty()
 }
 
-fn push_masked_line(output: &mut String, line: &str) {
-    // A UTF-8 byte becomes one ASCII space. Preserve even embedded CRs.
+/// Blank one line and return its original text for the closing fence check.
+/// Preserve every CR, including embedded ones. Only LF ends a line.
+fn push_masked_line<'a>(output: &mut String, source: &'a str) -> &'a str {
     let mut start = 0;
-    for end in memchr::memchr2_iter(b'\r', b'\n', line.as_bytes()) {
-        push_spaces(output, end - start);
-        output.push(char::from(line.as_bytes()[end]));
-        start = end + 1;
+    while let Some(next) = memchr::memchr2(b'\r', b'\n', &source.as_bytes()[start..]) {
+        push_spaces(output, next);
+        let byte = source.as_bytes()[start + next];
+        output.push(char::from(byte));
+        start += next + 1;
+        if byte == b'\n' {
+            return &source[..start];
+        }
     }
-    push_spaces(output, line.len() - start);
+    push_spaces(output, source.len() - start);
+    source
+}
+
+fn mask_prefix(source: &str, body_len: usize) -> (String, u32) {
+    let mut output = String::with_capacity(source.len());
+    let mut prefix = &source[..source.len() - body_len];
+    let mut count = 0;
+    while !prefix.is_empty() {
+        let line = push_masked_line(&mut output, prefix);
+        prefix = &prefix[line.len()..];
+        count += u32::from(line.ends_with('\n'));
+    }
+    (output, count)
 }
 
 fn push_spaces(output: &mut String, mut count: usize) {
@@ -171,6 +182,34 @@ mod tests {
 
     fn mask_fenced_code_blocks(source: &str) -> String {
         scan_markdown(source, source, false).masked
+    }
+
+    #[test]
+    fn only_a_matching_fence_closes_the_block() {
+        let source = concat!(
+            "　~~~~mdx\r\n\n~~~\n# Short\n````\n# Wrong marker\n",
+            "~~~~ more\n# Trailing text\n　~~~~~\t\r\n# Visible",
+        );
+        let body = scan_markdown(source, source, true);
+        assert_eq!(body.masked.len(), source.len());
+        assert_eq!(body.masked.trim(), "# Visible");
+        assert_eq!(body.headings.len(), 1);
+        assert_eq!(body.headings[0].line.unwrap().get(), 10);
+    }
+
+    #[test]
+    fn unfinished_fence_blanks_the_last_line_without_adding_a_newline() {
+        let source = "```\n\r日\r# Hidden";
+        assert_eq!(mask_fenced_code_blocks(source), "   \n\r   \r        ");
+    }
+
+    #[test]
+    fn unmatched_inline_run_preserves_the_tail_after_a_complete_span() {
+        let source = "é `ok` ``a `b` <Visible />";
+        assert_eq!(
+            mask_fenced_code_blocks(source),
+            "é `  ` ``a `b` <Visible />"
+        );
     }
 
     #[test]
