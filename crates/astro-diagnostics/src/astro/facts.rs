@@ -95,7 +95,9 @@ enum Mode {
     Session,
 }
 
-pub(crate) type Extracted = (Option<crate::FileFacts>, Option<Page>, Box<str>);
+// Every source has an ordered result slot. Only native modules need
+// storage for a FileFacts, which is much larger than a Markdown record.
+pub(crate) type Extracted = (Option<Box<crate::FileFacts>>, Option<Page>, Box<str>);
 
 fn decode_source(bytes: Vec<u8>) -> Result<String, std::string::FromUtf8Error> {
     // The SIMD validator borrows its input. Copy only for non-ASCII sources
@@ -142,7 +144,7 @@ pub(crate) fn extract_file(
                 ))),
                 _ => None,
             };
-            (snapshot, page, source.into_boxed_str())
+            (snapshot.map(Box::new), page, source.into_boxed_str())
         }
         Err(message) => {
             if let Some(t) = &mut timer.0 {
@@ -169,13 +171,12 @@ pub(crate) fn extract_file(
                 )),
                 _ => None,
             };
-            (snapshot, page, "".into())
+            (snapshot.map(Box::new), page, "".into())
         }
     }
 }
 
 fn collect(workspace: &Workspace, mode: Mode, r: &mut Recorder<'_>) -> FactsStore {
-    use rayon::prelude::*;
     let include_pages = mode != Mode::Sources;
 
     let files = workspace
@@ -188,8 +189,12 @@ fn collect(workspace: &Workspace, mode: Mode, r: &mut Recorder<'_>) -> FactsStor
             WorkspaceFileKind::Astro | WorkspaceFileKind::Component => true,
         })
         .collect::<Vec<_>>();
-    let extract = |&file: &&WorkspaceFile, timing: Option<&mut crate::profile::FileTiming>| {
-        FileClock::read(file, timing, |input, timer| {
+    let mut extracted = crate::sources::process(
+        &files,
+        r,
+        crate::sources::Batch::Fresh,
+        |file| file,
+        |_, file, input, timer| {
             let (snapshot, page, source) = extract_file(file, input, timer);
             match mode {
                 Mode::Sources => (snapshot, None, Box::default()),
@@ -198,40 +203,30 @@ fn collect(workspace: &Workspace, mode: Mode, r: &mut Recorder<'_>) -> FactsStor
                 }
                 _ => (snapshot, page, source),
             }
-        })
-    };
-    let extracted: Vec<_> = r.files(files.len(), |timings| match timings {
-        Some(slots) => files
-            .par_iter()
-            .zip(slots)
-            .map(|(file, t)| extract(file, Some(t)))
-            .collect(),
-        None => files.par_iter().map(|file| extract(file, None)).collect(),
-    });
+        },
+    );
     let mut store = r.phase("index", |r| {
-        let mut snapshots = Vec::new();
-        let mut pages = Vec::new();
-        for (file, (snapshot, page, source)) in files.into_iter().zip(extracted) {
-            if let Some(snapshot) = snapshot {
-                snapshots.push(snapshot);
-            }
-            if include_pages {
-                pages.push((file, page, source));
-            }
-        }
+        // Native modules get their sorted FileIds first. Leave the page
+        // and source in input order for the inventory pass below.
+        let snapshots: Vec<_> = extracted
+            .iter_mut()
+            .filter_map(|slot| slot.as_mut().expect("fresh source").0.take())
+            .map(|snapshot| *snapshot)
+            .collect();
         r.count("modules", snapshots.len());
         let mut store = FactsStore {
             analysis: crate::WorkspaceAnalysis::from_files(snapshots),
             ..FactsStore::default()
         };
         if include_pages {
-            store.records = inventory(workspace, &mut store.analysis.index);
-            for (file, page, source) in pages {
-                let id = store.id(&file.relative_path).expect("indexed source");
-                let record = &mut store.records[id.0];
+            let mut sources = extracted.into_iter();
+            store.records = inventory(workspace, &mut store.analysis.index, |_, record| {
+                let (_, page, source) =
+                    sources.next().flatten().expect("source in inventory order");
                 record.page = page;
                 record.source = Some(source);
-            }
+            });
+            debug_assert_eq!(sources.len(), 0);
         }
         store
     });
@@ -266,9 +261,12 @@ pub(crate) fn mdx_pages<'a>(
     })
 }
 
+/// Initialize source records in workspace order as their IDs become known.
+/// Public assets have an ID and position but never consume a source.
 pub(crate) fn inventory(
     workspace: &Workspace,
     index: &mut crate::facts::FileIndex,
+    mut init: impl FnMut(&WorkspaceFile, &mut FileRecord),
 ) -> Vec<FileRecord> {
     let count = workspace.file_count();
     index.reserve(count);
@@ -282,7 +280,11 @@ pub(crate) fn inventory(
                 }
                 _ => index.register(&file.relative_path),
             };
-            records[id.0].position = (a, i);
+            let record = &mut records[id.0];
+            record.position = (a, i);
+            if file.kind != WorkspaceFileKind::PublicAsset {
+                init(file, record);
+            }
         }
     }
     records
@@ -393,6 +395,34 @@ mod tests {
 
         assert_eq!(facts.records.iter().filter(|r| r.page.is_some()).count(), 4);
         assert_eq!(render_snapshot(&workspace, &facts), expected_snapshot());
+    }
+
+    #[test]
+    fn session_keeps_sources_with_their_paths_across_apps_and_assets() {
+        let root = fixture_root("monorepo-two-apps");
+        let mut workspace = load_workspace(&root).unwrap();
+        // Force inventory order to differ from the sorted module IDs.
+        workspace.apps.reverse();
+        let asset = Path::new("apps/web/public/unread.svg");
+        workspace.apps[0].files.insert(
+            1,
+            WorkspaceFile {
+                absolute_path: root.join(asset),
+                relative_path: asset.into(),
+                kind: WorkspaceFileKind::PublicAsset,
+            },
+        );
+        let store = collect_session(&workspace, &mut Recorder::default());
+        for file in workspace.apps.iter().flat_map(|app| &app.files) {
+            let id = store.id(&file.relative_path).unwrap();
+            if file.relative_path == asset {
+                assert!(store.source(id).is_none());
+                assert!(store.page(id).is_none());
+            } else {
+                let expected = std::fs::read_to_string(&file.absolute_path).unwrap();
+                assert_eq!(store.source(id), Some(expected.as_str()));
+            }
+        }
     }
 
     fn fixture_root(name: &str) -> PathBuf {

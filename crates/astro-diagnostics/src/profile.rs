@@ -51,7 +51,8 @@ pub struct Phase {
     pub caches: BTreeMap<&'static str, CacheTiming>,
 }
 
-/// One source read. The named steps partition `wall_ns`. Extraction includes
+/// One source read. The named steps partition `wall_ns`, excluding time
+/// waiting in the parse queue between stages. Extraction includes
 /// remaining work such as lowering, walks and constructing owned facts.
 #[derive(Debug, Default, Serialize)]
 pub struct FileTiming {
@@ -187,11 +188,11 @@ impl Recorder<'_> {
         }
     }
 
-    // Each parallel task owns its slot, including unchanged files that
-    // filter_map omits from the changed-facts collection.
+    // Each source owns its slot even when the previous facts are reused.
     pub(crate) fn files<T>(
         &mut self,
         len: usize,
+        readers: usize,
         run: impl FnOnce(Option<&mut [FileTiming]>) -> T,
     ) -> T {
         self.phase("sources", |r| {
@@ -203,6 +204,7 @@ impl Recorder<'_> {
             phase.files.sort_by(|a, b| a.path.cmp(&b.path));
             phase.work_ns = Some(phase.files.iter().map(|f| f.wall_ns).sum());
             phase.counts.insert("read", len);
+            phase.counts.insert("readers", readers);
             for status in ["parsed", "reused", "unreadable"] {
                 phase.counts.insert(
                     status,
@@ -218,14 +220,10 @@ impl Recorder<'_> {
 pub(crate) struct FileClock<'a>(pub(crate) Option<&'a mut FileTiming>);
 
 impl FileClock<'_> {
-    pub(crate) fn read<T>(
-        file: &WorkspaceFile,
-        timing: Option<&mut FileTiming>,
-        run: impl FnOnce(std::io::Result<Vec<u8>>, &mut FileClock<'_>) -> T,
-    ) -> T {
+    pub(crate) fn read(&mut self, file: &WorkspaceFile) -> std::io::Result<Vec<u8>> {
         use crate::repo::WorkspaceFileKind;
-        let Some(t) = timing else {
-            return run(std::fs::read(&file.absolute_path), &mut FileClock(None));
+        let Some(t) = &mut self.0 else {
+            return std::fs::read(&file.absolute_path);
         };
         t.path = file.relative_path.to_string_lossy().into_owned();
         t.kind = match file.kind {
@@ -240,12 +238,26 @@ impl FileClock<'_> {
         let input = std::fs::read(&file.absolute_path);
         t.read_ns = elapsed(start);
         t.bytes = input.as_ref().map_or(0, Vec::len);
-        let result = run(input, &mut FileClock(Some(t)));
-        t.wall_ns = elapsed(start);
-        if t.status == "reused" {
-            t.compare_ns = t.wall_ns - t.read_ns;
-            return result;
+        input
+    }
+
+    pub(crate) fn reused(&mut self) {
+        if let Some(t) = &mut self.0 {
+            t.status = "reused";
+            t.wall_ns = t.read_ns + t.compare_ns;
         }
+    }
+
+    pub(crate) fn extract<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        if self.0.is_none() {
+            return run(self);
+        }
+        let start = Instant::now();
+        let result = run(self);
+        let t = self.0.as_mut().expect("timed source");
+        // A queued parse may start on another worker. Its wait belongs
+        // to the enclosing sources phase, not to the extractor's work.
+        t.wall_ns = t.read_ns + t.compare_ns + elapsed(start);
         t.extract_ns = t.wall_ns.saturating_sub(
             t.read_ns
                 + t.compare_ns
