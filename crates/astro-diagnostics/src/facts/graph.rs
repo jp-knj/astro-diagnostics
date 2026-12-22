@@ -29,6 +29,18 @@ pub(crate) struct FileIndex {
 }
 
 impl FileIndex {
+    pub(super) fn from_modules(files: &[FileFacts]) -> Self {
+        let paths = files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.path.clone(), FileId(i)))
+            .collect();
+        Self {
+            paths,
+            modules: files.len(),
+        }
+    }
+
     pub(crate) fn id(&self, path: &Path) -> Option<FileId> {
         self.paths.get(path).copied()
     }
@@ -78,26 +90,37 @@ pub struct WorkspaceAnalysis {
 impl WorkspaceAnalysis {
     pub(crate) fn from_files(mut files: Vec<FileFacts>) -> Self {
         files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        let paths = files
-            .iter()
-            .enumerate()
-            .map(|(i, f)| (f.path.clone(), FileId(i)))
-            .collect();
         let links = files.iter().map(|_| FileLinks::default()).collect();
         let recipes = files
             .iter_mut()
             .map(|f| std::mem::take(&mut f.recipes))
             .collect();
         Self {
-            index: FileIndex {
-                paths,
-                modules: files.len(),
-            },
+            index: FileIndex::from_modules(&files),
             files,
             recipes,
             links,
             ..Self::default()
         }
+    }
+
+    /// Module IDs and resolution inputs are unchanged. Only the owners of
+    /// MDX import lists may have moved. Their targets still use module IDs.
+    pub(super) fn replace_page_index(&mut self, index: FileIndex) {
+        if !self.mdx_imports.is_empty() {
+            let mut imports = Vec::with_capacity(index.paths.len());
+            imports.resize_with(index.paths.len(), Box::default);
+            for (path, old) in &self.index.paths {
+                let links = &mut self.mdx_imports[old.0];
+                if !links.is_empty() {
+                    if let Some(new) = index.id(path) {
+                        imports[new.0] = std::mem::take(links);
+                    }
+                }
+            }
+            self.mdx_imports = imports;
+        }
+        self.index = index;
     }
     pub(crate) fn discard_update_state(&mut self) {
         use rayon::prelude::*;

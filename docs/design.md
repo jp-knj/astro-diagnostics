@@ -262,9 +262,19 @@ Hash maps are used for lookup.
 `update` reads the paths supplied by a watcher. `refresh` discovers the
 workspace again and compares bytes with the last readable source before
 validating UTF-8. Equal timestamps or file sizes cannot hide edits. New
-paths, removals and configuration changes trigger discovery. If the inventory
-or import aliases change, the session relinks all modules and reuses
-unchanged parses within the same app.
+paths, removals and configuration changes trigger discovery. An `update`
+resolves the entire watcher batch against the new IDs. It also reads sources
+without reusable text, including new files, changes of app or file kind and
+previously unreadable inputs. A directory or ambiguous path falls back to a
+full comparison. Callers with incomplete notifications must use `refresh`.
+
+When only Markdown, MDX or public asset paths change, the sorted module IDs
+stay stable. With the same workspace and app roots and import aliases, the
+session moves MDX import lists to their new page IDs and keeps the linked
+modules and evaluated values. It clears reverse dependencies, component
+usage and diagnostic caches that contain page IDs. Module edits in the same
+batch still invalidate dependents. Changes to the set of native modules or
+to import aliases within a workspace require a full relink.
 
 For an ordinary source edit, the session follows imports and re-exports
 back to their consumers, including imports of previously missing bindings.
@@ -377,6 +387,9 @@ format is independent of the diagnostic and baseline schemas.
   and the number of modules evaluated. Updates record `reparsed` and
   `evaluated` from the matching `WorkspaceUpdate`, including attempts
   on unreadable files, plus `rebuilt` (0 or 1) for inventory changes.
+  After rediscovery, `update.counts.skipped_sources` counts sources kept
+  without a read. The `sources` phase counts a file as `reused` only after
+  reading it and confirming that its bytes match.
   During a native update, `recompute/escapes` counts the modules whose
   resolved references were inspected after linking. Empty maps and lists
   are omitted.
@@ -412,7 +425,9 @@ Set `ASTRO_BENCH_PROFILE_DIR` to save separate JSON profiles after
 the timed benchmark. Use an output directory outside the input checkout.
 The benchmark records a one-shot check, opening a session, first and
 repeated checks and a refresh. For the generated site it also records the
-page and shared-module updates and their checks.
+page and shared-module updates and their checks. The `add_mdx` and
+`remove_mdx` profiles verify that the session reads one source on addition
+and zero on removal, while retaining the native module graph.
 
 ```sh
 ASTRO_BENCH_PROFILE_DIR="$PWD/target/profiles" RAYON_NUM_THREADS=4 cargo bench --locked -p astro-diagnostics --bench workspace

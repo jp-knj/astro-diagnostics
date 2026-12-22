@@ -36,8 +36,11 @@ background watcher and writes no cache to disk.
 
 - **`update`** takes the complete list of changed workspace-relative paths
   since the previous successful reply. Include both paths of a rename.
-  Unknown paths, removals and config files trigger rediscovery. An empty
-  list means no sources changed. Omitted edits can leave stale facts.
+  Unknown paths, removals and config files trigger rediscovery. The session
+  then reads the listed sources and any new, reclassified or previously
+  unreadable sources. A directory event triggers a full comparison. An
+  empty list means no sources changed. Omitted edits can leave stale facts
+  even when rediscovery runs.
 - **`refresh`** rediscovers files and compares their contents. Use it when
   events may have been missed or an external tsconfig dependency changes.
 
@@ -55,6 +58,7 @@ The reply includes `report` (the same JSON object as `check --json -`),
 `exit_code` (0 or 1 using the configured severity) and `update`. An initial
 open returns `"update":null`. Subsequent replies include counts for
 `reparsed` and `evaluated`, and a `rebuilt` flag for inventory changes.
+Adding a Markdown page can set `rebuilt` to true with zero modules evaluated.
 Invalid requests and failed checks return `exit_code` 2 and an `error`
 string. The next valid request starts from disk so a missed edit cannot
 survive a failed request. Closing stdin ends the process with status 0.

@@ -159,6 +159,28 @@ fn save_profiles(root: &Path, generated: bool) {
         fs::write(&path, original).unwrap();
         session.update([file]).unwrap();
     }
+
+    let page = "src/pages/added.mdx";
+    for (name, add) in [("add_mdx", true), ("remove_mdx", false)] {
+        if add {
+            fs::write(root.join(page), "# New page\n\n[link](./missing.md)").unwrap();
+        } else {
+            fs::remove_file(root.join(page)).unwrap();
+        }
+        let update = session.update_profiled([page]).unwrap();
+        let sources = update
+            .profile
+            .root
+            .children
+            .iter()
+            .find(|p| p.name == "sources")
+            .unwrap();
+        assert_eq!(sources.counts["read"], usize::from(add));
+        let change = save(&dir, name, update);
+        assert!(change.rebuilt && change.evaluated.is_empty());
+        let report = session.check(&request.options).unwrap();
+        assert_eq!(render_json(&report), render_json(&check(&request).unwrap()));
+    }
 }
 
 fn save<T>(dir: &Path, name: &str, result: Profiled<T>) -> T {

@@ -1,5 +1,5 @@
 //! Incremental analysis for callers that keep a workspace open across edits.
-use super::{evaluate, FileFacts, FileId, WorkspaceAnalysis};
+use super::{evaluate, FileFacts, FileId, FileIndex, WorkspaceAnalysis};
 use crate::{
     analysis::{
         resolve::{collect_import_aliases, ImportAlias, ModuleResolver},
@@ -11,7 +11,7 @@ use crate::{
     },
     pipeline::check_facts,
     profile::{self, Profiled, Recorder},
-    repo::{load_workspace, Workspace, WorkspaceFileKind},
+    repo::{load_workspace, App, Workspace, WorkspaceFile, WorkspaceFileKind},
     CheckOptions, CheckReport, Error, SharedDiagnostic,
 };
 use std::{
@@ -144,8 +144,9 @@ impl WorkspaceSession {
         report
     }
 
-    /// Re-read the specified workspace-relative paths. Include both ends of
-    /// renames. Unknown paths, config files and removals trigger discovery.
+    /// Supply every changed workspace-relative path, including both ends of
+    /// renames. Rediscovery also reads new or reclassified sources. Use
+    /// [`Self::refresh`] if any events may have been missed.
     pub fn update(
         &mut self,
         paths: impl IntoIterator<Item = impl AsRef<Path>>,
@@ -153,7 +154,7 @@ impl WorkspaceSession {
         self.update_with(paths, &mut Recorder::default())
     }
 
-    /// Measure an update, including a full refresh if rediscovery is required.
+    /// Measure an update, including rediscovery if required.
     pub fn update_profiled(
         &mut self,
         paths: impl IntoIterator<Item = impl AsRef<Path>>,
@@ -166,31 +167,38 @@ impl WorkspaceSession {
         paths: impl IntoIterator<Item = impl AsRef<Path>>,
         r: &mut Recorder<'_>,
     ) -> Result<WorkspaceUpdate, Error> {
-        let mut positions = BTreeSet::new();
-        for input in paths {
+        // Keep the complete batch. Discovery may renumber even the files
+        // that appeared before the first addition or removal in the list.
+        let paths: Vec<_> = paths.into_iter().collect();
+        let changed = paths.iter().map(|input| {
             let path = input.as_ref();
-            let Some(id) = self.store.id(path) else {
-                return self.refresh_with(r);
-            };
-            let (a, i) = self.store.records[id.0].position;
-            let file = &self.workspace.apps[a].files[i];
-            if file.kind == WorkspaceFileKind::PublicAsset {
-                return self.refresh_with(r);
+            path.strip_prefix(".").unwrap_or(path)
+        });
+        let ids: Option<Vec<_>> = changed.clone().map(|p| self.store.id(p)).collect();
+        if let Some(mut positions) = ids {
+            positions.sort_unstable();
+            positions.dedup();
+            if positions.iter().all(|&id| self.is_current_source(id)) {
+                let update = self.apply(&positions, false, r);
+                update.record(r);
+                return Ok(update);
             }
-            // Do not follow a symlink installed in place of a file or parent.
-            if !file.absolute_path.is_file()
-                || !file
-                    .absolute_path
-                    .canonicalize()
-                    .is_ok_and(|p| p == file.absolute_path)
-            {
-                return self.refresh_with(r);
-            }
-            positions.insert(id);
         }
-        let update = self.apply(&positions.into_iter().collect::<Vec<_>>(), false, r);
-        update.record(r);
-        Ok(update)
+        let workspace = r.phase("discovery", |_| load_workspace(&self.workspace.root))?;
+        let changed: Vec<_> = changed.collect();
+        Ok(self.refresh_selected(workspace, Some(&changed), r))
+    }
+
+    fn is_current_source(&self, id: FileId) -> bool {
+        let (a, i) = self.store.records[id.0].position;
+        let file = &self.workspace.apps[a].files[i];
+        // Do not follow a symlink installed in place of a file or parent.
+        file.kind != WorkspaceFileKind::PublicAsset
+            && file.absolute_path.is_file()
+            && file
+                .absolute_path
+                .canonicalize()
+                .is_ok_and(|p| p == file.absolute_path)
     }
 
     /// Discover additions, removals and config changes, then compare source
@@ -214,13 +222,29 @@ impl WorkspaceSession {
         workspace: Workspace,
         r: &mut Recorder<'_>,
     ) -> WorkspaceUpdate {
+        self.refresh_selected(workspace, None, r)
+    }
+
+    fn refresh_selected(
+        &mut self,
+        workspace: Workspace,
+        changed: Option<&[&Path]>,
+        r: &mut Recorder<'_>,
+    ) -> WorkspaceUpdate {
         let rebuilt = !same_inventory(&self.workspace, &workspace);
-        if rebuilt {
-            r.phase("reindex", |_| self.reindex(&workspace));
-        }
         let aliases = r.phase("aliases", |_| collect_import_aliases(&workspace));
         let relink = if rebuilt {
-            true
+            let keep_modules = workspace.root == self.workspace.root
+                && aliases == self.store.analysis.import_aliases
+                && same_modules(&self.workspace, &workspace);
+            r.phase("reindex", |_| {
+                if keep_modules {
+                    self.reindex_pages(&workspace);
+                } else {
+                    self.reindex(&workspace);
+                }
+            });
+            !keep_modules
         } else if workspace.root == self.workspace.root {
             aliases != self.store.analysis.import_aliases
         } else {
@@ -230,11 +254,52 @@ impl WorkspaceSession {
         };
         self.workspace = workspace;
         self.store.analysis.import_aliases = aliases;
-        let positions = self.store.sources(&self.workspace);
+        let mut positions = self.store.sources(&self.workspace);
+        if let Some(paths) = changed {
+            let total = positions.len();
+            self.select_changes(paths, &mut positions);
+            r.count("skipped_sources", total - positions.len());
+        }
         let mut update = self.apply(&positions, relink, r);
         update.rebuilt = rebuilt;
         update.record(r);
         update
+    }
+
+    /// Resolve watcher paths against the new inventory. A directory or
+    /// ambiguous spelling can stand for multiple entries, so keep the full
+    /// comparison in that case. Never infer equality from metadata.
+    fn select_changes(&self, paths: &[&Path], positions: &mut Vec<FileId>) {
+        let mut selected = vec![false; self.store.records.len()];
+        for &path in paths {
+            if let Some(id) = self.store.id(path) {
+                selected[id.0] = true;
+                continue;
+            }
+            // Removed files and configuration inputs have no source ID.
+            if !path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                return;
+            }
+            let absolute = self.workspace.root.join(path);
+            match absolute.canonicalize() {
+                Ok(p) if p != absolute || p.is_dir() => return,
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return,
+                _ => {}
+            }
+        }
+        positions.retain(|&id| {
+            // New or reclassified files have no retained text. Also retry
+            // unreadable inputs, whose empty placeholder is not a cache hit.
+            selected[id.0]
+                || match self.store.source(id) {
+                    None => true,
+                    Some("") => !self.can_reuse(id, &[]),
+                    Some(_) => false,
+                }
+        });
     }
 
     /// Equal inventories give the same file IDs. Verify the existing edges
@@ -273,6 +338,18 @@ impl WorkspaceSession {
             })
     }
 
+    // Page and asset edits can renumber MDX callers and change link targets
+    // without affecting the native graph. Source edits in the same batch
+    // still go through the normal dependency invalidation in apply().
+    fn reindex_pages(&mut self, next: &Workspace) {
+        let mut index = FileIndex::from_modules(&self.store.analysis.files);
+        self.reindex_records(next, &mut index);
+        self.store.analysis.replace_page_index(index);
+        self.importers = None;
+        self.store.components.take();
+        *self.diagnostics.get_mut().unwrap() = DiagnosticCache::default();
+    }
+
     // A new candidate can make any previously resolved or missing import
     // ambiguous. Rebuild file IDs and links, but preserve unchanged parses.
     fn reindex(&mut self, next: &Workspace) {
@@ -283,26 +360,24 @@ impl WorkspaceSession {
             files.push(Some(file));
         }
         let mut snapshots = Vec::new();
-        for app in &next.apps {
-            for file in &app.files {
-                if matches!(
-                    file.kind,
-                    WorkspaceFileKind::Component | WorkspaceFileKind::Astro
-                ) {
-                    let path = &file.relative_path;
-                    snapshots.push(
-                        current
-                            .index
-                            .module(path)
-                            .and_then(|id| files[id].take())
-                            .unwrap_or_else(|| super::extract::empty(path, "")),
-                    );
-                }
-            }
+        for file in next.apps.iter().flat_map(modules) {
+            let path = &file.relative_path;
+            snapshots.push(
+                current
+                    .index
+                    .module(path)
+                    .and_then(|id| files[id].take())
+                    .unwrap_or_else(|| super::extract::empty(path, "")),
+            );
         }
         let mut analysis = WorkspaceAnalysis::from_files(snapshots);
-        self.store.records = inventory(next, &mut analysis.index, |file, record| {
-            let Some(old) = current.index.id(&file.relative_path) else {
+        self.reindex_records(next, &mut analysis.index);
+        self.store.analysis = analysis;
+    }
+
+    fn reindex_records(&mut self, next: &Workspace, index: &mut FileIndex) {
+        self.store.records = inventory(next, index, |file, record| {
+            let Some(old) = self.store.analysis.index.id(&file.relative_path) else {
                 return;
             };
             let previous = &mut self.store.records[old.0];
@@ -314,7 +389,6 @@ impl WorkspaceSession {
                 record.page = previous.page.take();
             }
         });
-        *current = analysis;
     }
 
     fn can_reuse(&self, id: FileId, bytes: &[u8]) -> bool {
@@ -604,6 +678,23 @@ fn expand(changed: &mut BTreeSet<usize>, importers: &[Importers]) {
             }
         }
     }
+}
+
+fn modules(app: &App) -> impl Iterator<Item = &WorkspaceFile> {
+    app.files.iter().filter(|file| {
+        matches!(
+            file.kind,
+            WorkspaceFileKind::Component | WorkspaceFileKind::Astro
+        )
+    })
+}
+
+fn same_modules(a: &Workspace, b: &Workspace) -> bool {
+    a.apps.len() == b.apps.len()
+        && a.apps
+            .iter()
+            .zip(&b.apps)
+            .all(|(x, y)| x.relative_root == y.relative_root && modules(x).eq(modules(y)))
 }
 
 fn same_inventory(a: &Workspace, b: &Workspace) -> bool {
