@@ -34,12 +34,8 @@ pub(super) fn extract_html_headings(masked: &str, raw: &str) -> Vec<HeadingFact>
     let mut lines = LineCursor::new(masked);
     let mut cursor = 0;
 
-    while let Some(offset) = masked[cursor..].find('<') {
+    while let Some(offset) = memchr::memmem::find(&masked.as_bytes()[cursor..], b"<h") {
         let start = cursor + offset;
-        if masked.as_bytes().get(start + 1) != Some(&b'h') {
-            cursor = start + 1;
-            continue;
-        }
         let Some(level_char) = masked[start + 2..].chars().next() else {
             break;
         };
