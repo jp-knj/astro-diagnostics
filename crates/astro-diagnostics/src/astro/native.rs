@@ -39,8 +39,7 @@ pub(crate) fn project(app: &App, file: &WorkspaceFile, source: &str, f: &FileFac
     if let Some(issue) = f.issues.first() {
         let (_, _, body, front) = frontmatter::split_astro_frontmatter(source);
         warnings.extend(front);
-        let (_, recovered) = tree::parse_template(&splice_masked_body(source, body));
-        warnings.extend(recovered);
+        template::scan_template(&splice_masked_body(source, body), &mut warnings, |_| {});
         if warnings.is_empty() {
             warnings.push(ParseWarning::AstroSyntax {
                 line: f.line(issue.span.start),
@@ -60,7 +59,7 @@ pub(crate) fn project(app: &App, file: &WorkspaceFile, source: &str, f: &FileFac
     let islands = f
         .elements
         .iter()
-        .filter(|e| tree::TagKind::classify(&e.name) == tree::TagKind::ComponentCandidate)
+        .filter(|e| template::TagKind::classify(&e.name) == template::TagKind::ComponentCandidate)
         .map(|e| IslandUse {
             component_name: e.name.as_str().into(),
             client_directive: e
@@ -93,7 +92,7 @@ pub(crate) fn project(app: &App, file: &WorkspaceFile, source: &str, f: &FileFac
         links,
         images,
         component_images,
-        tree: vec![],
+        mdx_calls: vec![],
         prop_declarations: PropDeclarations {
             props: f.component.props.clone(),
             bail: f.component.incomplete_props || !f.server_complete(),

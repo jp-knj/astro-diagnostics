@@ -1,9 +1,6 @@
 //! Collect evidence by resolved declaration, including excluded callers.
 use crate::{
-    astro::{
-        tree::{AttributeOrSpread, Node},
-        FactsStore,
-    },
+    astro::FactsStore,
     facts::{Presence, Resolution, UnknownReason, WorkspaceAnalysis},
     repo::{WorkspaceFile, WorkspaceFileKind},
     Span,
@@ -47,7 +44,7 @@ impl ComponentIndex {
         for (app_root, file) in files {
             let path = &file.relative_path;
             if file.kind == WorkspaceFileKind::Mdx {
-                let Some(page) = facts.get(path).filter(|p| !p.tree.is_empty()) else {
+                let Some(page) = facts.get(path).filter(|p| !p.imports.is_empty()) else {
                     continue;
                 };
                 let mut targets = BTreeMap::new();
@@ -63,8 +60,17 @@ impl ComponentIndex {
                         }
                     }
                 }
-                if !targets.is_empty() {
-                    index.record_mdx(ws, path, &page.tree, &targets);
+                for call in &page.mdx_calls {
+                    if let Some(target) = targets.get(call.name.as_ref()) {
+                        index.record(
+                            ws,
+                            path,
+                            target,
+                            call.opening,
+                            call.props.iter().map(ToString::to_string),
+                            call.spread.then_some(UnknownReason::Dynamic),
+                        );
+                    }
                 }
                 continue;
             }
@@ -158,37 +164,6 @@ impl ComponentIndex {
                 .entry(from.into())
                 .or_default()
                 .insert(span);
-        }
-    }
-    fn record_mdx(
-        &mut self,
-        ws: &WorkspaceAnalysis,
-        from: &Path,
-        nodes: &[Node],
-        targets: &BTreeMap<&str, &Resolution>,
-    ) {
-        for node in nodes {
-            let Node::Element(el) = node else { continue };
-            if let Some(target) = targets.get(el.name.as_ref()) {
-                let mut names = vec![];
-                let mut uncertain = None;
-                for attr in &el.attributes {
-                    match attr {
-                        AttributeOrSpread::Attribute(a) => names.push(a.name.to_string()),
-                        AttributeOrSpread::Shorthand(s) => names.push(s.raw.trim().into()),
-                        AttributeOrSpread::Spread(_) => uncertain = Some(UnknownReason::Dynamic),
-                    }
-                }
-                self.record(
-                    ws,
-                    from,
-                    target,
-                    el.open_tag_span,
-                    names.into_iter(),
-                    uncertain,
-                );
-            }
-            self.record_mdx(ws, from, &el.children, targets);
         }
     }
     pub(super) fn passed_props(&self, app: &Path, path: &Path) -> Option<&PassedProps> {

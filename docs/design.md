@@ -119,9 +119,13 @@ masked MDX lines to the import collector. This keeps inline code in heading
 text and skips code examples when extracting imports. A multiline import
 retains its starting line and spans through the end of its last line.
 
-Extractors that visit spans in source order use a line cursor. Each cursor
-counts newlines only between successive offsets. Recursive visitors share
-their cursor with child elements and resume it for the next sibling.
+The template scanner visits opening tags in source order. It borrows names
+and values from the input, reuses an attribute buffer and tracks unclosed
+tags on an explicit stack. A single line cursor counts newlines between
+successive spans for islands, component images and attribute links. Only
+imported tags need call records for later prop and interaction analysis.
+Rendered HTML uses the same scanner for links and IDs. Neither path retains
+a document tree or copies prose into text nodes.
 
 ### Route index and absolute links
 
@@ -183,7 +187,7 @@ Rayon workers extract per-file facts and run rules over shared immutable
 inputs. Fragment checks share a lazily initialized anchor set per target,
 including pages outside the report filters. A case-insensitive lookup table
 is built only when a fragment misses the exact set on a fully understood
-page. A one-shot check or diff releases large batches of page trees on the
+page. A one-shot check or diff releases large batches of page facts on the
 worker pool. Ordered inputs and a final sort determine report order.
 Hash maps are used for lookup.
 
@@ -244,13 +248,14 @@ format is independent of the diagnostic and baseline schemas.
 - Each phase has `name` and inclusive `wall_ns`. Each occurrence is a
   separate node. `children` follow execution order. Phase totals include
   coordination and work between instrumented steps.
-- `sources` and `rules` also have `work_ns`, the sum of item durations.
+- `prepare`, `sources` and `rules` also have `work_ns`, the sum of item durations.
+  The two branches of `prepare` can overlap and appear in a fixed order.
   All times use monotonic elapsed nanoseconds, including waits. Never add
   work to the parent time or interpret it as CPU time.
 - `files` gives each relative path, kind, byte count and status
   (`parsed`, `reused`, `unreadable`). Read, byte comparison, UTF-8
   validation, Oxc parsing and semantics, Markdown scanning (`mask_ns`),
-  MDX template parsing and remaining extraction time partition the file
+  MDX tag scanning (including visits) and remaining extraction time partition the file
   duration. The scan also collects headings and imports. Reused sources
   only have read and comparison time. Public assets have no source read.
 - `rules` preserves repeated IDs and counts findings before suppression.
@@ -320,7 +325,7 @@ False negatives are acceptable; false positives erode trust in a CI gate.
 - Dynamic imports and runtime re-exports are outside the module graph.
 - `.astro` frontmatter is not parsed into key/values (frontmatter rules are
   effectively md/mdx-only).
-- Markdown (`.md`) bodies skip the tree parser (mdx does not).
+- Only MDX uses the template scanner for embedded component markup.
 - Absolute links are only verified on fully enumerable sites (see the route
   index gate above); content-collection routes, `getStaticPaths` output, and
   redirects remain unmodeled.

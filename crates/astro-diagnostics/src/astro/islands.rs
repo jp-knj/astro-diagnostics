@@ -6,7 +6,7 @@ use crate::span::Span;
 
 use super::{
     offset::LineCursor,
-    tree::{self, TagKind},
+    template::{self, TagKind},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,54 +59,45 @@ impl fmt::Display for ClientDirective {
     }
 }
 
-pub(super) fn extract_islands_from_tree(nodes: &[tree::Node], source: &str) -> Vec<IslandUse> {
-    let mut islands = Vec::new();
-    collect_islands_from_tree(nodes, &mut LineCursor::new(source), &mut islands);
-    islands
-}
-
-fn collect_islands_from_tree(
-    nodes: &[tree::Node],
+pub(super) fn island(
+    element: &template::Element<'_>,
     lines: &mut LineCursor<'_>,
-    islands: &mut Vec<IslandUse>,
-) {
-    for node in nodes {
-        let tree::Node::Element(element) = node else {
-            continue;
-        };
-
-        if element.kind == TagKind::ComponentCandidate {
-            islands.push(IslandUse {
-                component_name: element.name.clone(),
-                client_directive: element
-                    .attributes
-                    .iter()
-                    .find_map(client_directive_from_attr),
-                line: lines.at(element.open_tag_span.start),
-                span: element.open_tag_span,
-            });
-        }
-
-        collect_islands_from_tree(&element.children, lines, islands);
-    }
+) -> Option<IslandUse> {
+    (element.kind == TagKind::ComponentCandidate).then(|| IslandUse {
+        component_name: element.name.into(),
+        client_directive: element
+            .attributes
+            .iter()
+            .find_map(client_directive_from_attr),
+        line: lines.at(element.open_tag_span.start),
+        span: element.open_tag_span,
+    })
 }
 
-fn client_directive_from_attr(attr: &tree::AttributeOrSpread) -> Option<ClientDirective> {
-    let tree::AttributeOrSpread::Attribute(attr) = attr else {
+fn client_directive_from_attr(attr: &template::AttributeOrSpread<'_>) -> Option<ClientDirective> {
+    let template::AttributeOrSpread::Attribute(attr) = attr else {
         return None;
     };
-    ClientDirective::from_attribute_name(attr.name.as_ref())
+    ClientDirective::from_attribute_name(attr.name)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn islands(source: &str) -> Vec<IslandUse> {
+        let mut lines = LineCursor::new(source);
+        let mut uses = vec![];
+        template::scan_template(source, &mut vec![], |tag| {
+            uses.extend(island(tag, &mut lines));
+        });
+        uses
+    }
+
     #[test]
     fn island_span_covers_opening_tag() {
         let source = "<Counter client:load />";
-        let (nodes, _) = tree::parse_template(source);
-        let islands = extract_islands_from_tree(&nodes, source);
+        let islands = islands(source);
         assert_eq!(islands.len(), 1);
         let island = &islands[0];
         assert_eq!(island.component_name.as_ref(), "Counter");
@@ -116,8 +107,7 @@ mod tests {
     #[test]
     fn island_span_covers_only_opening_tag_when_followed_by_text() {
         let source = "before <Counter client:idle>child</Counter> after";
-        let (nodes, _) = tree::parse_template(source);
-        let islands = extract_islands_from_tree(&nodes, source);
+        let islands = islands(source);
         assert_eq!(islands.len(), 1);
         assert_eq!(islands[0].span.slice(source), "<Counter client:idle>");
     }
@@ -125,13 +115,12 @@ mod tests {
     #[test]
     fn island_span_uses_source_absolute_coordinates() {
         // The assembler parses a full-length masked source (frontmatter blanked
-        // in place), so tree spans are source-absolute without shifting.
+        // in place), so tag spans are source-absolute without shifting.
         let frontmatter = "---\nconst x = 1;\n---\n";
         let body = "<Counter client:load />";
         let source = format!("{frontmatter}{body}");
         let masked = format!("{}{body}", frontmatter.replace(|c| c != '\n', " "));
-        let (nodes, _) = tree::parse_template(&masked);
-        let islands = extract_islands_from_tree(&nodes, &source);
+        let islands = islands(&masked);
         assert_eq!(islands.len(), 1);
         assert_eq!(islands[0].span.slice(&source), "<Counter client:load />");
     }

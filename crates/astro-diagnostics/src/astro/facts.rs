@@ -18,7 +18,6 @@ use super::{
     props::PropDeclarations,
     slug::Slug,
     suppress::Suppression,
-    tree,
     warning::ParseWarning,
 };
 
@@ -43,7 +42,7 @@ pub(crate) struct Facts {
     pub(crate) links: Vec<LinkFact>,
     pub(crate) images: Vec<ImageTagFact>,
     pub(crate) component_images: Vec<ComponentImageFact>,
-    pub(crate) tree: Vec<tree::Node>,
+    pub(crate) mdx_calls: Vec<super::MdxCall>,
     pub(crate) prop_declarations: PropDeclarations,
     pub(crate) slug: Slug,
     pub(crate) parse_warnings: Vec<ParseWarning>,
@@ -252,7 +251,7 @@ impl Facts {
 }
 
 impl FactsStore {
-    /// Each page owns a tree and many small allocations. Reclaim large batches
+    /// Page facts own many small allocations. Reclaim large batches
     /// on the worker pool before returning a one-shot check or diff report.
     pub(crate) fn release(self) {
         use rayon::prelude::*;
