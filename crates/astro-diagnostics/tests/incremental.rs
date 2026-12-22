@@ -1011,10 +1011,20 @@ fn concurrent_profiles_attribute_shared_builds_once_without_mixing_rules() {
     assert_eq!(a.caches["anchors"].reuses + b.caches["anchors"].reuses, 1);
     assert_eq!(a.caches["components"].builds, 1);
     assert_eq!(b.caches["components"].builds, 0);
-    assert_eq!(a.caches["unused_imports"].builds, 1);
+    // Astro and MDX each have one file with local imports. Both are lazy.
+    assert_eq!(a.caches["unused_imports"].builds, 2);
     let again = session.check_profiled(&options).unwrap();
     let warm = phase(phase(&again.profile.root, "analysis"), "rules");
-    assert!(warm.caches.values().all(|c| c.builds == 0 && c.reuses > 0));
+    assert!(warm.caches.values().all(|c| c.builds == 0));
+    // Either selection can finish last. Now the full selection is guaranteed warm.
+    let cached = session.check_profiled(&options).unwrap();
+    let reused = phase(phase(&cached.profile.root, "analysis"), "rules");
+    assert_eq!(reused.rules.iter().filter(|r| r.reused).count(), 14);
+    assert!(reused
+        .caches
+        .values()
+        .all(|c| c.builds == 0 && c.reuses == 0));
+    assert_eq!(render_json(&cached.value), render_json(&again.value));
     assert_eq!(render_json(&first.value), render_json(&again.value));
     assert_eq!(render_json(&first.value), render_json(&app.check()));
 }
@@ -1058,4 +1068,210 @@ fn profiled_edits_measure_reuse_reevaluation_and_rediscovery() {
     let fixed = session.update_profiled(["src/added.mdx"]).unwrap();
     assert_eq!(phase(&fixed.profile.root, "sources").counts["parsed"], 1);
     app.verify(&session);
+}
+
+#[test]
+fn batched_edits_update_siblings_and_replace_incoming_fragment_edges() {
+    let app = App::new();
+    fs::create_dir_all(app.0.join("src/content/docs")).unwrap();
+    fs::create_dir_all(app.0.join("src/content/blog")).unwrap();
+    let a = "src/content/docs/a.md";
+    let b = "src/content/docs/b.mdx";
+    let from = "src/content/blog/from.md";
+    let other = "src/content/blog/other.mdx";
+    app.write(a, "---\ntitle: A\n---\n# Hello");
+    app.write(b, "---\ntitle: B\n---\n# Hello");
+    app.write(from, "---\ntitle: C\n---\n[go](../docs/a#hello)");
+    app.write(other, "---\ntitle: C\n---\n[bad](#oops)");
+    let mut session = WorkspaceSession::open(&app.0).unwrap();
+    let options = CheckOptions {
+        rules: RuleFilter::Only(vec![
+            "heading-level-skipped".into(),
+            "duplicate-frontmatter-title".into(),
+            "broken-link-fragment".into(),
+            "broken-link-fragment".into(),
+        ]),
+        ..CheckOptions::default()
+    };
+    let verify = |session: &WorkspaceSession, counts: [usize; 4], scopes: [usize; 4]| {
+        let result = session.check_profiled(&options).unwrap();
+        let rules = &phase(phase(&result.profile.root, "analysis"), "rules").rules;
+        assert_eq!(rules.iter().map(|r| r.findings).collect::<Vec<_>>(), counts);
+        assert_eq!(
+            rules
+                .iter()
+                .map(|r| r.scoped_pages.unwrap())
+                .collect::<Vec<_>>(),
+            scopes
+        );
+        assert!(rules
+            .iter()
+            .all(|r| r.reused == (r.scoped_pages == Some(0))));
+        let fresh = check(&CheckRequest {
+            root: app.0.clone(),
+            options: options.clone(),
+        })
+        .unwrap();
+        assert_eq!(render_json(&result.value), render_json(&fresh));
+    };
+    verify(&session, [0, 2, 1, 1], [7; 4]);
+    verify(&session, [0, 2, 1, 1], [0; 4]);
+    app.write(a, "---\ntitle: B\n---\n# Goodbye");
+    session.update([a]).unwrap();
+    verify(&session, [0, 4, 2, 2], [1, 2, 2, 2]);
+    app.write(from, "---\ntitle: C\n---\n[go](../docs/b#hello)");
+    session.update([from]).unwrap();
+    app.write(b, "---\ntitle: D\n---\n# Hello");
+    session.update([b]).unwrap();
+    session.update([b]).unwrap();
+    verify(&session, [0, 2, 1, 1], [2, 2, 2, 2]);
+    app.write(a, "---\ntitle: A\n---\n# Hello");
+    session.update([a]).unwrap();
+    verify(&session, [0, 2, 1, 1], [1, 2, 1, 1]);
+    app.write(b, "---\ntitle: D\n---\n# Gone");
+    session.refresh().unwrap();
+    verify(&session, [0, 2, 2, 2], [1, 0, 2, 2]);
+}
+
+#[test]
+fn options_reindex_and_external_inputs_do_not_reuse_stale_findings() {
+    let app = App::new();
+    fs::create_dir_all(app.0.join("src/pages")).unwrap();
+    app.write(
+        "src/pages/index.md",
+        "[missing](/missing)\n\n[local](./other.md)",
+    );
+    let mut session = WorkspaceSession::open(&app.0).unwrap();
+    let mut options = CheckOptions {
+        rules: RuleFilter::Only(vec![
+            "broken-relative-link".into(),
+            "broken-absolute-link".into(),
+            "broken-built-link".into(),
+        ]),
+        ..CheckOptions::default()
+    };
+    assert_eq!(
+        app.verify_rules(&session, &options),
+        ["broken-absolute-link", "broken-relative-link"]
+    );
+    app.write("astro.config.mjs", "export default { integrations: [] };");
+    assert_eq!(
+        app.verify_rules(&session, &options),
+        ["broken-relative-link"]
+    );
+    fs::create_dir(app.0.join("dist")).unwrap();
+    app.write("dist/index.html", "<a href='/dead'>missing</a>");
+    assert_eq!(
+        app.verify_rules(&session, &options),
+        ["broken-built-link", "broken-relative-link"]
+    );
+    app.write("dist/index.html", "<p>fresh</p>");
+    assert_eq!(
+        app.verify_rules(&session, &options),
+        ["broken-relative-link"]
+    );
+    options.exclude.push("src/pages/**".into());
+    assert!(app.verify_rules(&session, &options).is_empty());
+    options.exclude.clear();
+    assert_eq!(
+        app.verify_rules(&session, &options),
+        ["broken-relative-link"]
+    );
+    app.write("src/pages/other.md", "# New target");
+    assert!(session.refresh().unwrap().rebuilt);
+    assert!(!app
+        .verify_rules(&session, &options)
+        .iter()
+        .any(|id| id == "broken-relative-link"));
+}
+
+#[test]
+fn changed_threshold_and_reevaluated_importer_refresh_cached_results() {
+    let app = App::new();
+    app.write("src/other.astro", "<Island client:load />");
+    let mut session = WorkspaceSession::open(&app.0).unwrap();
+    let mut options = CheckOptions {
+        rules: RuleFilter::Only(vec![
+            "image-missing-alt-text".into(),
+            "too-many-hydrated-islands".into(),
+        ]),
+        ..CheckOptions::default()
+    };
+    assert!(app.verify_rules(&session, &options).is_empty());
+    options.thresholds.hydrated_islands_warning = 0;
+    assert_eq!(
+        app.verify_rules(&session, &options),
+        ["too-many-hydrated-islands"]
+    );
+    app.write("src/data.ts", "export const attrs = { width: 42 };");
+    session.update(["src/data.ts"]).unwrap();
+    let result = session.check_profiled(&options).unwrap();
+    let rules = &phase(phase(&result.profile.root, "analysis"), "rules").rules;
+    assert!(rules.iter().all(|r| r.scoped_pages == Some(1)));
+    assert_eq!(
+        app.verify_rules(&session, &options),
+        ["too-many-hydrated-islands", "image-missing-alt-text"]
+    );
+    app.verify(&session);
+}
+
+#[test]
+fn inventory_ids_keep_assets_and_markdown_out_of_the_module_graph() {
+    let app = App::new();
+    fs::create_dir(app.0.join("public")).unwrap();
+    app.write("public/client.js", "export const title = 'asset';");
+    app.write("src/guide.md", "# Page");
+    app.write(
+        "src/data.ts",
+        "export { title } from '../public/client.js';",
+    );
+    let mut session = WorkspaceSession::open(&app.0).unwrap();
+    for path in ["public/client.js", "src/guide.md"] {
+        assert!(session.analysis().file(Path::new(path)).is_none());
+        assert_eq!(
+            session
+                .analysis()
+                .resolve(Path::new(path), astro_diagnostics::Span::empty(0)),
+            Err(UnknownReason::Unresolved)
+        );
+    }
+    app.verify(&session);
+    app.write("src/AAA.astro", "<img src='/example.png'>");
+    assert!(session.refresh().unwrap().rebuilt);
+    app.verify(&session);
+    app.write("src/guide.md", "# Edit\n\n### Skipped");
+    session.update(["src/guide.md"]).unwrap();
+    app.verify(&session);
+}
+
+#[test]
+fn cached_sibling_findings_follow_inline_suppression_without_a_title_change() {
+    let app = App::new();
+    fs::create_dir(app.0.join("src/content")).unwrap();
+    let page = "src/content/a.md";
+    let title = "---\ntitle: Same\n---\n";
+    app.write(page, title);
+    app.write("src/content/b.md", title);
+    let mut session = WorkspaceSession::open(&app.0).unwrap();
+    let options = CheckOptions {
+        rules: RuleFilter::Only(vec!["duplicate-frontmatter-title".into()]),
+        ..CheckOptions::default()
+    };
+    assert_eq!(app.verify_rules(&session, &options).len(), 2);
+    for (suffix, count) in [
+        (
+            "<!-- astro-diagnostics-ignore-file duplicate-frontmatter-title -->",
+            1,
+        ),
+        ("", 2),
+    ] {
+        app.write(page, &format!("{title}{suffix}"));
+        session.update([page]).unwrap();
+        let checked = session.check_profiled(&options).unwrap();
+        let rule = &phase(phase(&checked.profile.root, "analysis"), "rules").rules[0];
+        assert!(rule.reused);
+        assert_eq!(rule.findings, 2);
+        assert_eq!(checked.value.diagnostics.len(), count);
+        assert_eq!(app.verify_rules(&session, &options).len(), count);
+    }
 }

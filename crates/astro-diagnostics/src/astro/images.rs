@@ -13,7 +13,7 @@ use super::{
     template::{AttrValue, AttributeOrSpread},
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ImageTagFact {
     pub(crate) width: Presence,
     pub(crate) height: Presence,

@@ -147,7 +147,12 @@ pub(super) fn escapes(ws: &WorkspaceAnalysis) -> BTreeSet<(usize, Span)> {
         {
             if let Some(span) = reference.binding {
                 let site = match ws.links[id].targets.get(&span) {
-                    Some(Ok(r)) => (ws.by_path[&r.definition.path], r.definition.span),
+                    Some(Ok(r)) => (
+                        ws.index
+                            .module(&r.definition.path)
+                            .expect("resolved module"),
+                        r.definition.span,
+                    ),
                     _ => (id, span),
                 };
                 unsafe_objects.insert(site);
@@ -216,7 +221,10 @@ impl Evaluator<'_> {
                 if r.definition.span != span || r.definition.path != self.ws.files[file].path =>
             {
                 self.value(
-                    self.ws.by_path[&r.definition.path],
+                    self.ws
+                        .index
+                        .module(&r.definition.path)
+                        .expect("resolved module"),
                     r.definition.span,
                     depth + 1,
                 )
@@ -274,7 +282,10 @@ impl Evaluator<'_> {
                     {
                         return match target {
                             Ok(r) => self.value(
-                                self.ws.by_path[&r.definition.path],
+                                self.ws
+                                    .index
+                                    .module(&r.definition.path)
+                                    .expect("resolved module"),
                                 r.definition.span,
                                 next,
                             ),

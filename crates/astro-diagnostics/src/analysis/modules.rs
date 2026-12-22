@@ -1,8 +1,8 @@
 //! Collect evidence by resolved declaration, including excluded callers.
 use crate::{
     astro::FactsStore,
-    facts::{Presence, Resolution, UnknownReason, WorkspaceAnalysis},
-    repo::{WorkspaceFile, WorkspaceFileKind},
+    facts::{FileId, Presence, Resolution, UnknownReason, WorkspaceAnalysis},
+    repo::{Workspace, WorkspaceFileKind},
     Span,
 };
 use std::{
@@ -12,9 +12,9 @@ use std::{
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct ComponentIndex {
-    passed: BTreeMap<PathBuf, PassedProps>,
+    passed: BTreeMap<FileId, PassedProps>,
     unknown: BTreeMap<PathBuf, BTreeSet<String>>,
-    interactive: BTreeMap<PathBuf, BTreeSet<Span>>,
+    interactive: BTreeMap<FileId, BTreeSet<Span>>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -35,21 +35,25 @@ impl ComponentIndex {
     // All inputs are independent of reporting filters and rule selection.
     // Sessions also use this for just the edited files to compare their
     // contributions before and after an edit.
-    pub(crate) fn collect<'a>(
+    pub(crate) fn collect(
         facts: &FactsStore,
-        files: impl Iterator<Item = (&'a Path, &'a WorkspaceFile)>,
+        workspace: &Workspace,
+        ids: impl Iterator<Item = FileId>,
     ) -> Self {
         let mut index = Self::default();
         let ws = &facts.analysis;
-        for (app_root, file) in files {
+        for id in ids {
+            let (a, i) = facts.records[id.0].position;
+            let app_root = &workspace.apps[a].relative_root;
+            let file = &workspace.apps[a].files[i];
             let path = &file.relative_path;
             if file.kind == WorkspaceFileKind::Mdx {
-                let Some(page) = facts.get(path).filter(|p| !p.imports.is_empty()) else {
+                let Some(page) = facts.markdown(id).filter(|p| !p.imports.is_empty()) else {
                     continue;
                 };
                 let mut targets = BTreeMap::new();
                 for import in &page.imports {
-                    let Some(target) = ws.mdx_import(path, &import.source) else {
+                    let Some(target) = ws.mdx_import(id, &import.source) else {
                         continue;
                     };
                     for local in &import.local_names {
@@ -64,7 +68,7 @@ impl ComponentIndex {
                     if let Some(target) = targets.get(call.name.as_ref()) {
                         index.record(
                             ws,
-                            path,
+                            id,
                             target,
                             call.opening,
                             call.props.iter().map(ToString::to_string),
@@ -74,7 +78,9 @@ impl ComponentIndex {
                 }
                 continue;
             }
-            let Some(f) = ws.file(path) else { continue };
+            let Some(f) = ws.files.get(id.0) else {
+                continue;
+            };
             let complete = f.server_complete();
             for import in &f.module.imports {
                 if !ws.is_local_import(path, &import.source) {
@@ -94,7 +100,11 @@ impl ComponentIndex {
                             };
                             let usage = index
                                 .passed
-                                .entry(target.definition.path.clone())
+                                .entry(
+                                    ws.index
+                                        .id(&target.definition.path)
+                                        .expect("resolved target"),
+                                )
                                 .or_default();
                             usage.uncertain = Some(reason);
                         }
@@ -108,14 +118,18 @@ impl ComponentIndex {
                     if !complete {
                         index
                             .passed
-                            .entry(target.definition.path.clone())
+                            .entry(
+                                ws.index
+                                    .id(&target.definition.path)
+                                    .expect("resolved target"),
+                            )
                             .or_default()
                             .uncertain = Some(UnknownReason::Syntax);
                         continue;
                     }
                     index.record(
                         ws,
-                        path,
+                        id,
                         target,
                         el.opening,
                         el.properties().keys().cloned(),
@@ -139,18 +153,19 @@ impl ComponentIndex {
     fn record(
         &mut self,
         ws: &WorkspaceAnalysis,
-        from: &Path,
+        from: FileId,
         target: &Resolution,
         span: Span,
         names: impl Iterator<Item = String>,
         uncertain: Option<UnknownReason>,
     ) {
         let definition = &target.definition;
-        let Some(file) = ws.file(&definition.path) else {
+        let Some(id) = ws.index.id(&definition.path) else {
             return;
         };
+        let file = &ws.files[id.0];
         if file.astro.is_some() && definition.span == Span::empty(0) {
-            let usage = self.passed.entry(definition.path.clone()).or_default();
+            let usage = self.passed.entry(id).or_default();
             usage.call_sites += 1;
             usage.names.extend(names);
             usage.uncertain = usage.uncertain.or(uncertain);
@@ -160,13 +175,10 @@ impl ComponentIndex {
             .iter()
             .any(|i| i.declaration == definition.span)
         {
-            self.interactive
-                .entry(from.into())
-                .or_default()
-                .insert(span);
+            self.interactive.entry(from).or_default().insert(span);
         }
     }
-    pub(super) fn passed_props(&self, app: &Path, path: &Path) -> Option<&PassedProps> {
+    pub(super) fn passed_props(&self, app: &Path, path: &Path, id: FileId) -> Option<&PassedProps> {
         let stem = path.file_stem()?.to_str()?;
         if self
             .unknown
@@ -175,11 +187,11 @@ impl ComponentIndex {
         {
             return None;
         }
-        self.passed.get(path)
+        self.passed.get(&id)
     }
-    pub(super) fn interactive(&self, path: &Path, span: Span) -> bool {
+    pub(super) fn interactive(&self, id: FileId, span: Span) -> bool {
         self.interactive
-            .get(path)
+            .get(&id)
             .is_some_and(|sites| sites.contains(&span))
     }
 }

@@ -8,6 +8,7 @@ use crate::{
     astro::{Facts, FactsStore},
     built_site::BuiltSiteCheck,
     config::Thresholds,
+    facts::FileId,
     fingerprint,
     profile::{cached, CacheCounter, Recorder},
     repo::{App, Workspace, WorkspaceFileKind},
@@ -36,7 +37,8 @@ pub(crate) struct AnalysisContext<'a> {
     pub(super) rules: Vec<&'static Rule>,
     include_patterns: Vec<Pattern>,
     exclude_patterns: Vec<Pattern>,
-    files: AnalysisFiles<'a>,
+    pub(super) files: AnalysisFiles<'a>,
+    pub(super) options: &'a CheckOptions,
     thresholds: Thresholds,
     /// Compiled `[[overrides]]`: path-scoped rule suppression.
     overrides: Vec<CompiledOverride>,
@@ -77,7 +79,7 @@ impl AnalyzedFile<'_> {
 pub(crate) fn build_context<'a>(
     workspace: &'a Workspace,
     facts: &'a FactsStore,
-    options: &CheckOptions,
+    options: &'a CheckOptions,
     r: &mut Recorder<'_>,
 ) -> Result<AnalysisContext<'a>, Error> {
     let include_patterns = compile_patterns(&options.include)?;
@@ -104,6 +106,7 @@ pub(crate) fn build_context<'a>(
         caches: r.0.is_some().then(Box::default),
         workspace,
         facts,
+        options,
         rules,
         include_patterns,
         exclude_patterns,
@@ -129,18 +132,17 @@ fn compile_overrides(overrides: &[crate::Override]) -> Result<Vec<CompiledOverri
         .collect()
 }
 
-impl<'a> AnalysisContext<'a> {
+impl AnalysisContext<'_> {
     pub(super) fn components(&self) -> &ComponentIndex {
         cached(
             &self.facts.components,
             self.caches.as_ref().map(|c| &c.components),
             || {
-                let files = self.workspace.apps.iter().flat_map(|app| {
-                    app.files
-                        .iter()
-                        .map(|file| (app.relative_root.as_path(), file))
-                });
-                ComponentIndex::collect(self.facts, files)
+                ComponentIndex::collect(
+                    self.facts,
+                    self.workspace,
+                    (0..self.facts.records.len()).map(FileId),
+                )
             },
         )
     }
@@ -163,13 +165,25 @@ impl<'a> AnalysisContext<'a> {
             apps,
         }
     }
+}
 
+/// Rules iterate their assigned pages, but resolve targets against the full workspace.
+pub(crate) struct RuleContext<'a> {
+    pub(super) inner: &'a AnalysisContext<'a>,
+    pub(super) pages: &'a [AnalyzedFile<'a>],
+}
+
+impl<'a> std::ops::Deref for RuleContext<'a> {
+    type Target = AnalysisContext<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        self.inner
+    }
+}
+
+impl<'a> RuleContext<'a> {
     pub(crate) fn analyzed_files(&self) -> impl Iterator<Item = AnalyzedFile<'a>> + '_ {
-        self.files
-            .pages
-            .iter()
-            .copied()
-            .filter(|entry| entry.included)
+        self.pages.iter().copied()
     }
 
     pub(crate) fn markdown_files(&self) -> impl Iterator<Item = AnalyzedFile<'a>> + '_ {
@@ -185,18 +199,17 @@ impl<'a> AnalysisContext<'a> {
         self.analyzed_files()
             .filter(|entry| is_content_markdown_file(entry.file))
     }
+}
 
+impl AnalysisContext<'_> {
     pub(crate) fn file_exists(&self, relative_path: &Path) -> bool {
-        self.files.paths.contains(relative_path)
+        self.facts.id(relative_path).is_some()
     }
 
-    /// Facts and retained source of a fact-extracted workspace file (pages and
-    /// content markdown; `None` for components, assets, or unknown paths).
+    /// Markdown target and retained source, including excluded pages.
     pub(crate) fn file_facts(&self, relative_path: &Path) -> Option<(&Facts, &str)> {
-        Some((
-            self.facts.get(relative_path)?,
-            self.facts.source(relative_path)?,
-        ))
+        let id = self.facts.id(relative_path)?;
+        Some((self.facts.markdown(id)?, self.facts.source(id)?))
     }
 
     pub(crate) fn thresholds(&self) -> &Thresholds {
@@ -233,12 +246,14 @@ impl<'a> AnalysisContext<'a> {
             return true;
         }
 
-        self.facts.get(path).is_some_and(|facts| {
-            facts
-                .suppressions
-                .iter()
-                .any(|suppression| suppression.matches(diagnostic.rule.as_str(), diagnostic.line))
-        })
+        self.facts
+            .id(path)
+            .and_then(|id| self.facts.page(id))
+            .is_some_and(|page| {
+                page.suppressions().iter().any(|suppression| {
+                    suppression.matches(diagnostic.rule.as_str(), diagnostic.line)
+                })
+            })
     }
 }
 

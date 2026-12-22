@@ -2,12 +2,23 @@
 
 use crate::{Diagnostic, Error, RuleFilter, RuleId};
 
-use super::{rules, AnalysisContext};
+use super::{rules, RuleContext};
+
+/// Additional inputs beyond a page's own facts and a fixed inventory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Dependency {
+    Local,
+    Directory,
+    Fragment,
+    Components,
+    External,
+}
 
 pub(super) struct Rule {
+    pub(super) dependency: Dependency,
     pub(super) id: &'static str,
     description: &'static str,
-    pub(super) check: fn(&AnalysisContext<'_>, &str, &mut Vec<Diagnostic>),
+    pub(super) check: fn(&RuleContext<'_>, &str, &mut Vec<Diagnostic>),
 }
 
 pub(super) const BROKEN_BUILT_LINK: &str = "broken-built-link";
@@ -16,63 +27,75 @@ static RULES: &[Rule] = &[
     Rule {
         id: "frontmatter-missing-title",
         description: "Content page is missing a `title` value in frontmatter.",
+        dependency: Dependency::Local,
         check: rules::frontmatter::frontmatter_missing_title,
     },
     Rule {
         id: "broken-relative-link",
         description: "Markdown link points at a relative path that does not exist.",
+        dependency: Dependency::Local,
         check: rules::links::broken_relative_link,
     },
     Rule {
         id: "island-without-client-directive",
         description: "Imported JSX/TSX island is rendered without a `client:*` directive.",
+        dependency: Dependency::Components,
         check: rules::islands::island_without_client_directive,
     },
     Rule {
         id: "too-many-hydrated-islands",
         description: "Page hydrates more islands than the recommended budget.",
+        dependency: Dependency::Local,
         check: rules::islands::too_many_hydrated_islands,
     },
     Rule {
         id: "client-load-overuse",
         description: "Page uses `client:load` for more components than recommended; prefer \
             `client:idle` or `client:visible` where possible.",
+        dependency: Dependency::Local,
         check: rules::islands::client_load_overuse,
     },
     Rule {
         id: "image-missing-dimensions",
         description: "`<img>` tag is missing explicit `width` and/or `height` attributes; \
             contributes to Cumulative Layout Shift (CLS).",
+        dependency: Dependency::Local,
         check: rules::images::image_missing_dimensions,
     },
     Rule {
         id: "oversized-frontmatter",
         description: "Content page frontmatter has grown past the recommended size.",
+        dependency: Dependency::Local,
         check: rules::frontmatter::oversized_frontmatter,
     },
     Rule {
         id: "unused-local-import",
         description: "Local component/module import is never used in the file.",
+        dependency: Dependency::Local,
         check: rules::imports::unused_local_import,
     },
     Rule {
         id: "image-missing-alt-text",
         description: "`<img>` tag is missing non-empty alt text.",
+        dependency: Dependency::Local,
         check: rules::images::image_missing_alt_text,
     },
     Rule {
         id: "heading-level-skipped",
         description: "Heading hierarchy skips a level (for example h1 followed by h3).",
+        dependency: Dependency::Local,
         check: rules::headings::heading_level_skipped,
     },
     Rule {
         id: "duplicate-frontmatter-title",
         description: "Two or more pages share the same `title` value in frontmatter.",
+        dependency: Dependency::Directory,
         check: rules::frontmatter::duplicate_frontmatter_title,
     },
     Rule {
         id: "unused-component-prop",
         description: "A component declares a prop that no call site in the workspace ever passes.",
+        dependency: Dependency::Components,
         check: rules::component_props::unused_component_prop,
     },
     Rule {
@@ -80,6 +103,7 @@ static RULES: &[Rule] = &[
         description: "Absolute link does not match any statically known page route. Only \
             checked when the app's routes are fully enumerable (no content \
             collections, redirects, integrations, i18n, or base path).",
+        dependency: Dependency::External,
         check: rules::links::broken_absolute_link,
     },
     Rule {
@@ -87,12 +111,14 @@ static RULES: &[Rule] = &[
         description: "Link fragment (`#…`) does not match any heading slug or explicit \
             anchor id in the target markdown page. Only reported when every \
             heading in the target could be confidently slugged.",
+        dependency: Dependency::Fragment,
         check: rules::links::broken_link_fragment,
     },
     Rule {
         id: BROKEN_BUILT_LINK,
         description: "Rendered internal link does not match a page, asset, or fragment in \
             fresh Astro build output.",
+        dependency: Dependency::External,
         check: rules::links::broken_built_link,
     },
     Rule {
@@ -100,6 +126,7 @@ static RULES: &[Rule] = &[
         description: "The parser recovered from malformed syntax (unclosed element, stray \
             closing tag, or invalid frontmatter); analysis of this file may be \
             incomplete.",
+        dependency: Dependency::Local,
         check: rules::parse_warnings::parse_recovery_warning,
     },
 ];

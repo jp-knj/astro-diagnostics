@@ -8,6 +8,7 @@ pub(crate) mod presence;
 mod session;
 
 pub use graph::{analyze_workspace, WorkspaceAnalysis};
+pub(crate) use graph::{FileId, FileIndex};
 pub use presence::{Presence, UnknownReason};
 pub use session::{WorkspaceSession, WorkspaceUpdate};
 

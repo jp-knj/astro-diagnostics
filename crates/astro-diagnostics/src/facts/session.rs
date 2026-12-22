@@ -1,13 +1,14 @@
 //! Incremental analysis for callers that keep a workspace open across edits.
-use super::{evaluate, FileFacts, WorkspaceAnalysis};
+use super::{evaluate, FileFacts, FileId, WorkspaceAnalysis};
 use crate::{
     analysis::{
         resolve::{collect_import_aliases, ImportAlias, ModuleResolver},
-        ComponentIndex,
+        ComponentIndex, DiagnosticCache,
     },
     astro::{
-        self,
-        facts::{collect_session, extract_file, Extracted},
+        facts::{
+            collect_session, extract_file, inventory, mdx_sources, Extracted, FileRecord, Page,
+        },
         FactsStore,
     },
     pipeline::check_facts,
@@ -17,8 +18,9 @@ use crate::{
 };
 use rayon::prelude::*;
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashSet},
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 /// Paths are relative to the workspace root and sorted by path.
@@ -45,8 +47,8 @@ impl WorkspaceUpdate {
 pub struct WorkspaceSession {
     workspace: Workspace,
     store: FactsStore,
-    positions: HashMap<PathBuf, (usize, usize)>,
     importers: Option<Vec<Importers>>,
+    diagnostics: Mutex<DiagnosticCache>,
 }
 
 impl WorkspaceSession {
@@ -63,12 +65,11 @@ impl WorkspaceSession {
     pub(crate) fn open_with(root: &Path, r: &mut Recorder<'_>) -> Result<Self, Error> {
         let workspace = r.phase("discovery", |_| load_workspace(root))?;
         let store = collect_session(&workspace, r);
-        let positions = r.phase("positions", |_| source_positions(&workspace));
         Ok(Self {
             workspace,
             store,
-            positions,
             importers: None,
+            diagnostics: Mutex::default(),
         })
     }
 
@@ -92,7 +93,13 @@ impl WorkspaceSession {
         options: &CheckOptions,
         r: &mut Recorder<'_>,
     ) -> Result<CheckReport, Error> {
-        check_facts(&self.workspace, &self.store, options, r)
+        // Do not hold a lock while Rayon is executing rules. Concurrent
+        // checks may start cold, and only publish complete results. Updates
+        // require exclusive access to the session.
+        let mut cache = std::mem::take(&mut *self.diagnostics.lock().unwrap());
+        let report = check_facts(&self.workspace, &self.store, options, Some(&mut cache), r);
+        *self.diagnostics.lock().unwrap() = cache;
+        report
     }
 
     pub(crate) fn into_report(
@@ -100,7 +107,9 @@ impl WorkspaceSession {
         options: &CheckOptions,
         r: &mut Recorder<'_>,
     ) -> Result<CheckReport, Error> {
-        crate::pipeline::check_once(&self.workspace, self.store, options, r)
+        let report = self.check_with(options, r);
+        r.phase("cleanup", |_| self.store.release());
+        report
     }
 
     /// Re-read the specified workspace-relative paths. Include both ends of
@@ -128,10 +137,14 @@ impl WorkspaceSession {
         let mut positions = BTreeSet::new();
         for input in paths {
             let path = input.as_ref();
-            let Some(&(a, i)) = self.positions.get(path) else {
+            let Some(id) = self.store.id(path) else {
                 return self.refresh_with(r);
             };
+            let (a, i) = self.store.records[id.0].position;
             let file = &self.workspace.apps[a].files[i];
+            if file.kind == WorkspaceFileKind::PublicAsset {
+                return self.refresh_with(r);
+            }
             // Do not follow a symlink installed in place of a file or parent.
             if !file.absolute_path.is_file()
                 || !file
@@ -141,7 +154,7 @@ impl WorkspaceSession {
             {
                 return self.refresh_with(r);
             }
-            positions.insert((a, i));
+            positions.insert(id);
         }
         let update = self.apply(&positions.into_iter().collect::<Vec<_>>(), false, r);
         update.record(r);
@@ -185,7 +198,7 @@ impl WorkspaceSession {
         };
         self.workspace = workspace;
         self.store.analysis.import_aliases = aliases;
-        let positions: Vec<_> = source_files(&self.workspace).map(|(_, pos)| pos).collect();
+        let positions = self.store.sources(&self.workspace);
         let mut update = self.apply(&positions, relink, r);
         update.rebuilt = rebuilt;
         update.record(r);
@@ -210,20 +223,26 @@ impl WorkspaceSession {
         let before = ModuleResolver {
             workspace: &self.workspace,
             import_aliases: &ws.import_aliases,
-            paths: &ws.by_path,
+            paths: &ws.index,
         };
         let after = ModuleResolver {
             workspace: next,
             import_aliases: aliases,
-            paths: &ws.by_path,
+            paths: &ws.index,
         };
         let mut checked = HashSet::new();
-        let modules = ws
-            .files
-            .iter()
-            .flat_map(|file| sources(file).map(move |source| (&file.path, source.as_str())));
+        let modules = ws.files.iter().flat_map(|file| {
+            sources(file).map(move |source| (file.path.as_path(), source.as_str()))
+        });
         modules
-            .chain(mdx_sources(&self.store.by_path))
+            .chain(
+                mdx_sources(
+                    &self.workspace,
+                    &self.store.records,
+                    (0..self.store.records.len()).map(FileId),
+                )
+                .map(|(_, path, source)| (path, source)),
+            )
             .all(|(path, source)| {
                 // As in the MDX linker, only non-relative specifiers in a
                 // single app are independent of the importing directory.
@@ -240,74 +259,74 @@ impl WorkspaceSession {
     // A new candidate can make any previously resolved or missing import
     // ambiguous. Rebuild file IDs and links, but preserve unchanged parses.
     fn reindex(&mut self, next: &Workspace) {
-        let positions = source_positions(next);
-        self.store.sources.retain(|path, _| {
-            let Some(&(a, _)) = positions.get(path) else {
-                return false;
-            };
-            let (old, _) = self.positions[path];
-            self.workspace.apps[old].relative_root == next.apps[a].relative_root
-        });
-        self.store
-            .by_path
-            .retain(|path, _| self.store.sources.contains_key(path));
-        self.positions = positions;
-
         let current = &mut self.store.analysis;
         let mut files = Vec::new();
         for (mut file, recipes) in current.files.drain(..).zip(current.recipes.drain(..)) {
-            if self.positions.contains_key(&file.path) {
-                file.recipes = recipes;
-                files.push(file);
+            file.recipes = recipes;
+            files.push(Some(file));
+        }
+        let mut snapshots = Vec::new();
+        for app in &next.apps {
+            for file in &app.files {
+                if matches!(
+                    file.kind,
+                    WorkspaceFileKind::Component | WorkspaceFileKind::Astro
+                ) {
+                    let path = &file.relative_path;
+                    snapshots.push(
+                        current
+                            .index
+                            .module(path)
+                            .and_then(|id| files[id].take())
+                            .unwrap_or_else(|| super::extract::empty(path, "")),
+                    );
+                }
             }
         }
-        for (path, &(a, i)) in &self.positions {
-            let kind = next.apps[a].files[i].kind;
-            if matches!(
-                kind,
-                WorkspaceFileKind::Component | WorkspaceFileKind::Astro
-            ) && !current.by_path.contains_key(path)
+        let mut analysis = WorkspaceAnalysis::from_files(snapshots);
+        let mut records = inventory(next, &mut analysis.index);
+        for record in &mut records {
+            let (a, i) = record.position;
+            let file = &next.apps[a].files[i];
+            let Some(old) = current.index.id(&file.relative_path) else {
+                continue;
+            };
+            let previous = &mut self.store.records[old.0];
+            let (app, slot) = previous.position;
+            if self.workspace.apps[app].relative_root == next.apps[a].relative_root
+                && self.workspace.apps[app].files[slot].kind == file.kind
             {
-                // No retained source, so apply always replaces this slot.
-                files.push(super::extract::empty(path, ""));
+                record.source = previous.source.take();
+                record.page = previous.page.take();
             }
         }
-        *current = WorkspaceAnalysis::from_files(files);
+        self.store.records = records;
+        *current = analysis;
     }
 
-    fn can_reuse(&self, path: &Path, bytes: &[u8]) -> bool {
-        if self.store.source(path).map(str::as_bytes) != Some(bytes) {
-            return false;
-        }
-        // Unreadable snapshots use an empty string as a placeholder. Only
-        // empty input needs to consult the previous parse status.
-        !bytes.is_empty()
-            || (!self
-                .store
-                .get(path)
-                .is_some_and(astro::Facts::is_unreadable)
-                && self
-                    .analysis()
-                    .file(path)
-                    .is_none_or(FileFacts::is_readable))
+    fn can_reuse(&self, id: FileId, bytes: &[u8]) -> bool {
+        self.store.source(id).map(str::as_bytes) == Some(bytes)
+            && (!bytes.is_empty()
+                || (self.store.markdown(id).is_none_or(|f| !f.is_unreadable())
+                    && self
+                        .analysis()
+                        .files
+                        .get(id.0)
+                        .is_none_or(FileFacts::is_readable)))
     }
 
-    fn read_changes(
-        &self,
-        positions: &[(usize, usize)],
-        r: &mut Recorder<'_>,
-    ) -> Vec<(PathBuf, Extracted)> {
-        let read = |&(a, i): &(usize, usize), timing: Option<&mut FileTiming>| {
+    fn read_changes(&self, positions: &[FileId], r: &mut Recorder<'_>) -> Vec<(FileId, Extracted)> {
+        let read = |&id: &FileId, timing: Option<&mut FileTiming>| {
+            let (a, i) = self.store.records[id.0].position;
             let app = &self.workspace.apps[a];
             let file = &app.files[i];
-            let path = &file.relative_path;
             FileClock::read(file, timing, |input, timer| {
                 let unchanged = timer.time(
                     |t| &mut t.compare_ns,
                     || {
                         input
                             .as_deref()
-                            .is_ok_and(|bytes| self.can_reuse(path, bytes))
+                            .is_ok_and(|bytes| self.can_reuse(id, bytes))
                     },
                 );
                 if unchanged {
@@ -316,7 +335,7 @@ impl WorkspaceSession {
                     }
                     return None;
                 }
-                Some((path.clone(), extract_file(app, file, input, timer)))
+                Some((id, extract_file(app, file, input, timer)))
             })
         };
         r.files(positions.len(), |timings| match timings {
@@ -334,7 +353,7 @@ impl WorkspaceSession {
 
     fn apply(
         &mut self,
-        positions: &[(usize, usize)],
+        positions: &[FileId],
         relink: bool,
         r: &mut Recorder<'_>,
     ) -> WorkspaceUpdate {
@@ -345,44 +364,52 @@ impl WorkspaceSession {
         if relink {
             self.store.components.take();
         }
+        let edited: Vec<_> = changed.iter().map(|(id, _)| *id).collect();
         let previous = self
             .store
             .components
             .get()
-            .map(|_| self.component_usage(changed.iter().map(|(path, _)| path)));
+            .map(|_| self.component_usage(edited.iter().copied()));
         let mut update = WorkspaceUpdate::default();
+        let mut changed_titles = Vec::new();
         let mut modules = Vec::new();
         let mut mdx = Vec::new();
-        for (path, (snapshot, page, source)) in changed {
-            self.store.sources.insert(path.clone(), source);
-            let old = self.store.by_path.remove(&path);
-            if let Some(page) = page {
-                if !relink
-                    && path.extension().is_some_and(|ext| ext == "mdx")
-                    && old.as_ref().is_none_or(|prev| prev.imports != page.imports)
-                {
+        for (id, (snapshot, page, source)) in changed {
+            let record = &mut self.store.records[id.0];
+            let (a, i) = record.position;
+            let file = &self.workspace.apps[a].files[i];
+            let path = &file.relative_path;
+            record.source = Some(source);
+            let old = std::mem::replace(&mut record.page, page);
+            let before = old.as_ref().and_then(Page::markdown);
+            let after = record.page.as_ref().and_then(Page::markdown);
+            if before.and_then(crate::astro::Facts::known_title)
+                != after.and_then(crate::astro::Facts::known_title)
+            {
+                changed_titles.push(id);
+            }
+            if !relink && file.kind == WorkspaceFileKind::Mdx {
+                let page = after.expect("MDX facts");
+                if before.is_none_or(|prev| prev.imports != page.imports) {
                     self.importers = None;
-                    self.store.analysis.mdx_imports.remove(&path);
-                    mdx.extend(
-                        page.imports
-                            .iter()
-                            .map(|i| (path.clone(), i.source.to_string())),
-                    );
+                    self.store.analysis.mdx_imports.remove(&id);
+                    mdx.push(id);
                 }
-                self.store.by_path.insert(path.clone(), page);
             }
             if let Some(snapshot) = snapshot {
                 modules.push(snapshot);
             }
-            update.parsed.push(path);
+            update.parsed.push(path.clone());
         }
         update.parsed.sort_unstable();
         let ids = if modules.is_empty() && !relink {
             if !mdx.is_empty() {
                 r.phase("resolve", |_| {
-                    self.store
-                        .analysis
-                        .relink(&self.workspace, mdx, std::iter::empty());
+                    self.store.analysis.relink(
+                        &self.workspace,
+                        mdx_sources(&self.workspace, &self.store.records, mdx),
+                        std::iter::empty(),
+                    );
                 });
             }
             BTreeSet::new()
@@ -393,48 +420,37 @@ impl WorkspaceSession {
         // edited files are the only possible changes to component usage.
         if let Some(before) = previous {
             if self.store.components.get().is_some()
-                && before != self.component_usage(update.parsed.iter())
+                && before != self.component_usage(edited.iter().copied())
             {
                 self.store.components.take();
             }
         }
-        r.phase("projection", |_| {
-            for id in ids {
-                let facts = &self.store.analysis.files[id];
-                let path = &facts.path;
-                update.evaluated.push(path.clone());
-                if facts.astro.is_some() && facts.is_readable() {
-                    let (a, i) = self.positions[path];
-                    let app = &self.workspace.apps[a];
-                    let page = astro::native::project(
-                        app,
-                        &app.files[i],
-                        &self.store.sources[path],
-                        facts,
-                    );
-                    self.store.by_path.insert(path.clone(), page);
-                }
-            }
-        });
+        let cache = self.diagnostics.get_mut().unwrap();
+        if relink {
+            *cache = DiagnosticCache::default();
+        } else {
+            cache.invalidate(
+                edited.into_iter().chain(ids.iter().copied().map(FileId)),
+                changed_titles,
+                self.store.components.get().is_none(),
+            );
+        }
+        update.evaluated.extend(
+            ids.iter()
+                .map(|&id| self.store.analysis.files[id].path.clone()),
+        );
         update
     }
 
-    fn component_usage<'a>(&self, paths: impl Iterator<Item = &'a PathBuf>) -> ComponentIndex {
-        ComponentIndex::collect(
-            &self.store,
-            paths.map(|path| {
-                let (a, i) = self.positions[path];
-                let app = &self.workspace.apps[a];
-                (app.relative_root.as_path(), &app.files[i])
-            }),
-        )
+    fn component_usage(&self, ids: impl Iterator<Item = FileId>) -> ComponentIndex {
+        ComponentIndex::collect(&self.store, &self.workspace, ids)
     }
 
     fn recompute(
         &mut self,
         modules: Vec<FileFacts>,
         all: bool,
-        mut mdx: Vec<(PathBuf, String)>,
+        mut mdx: Vec<FileId>,
         r: &mut Recorder<'_>,
     ) -> BTreeSet<usize> {
         let ws = &mut self.store.analysis;
@@ -444,7 +460,7 @@ impl WorkspaceSession {
         let mut reevaluate = BTreeSet::new();
         let edited = modules.len();
         for mut file in modules {
-            let id = ws.by_path[&file.path];
+            let id = ws.index.module(&file.path).expect("indexed module");
             let old = &ws.files[id];
             if self.importers.is_some() && !sources(&file).eq(sources(old)) {
                 self.importers = None;
@@ -466,26 +482,24 @@ impl WorkspaceSession {
         if all {
             self.importers = None;
             ws.mdx_imports.clear();
-            mdx.extend(
-                mdx_sources(&self.store.by_path)
-                    .map(|(path, source)| (path.clone(), source.to_owned())),
-            );
+            mdx.extend((0..self.store.records.len()).map(FileId));
             dirty.extend(0..ws.files.len());
         } else if !relink.is_empty() {
             self.store.components.take();
             let importers = self
                 .importers
-                .get_or_insert_with(|| dependents(&self.workspace, ws, &self.store.by_path));
+                .get_or_insert_with(|| dependents(&self.workspace, ws, &self.store.records));
             expand(&mut relink, importers);
             for &id in &relink {
-                mdx.extend(importers[id].mdx.iter().cloned());
+                mdx.extend_from_slice(&importers[id].mdx);
             }
             dirty.extend(relink);
             mdx.sort_unstable();
             mdx.dedup();
         }
         r.phase("resolve", |_| {
-            ws.relink(&self.workspace, mdx, dirty.iter().copied());
+            let imports = mdx_sources(&self.workspace, &self.store.records, mdx);
+            ws.relink(&self.workspace, imports, dirty.iter().copied());
         });
 
         // A consumer can invalidate an imported object's shape by passing it
@@ -498,7 +512,7 @@ impl WorkspaceSession {
         if !reevaluate.is_empty() {
             let importers = self
                 .importers
-                .get_or_insert_with(|| dependents(&self.workspace, ws, &self.store.by_path));
+                .get_or_insert_with(|| dependents(&self.workspace, ws, &self.store.records));
             expand(&mut reevaluate, importers);
             dirty.extend(reevaluate);
         }
@@ -512,22 +526,6 @@ impl WorkspaceSession {
         r.phase("evaluate", |_| evaluate::selected(ws, &mask, current));
         dirty
     }
-}
-
-fn source_positions(workspace: &Workspace) -> HashMap<PathBuf, (usize, usize)> {
-    source_files(workspace)
-        .map(|(path, pos)| (path.to_path_buf(), pos))
-        .collect()
-}
-
-fn source_files(workspace: &Workspace) -> impl Iterator<Item = (&Path, (usize, usize))> {
-    workspace.apps.iter().enumerate().flat_map(|(a, app)| {
-        app.files
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| f.kind != WorkspaceFileKind::PublicAsset)
-            .map(move |(i, f)| (f.relative_path.as_path(), (a, i)))
-    })
 }
 
 fn sources(file: &FileFacts) -> impl Iterator<Item = &String> {
@@ -566,14 +564,7 @@ fn bindings_changed(old: &FileFacts, new: &FileFacts) -> bool {
 #[derive(Default)]
 struct Importers {
     modules: Vec<usize>,
-    mdx: Vec<(PathBuf, String)>,
-}
-
-fn mdx_sources(pages: &HashMap<PathBuf, astro::Facts>) -> impl Iterator<Item = (&PathBuf, &str)> {
-    pages
-        .iter()
-        .filter(|(path, _)| path.extension().is_some_and(|ext| ext == "mdx"))
-        .flat_map(|(path, page)| page.imports.iter().map(move |i| (path, i.source.as_ref())))
+    mdx: Vec<FileId>,
 }
 
 // Include module edges even if an individual export was missing, cyclic or
@@ -581,26 +572,28 @@ fn mdx_sources(pages: &HashMap<PathBuf, astro::Facts>) -> impl Iterator<Item = (
 fn dependents(
     workspace: &Workspace,
     ws: &WorkspaceAnalysis,
-    pages: &HashMap<PathBuf, astro::Facts>,
+    pages: &[FileRecord],
 ) -> Vec<Importers> {
     let resolver = ModuleResolver {
         workspace,
         import_aliases: &ws.import_aliases,
-        paths: &ws.by_path,
+        paths: &ws.index,
     };
     let mut importers: Vec<_> = ws.files.iter().map(|_| Importers::default()).collect();
     for (id, file) in ws.files.iter().enumerate() {
         for source in sources(file) {
             if let Ok(target) = resolver.resolve_module(&file.path, source) {
-                importers[ws.by_path[&target]].modules.push(id);
+                importers[ws.index.module(&target).expect("resolved module")]
+                    .modules
+                    .push(id);
             }
         }
     }
-    for (path, source) in mdx_sources(pages) {
+    for (id, path, source) in mdx_sources(workspace, pages, (0..pages.len()).map(FileId)) {
         if let Ok(target) = resolver.resolve_module(path, source) {
-            importers[ws.by_path[&target]]
+            importers[ws.index.module(&target).expect("resolved module")]
                 .mdx
-                .push((path.clone(), source.to_owned()));
+                .push(id);
         }
     }
     importers

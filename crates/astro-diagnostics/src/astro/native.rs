@@ -1,16 +1,8 @@
-//! Project the public snapshot into the rule inputs shared with Markdown.
-use super::{
-    images::{ComponentImageFact, ImageTagFact},
-    imports::ImportFact,
-    islands::IslandUse,
-    *,
-};
-use crate::{
-    facts::{FileFacts, Presence, StaticValue},
-    repo::{App, WorkspaceFile},
-};
+//! Borrow evaluated Astro facts. Only syntax recovery and derived caches live beside the snapshot.
+use super::*;
+use crate::facts::FileFacts;
 
-fn unused(f: &FileFacts) -> BTreeSet<Box<str>> {
+pub(crate) fn unused(f: &FileFacts) -> BTreeSet<Box<str>> {
     let used = f
         .module
         .references
@@ -33,7 +25,14 @@ fn unused(f: &FileFacts) -> BTreeSet<Box<str>> {
         .collect()
 }
 
-pub(crate) fn project(app: &App, file: &WorkspaceFile, source: &str, f: &FileFacts) -> Facts {
+#[derive(Debug, Default)]
+pub(crate) struct Metadata {
+    pub(crate) warnings: Vec<ParseWarning>,
+    pub(crate) suppressions: Vec<suppress::Suppression>,
+    pub(crate) unused_imports: std::sync::OnceLock<BTreeSet<Box<str>>>,
+}
+
+pub(super) fn metadata(source: &str, f: &FileFacts) -> Metadata {
     let astro = f.astro.as_ref().expect("Astro snapshot");
     let mut warnings = Vec::new();
     if let Some(issue) = f.issues.first() {
@@ -46,31 +45,6 @@ pub(crate) fn project(app: &App, file: &WorkspaceFile, source: &str, f: &FileFac
             });
         }
     }
-    let imports = imports(f);
-    let headings = astro
-        .headings
-        .iter()
-        .map(|h| HeadingFact {
-            start: f.elements[h.element].opening.start,
-            level: h.level,
-            text: h.text.as_deref().unwrap_or_default().into(),
-            dynamic: h.text.is_none(),
-            line: f.line(f.elements[h.element].opening.start),
-        })
-        .collect();
-    let islands = f
-        .elements
-        .iter()
-        .filter(|e| template::TagKind::classify(&e.name) == template::TagKind::ComponentCandidate)
-        .map(|e| IslandUse {
-            component_name: e.name.as_str().into(),
-            client_directive: e
-                .directives()
-                .find_map(|a| ClientDirective::from_attribute_name(a.name.as_deref()?)),
-            span: e.opening,
-            line: f.line(e.opening.start),
-        })
-        .collect();
     let suppressions = astro
         .suppressions
         .iter()
@@ -81,110 +55,13 @@ pub(crate) fn project(app: &App, file: &WorkspaceFile, source: &str, f: &FileFac
             )
         })
         .collect();
-    let links = links(f, astro);
-    let (images, component_images) = images(f, astro);
-    Facts {
-        frontmatter: BTreeMap::new(),
-        frontmatter_non_empty_lines: 0,
-        imports,
-        unused_imports: unused(f).into(),
-        anchors: std::sync::OnceLock::new(),
-        headings,
-        islands,
-        links,
-        images,
-        component_images,
-        mdx_calls: vec![],
-        prop_declarations: PropDeclarations {
-            props: f.component.props.clone(),
-            bail: f.component.incomplete_props || !f.server_complete(),
-        },
-        slug: derive_slug(app, file),
-        parse_warnings: warnings,
+    Metadata {
+        warnings,
         suppressions,
+        ..Metadata::default()
     }
 }
 
-fn imports(f: &FileFacts) -> Vec<ImportFact> {
-    f.module
-        .imports
-        .iter()
-        .map(|i| ImportFact {
-            span: i.span,
-            line: f.line(i.span.start),
-            source: i.source.as_str().into(),
-            local_names: i.bindings.iter().map(|b| b.name.as_str().into()).collect(),
-        })
-        .collect()
-}
-fn links(f: &FileFacts, astro: &crate::facts::AstroFacts) -> Vec<LinkFact> {
-    let mut links = vec![];
-    for &id in &astro.links {
-        let el = &f.elements[id];
-        for name in ["href", "link"] {
-            if let Some(StaticValue::String(target)) = el.value(name) {
-                if target.trim().is_empty() {
-                    continue;
-                }
-                let span = el.origin(name).unwrap_or(el.opening);
-                links.push(LinkFact {
-                    target: LinkTarget::classify(target),
-                    line: f.line(span.start),
-                    span,
-                });
-            }
-        }
-    }
-
-    links
-}
-fn images(
-    f: &FileFacts,
-    astro: &crate::facts::AstroFacts,
-) -> (Vec<ImageTagFact>, Vec<ComponentImageFact>) {
-    let mut images = vec![];
-    let mut component_images = vec![];
-    for &id in &astro.images {
-        let el = &f.elements[id];
-        let span = el.opening;
-        let line = f.line(span.start);
-        if el.name == "img" {
-            let nonempty_alt = match el.value("alt") {
-                Some(StaticValue::String(s)) => Presence::known(!s.trim().is_empty()),
-                Some(StaticValue::Null | StaticValue::Boolean(_)) => Presence::Absent,
-                Some(StaticValue::Unknown(reason)) => Presence::Unknown(*reason),
-                _ => el.presence("alt"),
-            };
-            images.push(ImageTagFact {
-                width: el.presence("width"),
-                height: el.presence("height"),
-                nonempty_alt,
-                line,
-                span,
-            });
-        } else {
-            let has = |name| !el.presence(name).report_missing(true);
-            let src = match el.value("src") {
-                Some(StaticValue::String(s)) => ComponentImageSrc::Literal(s.as_str().into()),
-                None => ComponentImageSrc::Missing,
-                _ => ComponentImageSrc::Expression,
-            };
-            component_images.push(ComponentImageFact {
-                component: el.name.as_str().into(),
-                has_width: has("width"),
-                has_height: has("height"),
-                has_alt: has("alt"),
-                has_infer_size: has("inferSize"),
-                has_spread: el.uncertainty.is_some(),
-                src,
-                line,
-                span,
-            });
-        }
-    }
-
-    (images, component_images)
-}
 #[cfg(test)]
 mod tests {
     use super::*;

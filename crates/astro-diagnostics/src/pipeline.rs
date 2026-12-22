@@ -35,7 +35,7 @@ pub(crate) fn check_once(
     options: &CheckOptions,
     r: &mut Recorder<'_>,
 ) -> Result<CheckReport, Error> {
-    let report = check_facts(workspace, &facts, options, r);
+    let report = check_facts(workspace, &facts, options, None, r);
     r.phase("cleanup", |_| facts.release());
     report
 }
@@ -44,13 +44,14 @@ pub(crate) fn check_facts(
     workspace: &repo::Workspace,
     facts: &astro::FactsStore,
     options: &CheckOptions,
+    cache: Option<&mut analysis::DiagnosticCache>,
     r: &mut Recorder<'_>,
 ) -> Result<CheckReport, Error> {
     r.phase("analysis", |r| {
         let context = r.phase("context", |r| {
             analysis::build_context(workspace, facts, options, r)
         })?;
-        let diagnostics = analysis::run(&context, r);
+        let diagnostics = analysis::run(&context, cache, r);
         r.count("diagnostics", diagnostics.len());
         Ok(CheckReport::new(context.workspace_summary(), diagnostics))
     })

@@ -41,21 +41,21 @@ impl ClientDirective {
         })
     }
 
-    pub(crate) fn is_load(&self) -> bool {
-        matches!(self, Self::Load)
+    pub(crate) fn suffix(&self) -> &str {
+        match self {
+            Self::Load => "load",
+            Self::Idle => "idle",
+            Self::Visible => "visible",
+            Self::Media => "media",
+            Self::Only => "only",
+            Self::Unknown(name) => name,
+        }
     }
 }
 
 impl fmt::Display for ClientDirective {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Load => f.write_str("client:load"),
-            Self::Idle => f.write_str("client:idle"),
-            Self::Visible => f.write_str("client:visible"),
-            Self::Media => f.write_str("client:media"),
-            Self::Only => f.write_str("client:only"),
-            Self::Unknown(name) => write!(f, "client:{name}"),
-        }
+        write!(f, "client:{}", self.suffix())
     }
 }
 
@@ -180,9 +180,9 @@ mod tests {
     }
 
     #[test]
-    fn client_directive_is_load_helper() {
-        assert!(ClientDirective::Load.is_load());
-        assert!(!ClientDirective::Idle.is_load());
-        assert!(!ClientDirective::Visible.is_load());
+    fn client_directive_suffix() {
+        assert_eq!(ClientDirective::Load.suffix(), "load");
+        assert_eq!(ClientDirective::Idle.suffix(), "idle");
+        assert_eq!(ClientDirective::Visible.suffix(), "visible");
     }
 }
