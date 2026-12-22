@@ -2,7 +2,7 @@
 use super::{evaluate, FileFacts, WorkspaceAnalysis};
 use crate::{
     analysis::{
-        resolve::{collect_import_aliases, ModuleResolver},
+        resolve::{collect_import_aliases, ImportAlias, ModuleResolver},
         ComponentIndex,
     },
     astro::{
@@ -17,7 +17,7 @@ use crate::{
 };
 use rayon::prelude::*;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -173,19 +173,68 @@ impl WorkspaceSession {
         if rebuilt {
             r.phase("reindex", |_| self.reindex(&workspace));
         }
-        // A relative import can leave a checkout and re-enter it by name.
-        // Its target may change across roots even with identical source text.
         let aliases = r.phase("aliases", |_| collect_import_aliases(&workspace));
-        let relink = rebuilt
-            || workspace.root != self.workspace.root
-            || aliases != self.store.analysis.import_aliases;
+        let relink = if rebuilt {
+            true
+        } else if workspace.root == self.workspace.root {
+            aliases != self.store.analysis.import_aliases
+        } else {
+            !r.phase("compare_imports", |_| {
+                self.same_imports(&workspace, &aliases)
+            })
+        };
         self.workspace = workspace;
         self.store.analysis.import_aliases = aliases;
-        let positions: Vec<_> = self.positions.values().copied().collect();
+        let positions: Vec<_> = source_files(&self.workspace).map(|(_, pos)| pos).collect();
         let mut update = self.apply(&positions, relink, r);
         update.rebuilt = rebuilt;
         update.record(r);
         update
+    }
+
+    /// Equal inventories give the same file IDs. Verify the existing edges
+    /// before carrying them across checkouts. A relative import can leave the
+    /// root and re-enter it by name, and aliases may point outside the root.
+    /// The normal update then invalidates edges affected by source edits.
+    fn same_imports(&self, next: &Workspace, aliases: &[ImportAlias]) -> bool {
+        let ws = self.analysis();
+        if ws.import_aliases.len() != aliases.len()
+            || !ws
+                .import_aliases
+                .iter()
+                .zip(aliases)
+                .all(|(a, b)| a.same_pattern(b))
+        {
+            return false;
+        }
+        let before = ModuleResolver {
+            workspace: &self.workspace,
+            import_aliases: &ws.import_aliases,
+            paths: &ws.by_path,
+        };
+        let after = ModuleResolver {
+            workspace: next,
+            import_aliases: aliases,
+            paths: &ws.by_path,
+        };
+        let mut checked = HashSet::new();
+        let modules = ws
+            .files
+            .iter()
+            .flat_map(|file| sources(file).map(move |source| (&file.path, source.as_str())));
+        modules
+            .chain(mdx_sources(&self.store.by_path))
+            .all(|(path, source)| {
+                // As in the MDX linker, only non-relative specifiers in a
+                // single app are independent of the importing directory.
+                let scope = if next.apps.len() == 1 && !source.starts_with('.') {
+                    None
+                } else {
+                    path.parent()
+                };
+                !checked.insert((scope, source))
+                    || before.resolve_module(path, source) == after.resolve_module(path, source)
+            })
     }
 
     // A new candidate can make any previously resolved or missing import
@@ -226,6 +275,23 @@ impl WorkspaceSession {
         *current = WorkspaceAnalysis::from_files(files);
     }
 
+    fn can_reuse(&self, path: &Path, bytes: &[u8]) -> bool {
+        if self.store.source(path).map(str::as_bytes) != Some(bytes) {
+            return false;
+        }
+        // Unreadable snapshots use an empty string as a placeholder. Only
+        // empty input needs to consult the previous parse status.
+        !bytes.is_empty()
+            || (!self
+                .store
+                .get(path)
+                .is_some_and(astro::Facts::is_unreadable)
+                && self
+                    .analysis()
+                    .file(path)
+                    .is_none_or(FileFacts::is_readable))
+    }
+
     fn read_changes(
         &self,
         positions: &[(usize, usize)],
@@ -236,20 +302,12 @@ impl WorkspaceSession {
             let file = &app.files[i];
             let path = &file.relative_path;
             FileClock::read(file, timing, |input, timer| {
-                // The empty string in an unreadable snapshot isn't proof of a hit.
                 let unchanged = timer.time(
                     |t| &mut t.compare_ns,
                     || {
-                        input.as_deref().is_ok_and(|bytes| {
-                            self.store.source(path).map(str::as_bytes) == Some(bytes)
-                        }) && !self
-                            .store
-                            .get(path)
-                            .is_some_and(astro::Facts::is_unreadable)
-                            && self
-                                .analysis()
-                                .file(path)
-                                .is_none_or(FileFacts::is_readable)
+                        input
+                            .as_deref()
+                            .is_ok_and(|bytes| self.can_reuse(path, bytes))
                     },
                 );
                 if unchanged {
@@ -457,18 +515,19 @@ impl WorkspaceSession {
 }
 
 fn source_positions(workspace: &Workspace) -> HashMap<PathBuf, (usize, usize)> {
-    workspace
-        .apps
-        .iter()
-        .enumerate()
-        .flat_map(|(a, app)| {
-            app.files
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| f.kind != WorkspaceFileKind::PublicAsset)
-                .map(move |(i, f)| (f.relative_path.clone(), (a, i)))
-        })
+    source_files(workspace)
+        .map(|(path, pos)| (path.to_path_buf(), pos))
         .collect()
+}
+
+fn source_files(workspace: &Workspace) -> impl Iterator<Item = (&Path, (usize, usize))> {
+    workspace.apps.iter().enumerate().flat_map(|(a, app)| {
+        app.files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.kind != WorkspaceFileKind::PublicAsset)
+            .map(move |(i, f)| (f.relative_path.as_path(), (a, i)))
+    })
 }
 
 fn sources(file: &FileFacts) -> impl Iterator<Item = &String> {

@@ -202,15 +202,28 @@ fn read_directory(
     let mut files = Vec::new();
     let owner = if has_config { Some(dir) } else { inherited };
     if let Some(owner) = owner {
+        // All siblings share the same workspace prefix and app boundary.
+        // Only index markup inside src/ and assets inside public/. A nested
+        // config resets the boundary even when the parent was a source dir.
+        let app_dir = strip_root(owner, dir)?;
+        let top = app_dir.iter().next();
+        let relative = strip_root(workspace_root, dir)?;
         for name in names {
-            let path = dir.join(name);
-            if let Some(kind) = WorkspaceFileKind::from_app_path(owner, &path) {
-                files.push(WorkspaceFile {
-                    relative_path: relative_path(workspace_root, &path)?,
-                    absolute_path: path,
-                    kind,
-                });
-            }
+            let kind = match top.unwrap_or(&name).to_str() {
+                Some("public") => WorkspaceFileKind::PublicAsset,
+                Some("src") => {
+                    let Some(kind) = WorkspaceFileKind::from_source(Path::new(&name)) else {
+                        continue;
+                    };
+                    kind
+                }
+                _ => continue,
+            };
+            files.push(WorkspaceFile {
+                relative_path: relative.join(&name),
+                absolute_path: dir.join(name),
+                kind,
+            });
         }
     }
     Ok(Directory {
@@ -220,15 +233,18 @@ fn read_directory(
     })
 }
 
-fn relative_path(root: &Path, path: &Path) -> Result<PathBuf, Error> {
-    let relative = path.strip_prefix(root).map_err(|_| {
+fn strip_root<'a>(root: &Path, path: &'a Path) -> Result<&'a Path, Error> {
+    path.strip_prefix(root).map_err(|_| {
         Error::Repo(format!(
             "path {} is not under the workspace root {}",
             path.display(),
             root.display()
         ))
-    })?;
+    })
+}
 
+fn relative_path(root: &Path, path: &Path) -> Result<PathBuf, Error> {
+    let relative = strip_root(root, path)?;
     if relative.as_os_str().is_empty() {
         Ok(PathBuf::from("."))
     } else {
@@ -237,19 +253,7 @@ fn relative_path(root: &Path, path: &Path) -> Result<PathBuf, Error> {
 }
 
 impl WorkspaceFileKind {
-    fn from_app_path(app_root: &Path, path: &Path) -> Option<Self> {
-        let relative = path.strip_prefix(app_root).ok()?;
-        if relative.starts_with("public") {
-            return Some(Self::PublicAsset);
-        }
-
-        // Only markup under `src/` is Astro source. Restricting here keeps
-        // repo-meta markdown (README, CONTRIBUTING, `.github/`, `config/`, …)
-        // out of analysis so it isn't misreported as broken Astro content.
-        if !relative.starts_with("src") {
-            return None;
-        }
-
+    fn from_source(path: &Path) -> Option<Self> {
         match path.extension().and_then(OsStr::to_str) {
             Some("astro") => Some(Self::Astro),
             Some("md") => Some(Self::Markdown),
