@@ -129,3 +129,9 @@ Use `profile::check` and `profile::diff` for one-shot operations, or
 `session.refresh_profiled()` to rediscover the workspace. The CLI also
 measures configuration and report output. Parallel task durations can
 overlap. Use the root's `wall_ns` for the elapsed time of the operation.
+
+In a diff profile, `prepare` groups `base_open` and `head_discovery` on
+the same Rayon pool. Its `work_ns` sums the two branch durations. The
+`head_refresh` phase compares source bytes and reports how many files were
+reused. When both checkouts have the same inventory, `compare_imports`
+checks whether existing import targets still resolve to the same files.

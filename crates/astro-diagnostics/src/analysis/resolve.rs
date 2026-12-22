@@ -23,6 +23,12 @@ pub(crate) struct ImportAlias {
 }
 
 impl ImportAlias {
+    /// An alias determines which specifiers are local even when none of its
+    /// target paths resolve to an indexed file.
+    pub(crate) fn same_pattern(&self, other: &Self) -> bool {
+        self.app_relative_root == other.app_relative_root && self.pattern == other.pattern
+    }
+
     fn suffix<'a>(&self, from_file: &Path, source: &'a str) -> Option<&'a str> {
         if !file_is_in_app(from_file, &self.app_relative_root) {
             return None;
