@@ -19,36 +19,29 @@ pub(super) struct MarkdownBody {
 /// state, source offset and line number are already known.
 pub(super) fn scan_markdown(source: &str, body: &str, mdx: bool) -> MarkdownBody {
     let (mut masked, mut number) = mask_prefix(source, body.len());
-    let mut active_fence = None;
     let mut headings = Vec::new();
     let mut imports = Vec::new();
     let mut collector = ImportCollector::default();
 
-    // Each iteration preserves the byte length of one line.
-    // The output length is also the absolute offset of the next line.
+    // A step consumes one prose line or a whole fenced block. In both
+    // cases the output length is the absolute offset of the next line.
     while masked.len() < source.len() {
         let remaining = &source[masked.len()..];
-        number += 1;
         if remaining.starts_with('\n') {
+            number += 1;
             masked.push('\n');
-            continue;
-        }
-        if let Some((marker, length)) = active_fence {
-            let line = push_masked_line(&mut masked, remaining);
-            if is_closing_fence(line.trim_start(), marker, length) {
-                active_fence = None;
-            }
             continue;
         }
         let end = memchr::memchr(b'\n', remaining.as_bytes()).map_or(remaining.len(), |i| i + 1);
         let line = &remaining[..end];
         let trimmed = line.trim_start();
-        if let Some(fence) = opening_fence(trimmed) {
-            active_fence = Some(fence);
-            push_masked_line(&mut masked, line);
+        if let Some((marker, length)) = opening_fence(trimmed) {
+            let block_end = end + fence_end(&remaining[end..], marker, length);
+            number += push_masked_lines(&mut masked, &remaining[..block_end]);
             continue;
         }
 
+        number += 1;
         let start = masked.len() + (line.len() - trimmed.len());
         push_inline_code_masked(&mut masked, line);
         if trimmed.is_empty() {
@@ -132,38 +125,54 @@ fn opening_fence(line: &str) -> Option<(u8, usize)> {
     (length >= 3).then_some((marker, length))
 }
 
+/// Only inspect lines that contain at least three consecutive fence
+/// markers. Check the full line for indentation, run length and trailing
+/// text. Advancing past it also skips further candidates on the same line.
+fn fence_end(body: &str, marker: u8, length: usize) -> usize {
+    let bytes = body.as_bytes();
+    let mut cursor = 0;
+    let prefix = [marker; 3];
+    while let Some(offset) = memchr::memmem::find(&bytes[cursor..], &prefix) {
+        let at = cursor + offset;
+        let start = memchr::memrchr(b'\n', &bytes[cursor..at]).map_or(cursor, |i| cursor + i + 1);
+        let end = memchr::memchr(b'\n', &bytes[at..]).map_or(bytes.len(), |i| at + i + 1);
+        if is_closing_fence(body[start..end].trim_start(), marker, length) {
+            return end;
+        }
+        cursor = end;
+    }
+    body.len()
+}
+
 fn is_closing_fence(line: &str, marker: u8, minimum_length: usize) -> bool {
     let length = line.bytes().take_while(|byte| *byte == marker).count();
     length >= minimum_length && line[length..].trim().is_empty()
 }
 
-/// Blank one line and return its original text for the closing fence check.
-/// Preserve every CR, including embedded ones. Only LF ends a line.
-fn push_masked_line<'a>(output: &mut String, source: &'a str) -> &'a str {
-    let mut start = 0;
-    while let Some(next) = memchr::memchr2(b'\r', b'\n', &source.as_bytes()[start..]) {
-        push_spaces(output, next);
-        let byte = source.as_bytes()[start + next];
-        output.push(char::from(byte));
-        start += next + 1;
-        if byte == b'\n' {
-            return &source[..start];
+/// Preserve LF and every CR, including embedded ones. Blank one byte
+/// per input byte. Each chunk becomes ASCII even across a UTF-8 boundary.
+fn push_masked_lines(output: &mut String, source: &str) -> u32 {
+    let mut lines = 0;
+    let mut buffer = [0; 256];
+    for chunk in source.as_bytes().chunks(buffer.len()) {
+        let masked = &mut buffer[..chunk.len()];
+        for (&byte, slot) in chunk.iter().zip(masked.iter_mut()) {
+            lines += u32::from(byte == b'\n');
+            *slot = if matches!(byte, b'\n' | b'\r') {
+                byte
+            } else {
+                b' '
+            };
         }
+        output.push_str(std::str::from_utf8(masked).expect("ASCII mask"));
     }
-    push_spaces(output, source.len() - start);
-    source
+    lines
 }
 
 fn mask_prefix(source: &str, body_len: usize) -> (String, u32) {
     let mut output = String::with_capacity(source.len());
-    let mut prefix = &source[..source.len() - body_len];
-    let mut count = 0;
-    while !prefix.is_empty() {
-        let line = push_masked_line(&mut output, prefix);
-        prefix = &prefix[line.len()..];
-        count += u32::from(line.ends_with('\n'));
-    }
-    (output, count)
+    let number = push_masked_lines(&mut output, &source[..source.len() - body_len]);
+    (output, number)
 }
 
 fn push_spaces(output: &mut String, mut count: usize) {
@@ -195,6 +204,29 @@ mod tests {
         assert_eq!(body.masked.trim(), "# Visible");
         assert_eq!(body.headings.len(), 1);
         assert_eq!(body.headings[0].line.unwrap().get(), 10);
+    }
+
+    #[test]
+    fn fence_candidates_cannot_close_mid_line_or_hide_the_following_block() {
+        let source = concat!(
+            "~~~~mdx\r\n",
+            "text ~~~~ ~~~~\n",
+            "~~~~ trailing ~~~~\n",
+            "import Hidden from './example';\n",
+            "　~~~~~\t\r\n",
+            "```\n# Hidden\n```\n",
+            "import Visible from './real';\n# Visible"
+        );
+        let page = scan_markdown(source, source, true);
+        let visible = source.find("import Visible").unwrap();
+        assert_eq!(page.masked.len(), source.len());
+        assert!(page.masked[..visible].trim().is_empty());
+        assert_eq!(&page.masked[visible..], &source[visible..]);
+        assert_eq!(page.imports.len(), 1);
+        assert_eq!(page.imports[0].span.start, visible);
+        assert_eq!(page.imports[0].line.unwrap().get(), 9);
+        assert_eq!(page.headings.len(), 1);
+        assert_eq!(page.headings[0].line.unwrap().get(), 10);
     }
 
     #[test]
