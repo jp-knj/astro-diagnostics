@@ -2,7 +2,7 @@ use rayon::prelude::*;
 use std::path::PathBuf;
 
 use crate::{
-    analysis::{has_file_derived_route, routes::build_route_indexes, AnalyzedFile, RuleContext},
+    analysis::{has_file_derived_route, AnalyzedFile, RuleContext},
     astro::{percent_decode, AnchorSet, AnchorVerdict, LinkFact, LinkTarget},
     Diagnostic, Severity,
 };
@@ -39,12 +39,8 @@ pub(crate) fn broken_absolute_link(
     rule_id: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let routes = build_route_indexes(context.workspace);
-    if routes.is_empty() {
-        return;
-    }
     for entry in context.markdown_files() {
-        let Some(index) = routes.get(entry.app_root) else {
+        let Some(index) = context.route_index(entry.id) else {
             continue;
         };
         for link in &entry.facts.markdown().expect("markdown").links {

@@ -246,7 +246,7 @@ fn collect(workspace: &Workspace, mode: Mode, r: &mut Recorder<'_>) -> FactsStor
     );
     store.analysis.link(workspace, mdx, r);
     if mode != Mode::Session {
-        store.analysis.discard_recipes();
+        store.analysis.discard_update_state();
     }
     store
 }

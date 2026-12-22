@@ -7,15 +7,21 @@ use glob::Pattern;
 use crate::{
     astro::{view::PageView, FactsStore},
     facts::FileId,
-    repo::{App, Workspace, WorkspaceFile, WorkspaceFileKind},
+    repo::{Workspace, WorkspaceFile, WorkspaceFileKind},
 };
 
-use super::paths::posix_path;
+use super::{
+    paths::posix_path,
+    routes::{build_route_index, RouteIndex},
+};
 
-pub(super) struct AnalysisFiles<'a> {
-    /// In ascending `FileId` order, including gaps for filters and non-pages.
-    pub(super) pages: Vec<AnalyzedFile<'a>>,
-    pub(super) app_counts: Vec<(&'a App, usize)>,
+/// Selected file IDs, summary counts and relative routes are stable across
+/// edits. Bind these to the current workspace when reading page data.
+pub(super) struct AnalysisFiles {
+    /// Ascending IDs, with gaps for filters and non-pages.
+    pub(super) pages: Vec<FileId>,
+    pub(super) app_counts: Vec<(usize, usize)>,
+    pub(super) routes: Vec<Option<RouteIndex>>,
 }
 
 /// A borrowed view of a page, selected for reporting.
@@ -28,47 +34,57 @@ pub(crate) struct AnalyzedFile<'a> {
     pub source: &'a str,
 }
 
-impl<'a> AnalysisFiles<'a> {
-    pub(super) fn page(&self, id: FileId) -> Option<AnalyzedFile<'a>> {
-        let index = self
-            .pages
-            .binary_search_by_key(&id, |entry| entry.id)
-            .ok()?;
-        Some(self.pages[index])
-    }
-
+impl AnalysisFiles {
     pub(super) fn new(
-        workspace: &'a Workspace,
-        facts: &'a FactsStore,
+        workspace: &Workspace,
+        facts: &FactsStore,
         include: &[Pattern],
         exclude: &[Pattern],
+        check_routes: bool,
     ) -> Self {
         let mut pages = Vec::with_capacity(facts.records.len());
-        let mut app_counts: Vec<_> = workspace.apps.iter().map(|app| (app, 0)).collect();
+        let mut counts = vec![0; workspace.apps.len()];
+        let mut markdown = vec![false; workspace.apps.len()];
         for (n, record) in facts.records.iter().enumerate() {
             let (a, i) = record.position;
-            let app = &workspace.apps[a];
-            let file = &app.files[i];
+            let file = &workspace.apps[a].files[i];
             if file.kind == WorkspaceFileKind::Component
                 || !matches_filters(&file.relative_path, include, exclude)
             {
                 continue;
             }
-            app_counts[a].1 += 1;
+            counts[a] += 1;
             // Public assets count towards the summary but have no page facts.
             if file.kind != WorkspaceFileKind::PublicAsset {
-                let id = FileId(n);
-                pages.push(AnalyzedFile {
-                    app_root: &app.relative_root,
-                    file,
-                    id,
-                    facts: facts.view(id),
-                    source: facts.source(id).expect("every page has a source"),
-                });
+                pages.push(FileId(n));
+                markdown[a] |= matches!(
+                    file.kind,
+                    WorkspaceFileKind::Markdown | WorkspaceFileKind::Mdx
+                );
             }
         }
-        app_counts.retain(|(_, count)| *count > 0);
-        Self { pages, app_counts }
+        let app_counts = counts
+            .into_iter()
+            .enumerate()
+            .filter(|(_, count)| *count > 0)
+            .collect();
+        let routes = workspace
+            .apps
+            .iter()
+            .zip(markdown)
+            .map(|(app, has_sources)| {
+                if check_routes && has_sources {
+                    build_route_index(app)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        Self {
+            pages,
+            app_counts,
+            routes,
+        }
     }
 }
 

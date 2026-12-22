@@ -5,6 +5,7 @@ use std::{error::Error as StdError, fmt, num::NonZeroU32, path::PathBuf, str::Fr
 use serde::{Deserialize, Serialize};
 
 pub(crate) mod analysis;
+pub use analysis::SharedDiagnostic;
 pub(crate) mod astro;
 pub(crate) mod built_site;
 pub mod config;
@@ -67,7 +68,7 @@ pub fn render_diff_html(report: &DiffReport) -> String {
     report::render_diff_html(report)
 }
 
-pub fn render_json(report: &CheckReport) -> String {
+pub fn render_json<D: Serialize>(report: &CheckReport<D>) -> String {
     report::render_json(report)
 }
 
@@ -133,11 +134,13 @@ pub enum RuleFilter {
     AllExcept(Vec<RuleId>),
 }
 
+/// A complete report. Session clients can opt into immutable
+/// [shared diagnostics](SharedDiagnostic) with the same JSON representation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CheckReport {
+pub struct CheckReport<D = Diagnostic> {
     pub schema_version: SchemaVersion,
     pub workspace: WorkspaceSummary,
-    pub diagnostics: Vec<Diagnostic>,
+    pub diagnostics: Vec<D>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

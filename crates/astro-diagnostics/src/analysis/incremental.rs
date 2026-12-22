@@ -1,18 +1,22 @@
-//! Session-local, unsuppressed findings in rule selection order. A file ID
-//! belongs to one inventory. A new inventory or new options start a fresh cache.
+//! Per-rule invalidation within a session. File IDs and route indexes belong
+//! to one inventory. Changing the inventory or options starts a fresh plan.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    sync::Arc,
+};
 
 use super::{
-    paths::is_content_markdown_file, registry::Dependency, rules::links::fragment_target,
-    AnalysisContext, AnalyzedFile,
+    context::CheckPlan, paths::is_content_markdown_file, registry::Dependency,
+    rules::links::fragment_target, AnalysisContext,
 };
-use crate::{astro::LinkTarget, facts::FileId, CheckOptions, Diagnostic};
+use crate::{astro::LinkTarget, facts::FileId};
 
 #[derive(Default)]
 pub(crate) struct DiagnosticCache {
-    options: Option<CheckOptions>,
-    pub(super) findings: Vec<Vec<Diagnostic>>,
+    pub(super) plan: Option<Arc<CheckPlan>>,
+    routes_enabled: Vec<bool>,
+    pub(super) findings: super::findings::Findings,
     dirty: BTreeSet<FileId>,
     changed_titles: BTreeSet<FileId>,
     components_changed: bool,
@@ -33,12 +37,18 @@ impl DiagnosticCache {
 
     /// None means a full check. All pending edits are consumed together,
     /// including edits made between two checks and re-evaluated importers.
-    pub(super) fn prepare<'a>(&mut self, cx: &AnalysisContext<'a>) -> Option<Scopes<'a>> {
-        let selected = |dependency| cx.rules.iter().any(|rule| rule.dependency == dependency);
-        let pages = &cx.files.pages;
-        if self.options.as_ref() != Some(cx.options) {
+    pub(super) fn prepare(&mut self, cx: &AnalysisContext<'_>) -> Option<Scopes> {
+        let selected = |dependency| {
+            cx.plan
+                .rules
+                .iter()
+                .any(|rule| rule.dependency == dependency)
+        };
+        let pages = &cx.plan.files.pages;
+        if !self.plan.as_ref().is_some_and(|p| Arc::ptr_eq(p, &cx.plan)) {
             *self = Self {
-                options: Some(cx.options.clone()),
+                plan: Some(Arc::clone(&cx.plan)),
+                routes_enabled: cx.routes_enabled.clone(),
                 ..Self::default()
             };
             if selected(Dependency::Fragment) {
@@ -51,31 +61,58 @@ impl DiagnosticCache {
             components_changed: std::mem::take(&mut self.components_changed),
             ..Scopes::default()
         };
-        if self.dirty.is_empty() {
-            return Some(scopes);
+        let included = |id: &FileId| pages.binary_search(id).is_ok();
+        scopes.local = self.dirty.iter().copied().filter(included).collect();
+        if selected(Dependency::Routes) {
+            // A config can change without a source update. A gate closing
+            // also needs to retire all old findings for that app.
+            if self.routes_enabled == cx.routes_enabled {
+                scopes.routes = scopes
+                    .local
+                    .iter()
+                    .copied()
+                    .filter(|&id| cx.route_index(id).is_some() && cx.facts.markdown(id).is_some())
+                    .collect();
+            } else {
+                scopes.routes = pages
+                    .iter()
+                    .copied()
+                    .filter(|&id| {
+                        let app = cx.facts.records[id.0].position.0;
+                        (self.routes_enabled[app] != cx.routes_enabled[app]
+                            || (cx.routes_enabled[app] && self.dirty.contains(&id)))
+                            && cx.facts.markdown(id).is_some()
+                    })
+                    .collect();
+                self.routes_enabled.clone_from(&cx.routes_enabled);
+            }
         }
-        scopes.local = Group::new(self.dirty.iter().filter_map(|&id| cx.files.page(id)));
         if selected(Dependency::Directory) && !self.changed_titles.is_empty() {
             let dirs: HashSet<_> = self
                 .changed_titles
                 .iter()
-                .filter_map(|&id| cx.files.page(id))
-                .filter(|entry| is_content_markdown_file(entry.file))
-                .filter_map(|entry| entry.file.relative_path.parent())
+                .copied()
+                .filter(included)
+                .map(|id| cx.page(id).file)
+                .filter(|file| is_content_markdown_file(file))
+                .filter_map(|file| file.relative_path.parent())
                 .collect();
             if !dirs.is_empty() {
-                scopes.directory = Group::new(pages.iter().copied().filter(|entry| {
-                    entry
-                        .file
-                        .relative_path
-                        .parent()
-                        .is_some_and(|dir| dirs.contains(dir))
-                        && is_content_markdown_file(entry.file)
-                }));
+                scopes.directory = pages
+                    .iter()
+                    .copied()
+                    .filter(|&id| {
+                        let file = cx.page(id).file;
+                        file.relative_path
+                            .parent()
+                            .is_some_and(|dir| dirs.contains(dir))
+                            && is_content_markdown_file(file)
+                    })
+                    .collect();
             }
         }
         if selected(Dependency::Fragment) {
-            self.fragments.update(cx, &scopes.local.pages);
+            self.fragments.update(cx, &scopes.local);
             // Exclusion filters only limit reporting. Excluded targets can still change.
             let mut affected = BTreeSet::new();
             for id in &self.dirty {
@@ -83,12 +120,14 @@ impl DiagnosticCache {
                     affected.extend(sources.iter().copied());
                 }
             }
-            scopes.fragment = Group::new(
-                self.dirty
-                    .union(&affected)
-                    .filter_map(|&id| cx.files.page(id))
-                    .filter(|entry| entry.facts.markdown().is_some()),
+            affected.extend(
+                scopes
+                    .local
+                    .iter()
+                    .copied()
+                    .filter(|&id| cx.facts.markdown(id).is_some()),
             );
+            scopes.fragment = affected.into_iter().collect();
         }
         self.changed_titles.clear();
         self.dirty.clear();
@@ -97,50 +136,24 @@ impl DiagnosticCache {
 }
 
 #[derive(Default)]
-pub(super) struct Scopes<'a> {
-    local: Group<'a>,
-    directory: Group<'a>,
-    fragment: Group<'a>,
+pub(super) struct Scopes {
+    pub(super) local: Vec<FileId>,
+    directory: Vec<FileId>,
+    fragment: Vec<FileId>,
+    routes: Vec<FileId>,
     components_changed: bool,
 }
 
-impl<'a> Scopes<'a> {
-    pub(super) fn group(&self, dependency: Dependency) -> Option<&Group<'a>> {
+impl Scopes {
+    pub(super) fn group(&self, dependency: Dependency) -> Option<&[FileId]> {
         match dependency {
             Dependency::Local => Some(&self.local),
             Dependency::Directory => Some(&self.directory),
             Dependency::Fragment => Some(&self.fragment),
+            Dependency::Routes => Some(&self.routes),
             Dependency::Components if !self.components_changed => Some(&self.local),
-            // Shared component evidence can affect other callers. Routes and
-            // rendered pages depend on disk inputs outside the source inventory.
             Dependency::Components | Dependency::External => None,
         }
-    }
-}
-
-#[derive(Default)]
-pub(super) struct Group<'a> {
-    pub(super) pages: Vec<AnalyzedFile<'a>>,
-}
-
-impl<'a> Group<'a> {
-    fn new(pages: impl Iterator<Item = AnalyzedFile<'a>>) -> Self {
-        let pages: Vec<_> = pages.collect();
-        debug_assert!(pages.windows(2).all(|w| w[0].id < w[1].id));
-        Self { pages }
-    }
-
-    pub(super) fn remove_stale(&self, cx: &AnalysisContext<'_>, findings: &mut Vec<Diagnostic>) {
-        findings.retain(|d| {
-            !d.path
-                .as_deref()
-                .and_then(|path| cx.facts.id(path))
-                .is_some_and(|id| {
-                    self.pages
-                        .binary_search_by_key(&id, |entry| entry.id)
-                        .is_ok()
-                })
-        });
     }
 }
 
@@ -151,12 +164,12 @@ struct FragmentEdges {
 }
 
 impl FragmentEdges {
-    fn update(&mut self, cx: &AnalysisContext<'_>, sources: &[AnalyzedFile<'_>]) {
-        for entry in sources {
-            let Some(page) = entry.facts.markdown() else {
+    fn update(&mut self, cx: &AnalysisContext<'_>, sources: &[FileId]) {
+        for &source in sources {
+            let Some(page) = cx.facts.markdown(source) else {
                 continue;
             };
-            let source = entry.id;
+
             if let Some(old) = self.outgoing.remove(&source) {
                 for target in old {
                     let incoming = self
@@ -174,7 +187,7 @@ impl FragmentEdges {
                     continue;
                 }
                 // Track the edge even if parsing or slugging currently fails.
-                if let Some((path, _)) = fragment_target(cx, entry, link) {
+                if let Some((path, _)) = fragment_target(cx, &cx.page(source), link) {
                     if let Some(target) = cx.facts.id(&path) {
                         self.outgoing.entry(source).or_default().insert(target);
                         self.incoming.entry(target).or_default().insert(source);

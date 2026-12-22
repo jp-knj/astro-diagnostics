@@ -1,11 +1,8 @@
 //! Statically-known route enumeration and absolute-link verification.
 
-use std::{
-    collections::{BTreeSet, HashMap},
-    path::Path,
-};
+use std::{collections::BTreeSet, path::Path};
 
-use crate::repo::{App, Workspace, WorkspaceFileKind};
+use crate::repo::{App, WorkspaceFileKind};
 
 use super::paths::{contains_identifier_token, points_to_asset, posix_path, sanitize_link_path};
 
@@ -20,15 +17,9 @@ pub(super) struct RouteIndex {
     dynamic_prefixes: Vec<String>,
 }
 
-pub(super) fn build_route_indexes(workspace: &Workspace) -> HashMap<&Path, RouteIndex> {
-    workspace
-        .apps
-        .iter()
-        .filter_map(|app| Some((app.relative_root.as_path(), build_route_index(app)?)))
-        .collect()
-}
-
-fn build_route_index(app: &App) -> Option<RouteIndex> {
+/// Only inventory data belongs in this index. Check the config separately
+/// on every invocation, including directory diffs with identical paths.
+pub(super) fn build_route_index(app: &App) -> Option<RouteIndex> {
     let mut static_routes = BTreeSet::new();
     let mut dynamic_prefixes = Vec::new();
 
@@ -65,7 +56,7 @@ fn build_route_index(app: &App) -> Option<RouteIndex> {
         }
     }
 
-    config_permits_route_enumeration(&app.root).then_some(RouteIndex {
+    Some(RouteIndex {
         static_routes,
         dynamic_prefixes,
     })
@@ -116,7 +107,7 @@ fn route_for_page(page_path: &Path) -> PageRoute {
 /// a comment mentioning `redirects` still closes the gate rather than risking
 /// false positives, while `baseUrl`/`database` no longer close it over the
 /// substring `base`).
-fn config_permits_route_enumeration(app_root: &Path) -> bool {
+pub(super) fn config_permits_route_enumeration(app_root: &Path) -> bool {
     const ROUTE_SHAPING_KEYWORDS: &[&str] = &["redirects", "integrations", "i18n", "base"];
     for name in crate::repo::ASTRO_CONFIG_NAMES {
         if let Ok(text) = std::fs::read_to_string(app_root.join(name)) {

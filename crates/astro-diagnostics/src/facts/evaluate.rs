@@ -136,45 +136,94 @@ pub(super) fn standalone(file: FileFacts) -> FileFacts {
     analysis.files.pop().unwrap()
 }
 
-pub(super) fn escapes(ws: &WorkspaceAnalysis) -> BTreeSet<(usize, Span)> {
-    let mut unsafe_objects = BTreeSet::new();
-    for (id, f) in ws.files.iter().enumerate() {
-        for reference in f
-            .module
-            .references
-            .iter()
-            .filter(|r| !r.type_only && r.escapes_object)
-        {
-            if let Some(span) = reference.binding {
-                let site = match ws.links[id].targets.get(&span) {
-                    Some(Ok(r)) => (
-                        ws.index
-                            .module(&r.definition.path)
-                            .expect("resolved module"),
-                        r.definition.span,
-                    ),
-                    _ => (id, span),
-                };
-                unsafe_objects.insert(site);
+type Site = (FileId, Span);
+
+/// Number of references that can mutate or escape each resolved object.
+/// Several consumers can contribute to the same definition through re-exports.
+#[derive(Debug, Default)]
+pub(super) struct EscapeIndex(BTreeMap<Site, usize>);
+
+fn escape_sites(ws: &WorkspaceAnalysis, id: usize) -> impl Iterator<Item = Site> + '_ {
+    ws.files[id]
+        .module
+        .references
+        .iter()
+        .filter(|r| !r.type_only && r.escapes_object)
+        .filter_map(|r| r.binding)
+        .map(move |span| match ws.links[id].targets.get(&span) {
+            Some(Ok(r)) => (
+                ws.index.id(&r.definition.path).expect("resolved module"),
+                r.definition.span,
+            ),
+            _ => (FileId(id), span),
+        })
+}
+
+pub(super) fn rebuild_escapes(ws: &mut WorkspaceAnalysis) {
+    let mut counts = BTreeMap::new();
+    for id in 0..ws.files.len() {
+        for site in escape_sites(ws, id) {
+            *counts.entry(site).or_default() += 1;
+        }
+    }
+    ws.escapes = EscapeIndex(counts);
+}
+
+/// Subtract old edges before edits or relinking replace their bindings.
+/// Apply the net change for a batch so moving an escape between consumers
+/// does not transiently make the object safe to evaluate.
+#[derive(Default)]
+pub(super) struct EscapeChanges(BTreeMap<Site, isize>);
+
+impl EscapeChanges {
+    pub(super) fn remove(&mut self, ws: &WorkspaceAnalysis, id: usize) {
+        for site in escape_sites(ws, id) {
+            *self.0.entry(site).or_default() -= 1;
+        }
+    }
+
+    pub(super) fn apply(
+        mut self,
+        ws: &mut WorkspaceAnalysis,
+        relinked: &BTreeSet<usize>,
+        reevaluate: &mut BTreeSet<usize>,
+    ) {
+        for &id in relinked {
+            for site in escape_sites(ws, id) {
+                *self.0.entry(site).or_default() += 1;
+            }
+        }
+        for (site, delta) in self.0 {
+            if delta == 0 {
+                continue;
+            }
+            let counts = &mut ws.escapes.0;
+            let old = counts.get(&site).copied().unwrap_or_default();
+            let new = old
+                .checked_add_signed(delta)
+                .expect("balanced escape edges");
+            if (old == 0) != (new == 0) {
+                let (file, _) = site;
+                reevaluate.insert(file.0);
+            }
+            if new == 0 {
+                counts.remove(&site);
+            } else {
+                counts.insert(site, new);
             }
         }
     }
-    unsafe_objects
 }
 
 pub(super) fn workspace(ws: &mut WorkspaceAnalysis) {
-    selected(ws, &vec![true; ws.files.len()], escapes(ws));
+    rebuild_escapes(ws);
+    selected(ws, &vec![true; ws.files.len()]);
 }
 
-pub(super) fn selected(
-    ws: &mut WorkspaceAnalysis,
-    dirty: &[bool],
-    unsafe_objects: BTreeSet<(usize, Span)>,
-) {
+pub(super) fn selected(ws: &mut WorkspaceAnalysis, dirty: &[bool]) {
     let mut evaluator = Evaluator {
         dirty,
         ws,
-        unsafe_objects,
         visiting: BTreeSet::new(),
         cache: ws.files.iter().map(|_| BTreeMap::new()).collect(),
     };
@@ -209,7 +258,6 @@ pub(super) fn selected(
 struct Evaluator<'a> {
     ws: &'a WorkspaceAnalysis,
     dirty: &'a [bool],
-    unsafe_objects: BTreeSet<(usize, Span)>,
     visiting: BTreeSet<(usize, Span)>,
     cache: Vec<BTreeMap<Span, StaticValue>>,
 }
@@ -257,7 +305,8 @@ impl Evaluator<'_> {
             return Unknown(UnknownReason::Cycle);
         }
         let mut result = self.expr(file, expr, depth);
-        if matches!(result, Object(_) | PartialObject { .. }) && self.unsafe_objects.contains(&site)
+        if matches!(result, Object(_) | PartialObject { .. })
+            && self.ws.escapes.0.contains_key(&(FileId(file), span))
         {
             result = Unknown(UnknownReason::MutatedOrEscaped);
         }

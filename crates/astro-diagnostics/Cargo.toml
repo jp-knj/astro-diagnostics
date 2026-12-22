@@ -15,7 +15,7 @@ glob = "0.3"
 memchr = "2"
 rayon = "1.10"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 simdutf8 = "0.1.5"
 toml = "0.8"
 oxc_allocator = { git = "https://github.com/withastro/oxc", rev = "fda989c19c36a48628b480759c49b62e2a59892c" }

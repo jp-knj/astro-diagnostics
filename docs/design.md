@@ -229,11 +229,21 @@ TypeScript alias during one link pass. Relative imports always resolve from
 the importing page. If a consumer starts or stops mutating an imported
 object, its producer and other consumers also need new values.
 
-A session keeps unsuppressed findings in rule selection order, including
-repeated IDs. Each check returns a complete report. Edits accumulate until
-the next check. A change in check options, inventory or import resolution
-starts a full diagnostic pass. Otherwise the registry limits each rule to
-the pages whose inputs may have changed.
+The evaluator counts references that can mutate an object or pass it to
+unknown code, keyed by the defining file ID and span. Before replacing
+or relinking a module, the session subtracts the old contributions from
+a pending batch. It adds the new contributions after resolution and
+applies the net change once. The first such reference makes the object
+unsafe to evaluate. Removing the last one restores static evaluation.
+Moving the same use between two consumers keeps the count unchanged.
+A full relink rebuilds the counts.
+
+The session compiles filters, overrides and rule selection into a check
+plan. The plan retains selected file IDs, per-app counts and relative
+routes. Each check binds the IDs to current facts, sources and app roots.
+This also works across the two directories of a diff. A change in check
+options, inventory or import resolution discards the plan and starts a
+full pass. Edits accumulate until the next check.
 
 | Dependency | Pages checked again |
 | --- | --- |
@@ -241,7 +251,14 @@ the pages whose inputs may have changed.
 | Duplicate titles | Included siblings in directories where a known, trimmed title changed |
 | Link fragments | Edited Markdown or MDX pages and direct sources linking into edited targets, including excluded targets |
 | Components | Edited or reevaluated pages while the component index is valid, all selected pages when shared evidence is invalidated |
-| External | Absolute routes and rendered output are checked on every call because configuration and `dist/` can change independently |
+| Absolute links | Edited Markdown or MDX sources in eligible apps. A change in route eligibility rechecks all selected Markdown and MDX sources in the affected app |
+| Rendered links | Read current build output on every call |
+
+Only apps with selected Markdown or MDX sources need a route index.
+The index comes from the inventory, including unselected pages and public
+assets. The runner reads the current Astro config for each enumerable
+app on every check. If an app becomes ineligible, its old absolute-link
+findings are removed even when no sources changed.
 
 The fragment index stores both directions so retargeting a link removes
 the previous dependency. A target owns its anchor set. Replacing that
@@ -250,11 +267,22 @@ demand. The component index covers all callers, including excluded files.
 It is invalidated when an edit changes passed props, bindings or
 interactions, or when evaluation reaches additional modules.
 
-The runner replaces findings for the affected pages, then applies current
-suppressions and sorts the entire report. A check takes the cache out of
-the session before scheduling workers and returns it after the check.
-Concurrent checks can start cold and use different options. Updates
-require exclusive access to the session.
+Each finding records its source ID, its position in the rule selection
+and its suppression status. The runner removes stale findings and merges
+new ones into report order. Repeated rule IDs retain distinct positions.
+Editing an ignore comment also rechecks suppression for retained findings
+on that page. Hidden findings can become visible again.
+
+`check_shared` returns immutable diagnostic handles. Old reports stay valid
+across subsequent edits. The CLI caches compact JSON on each handle when
+first needed. Replacing a diagnostic replaces its encoding, including when
+only the line changed and the fingerprint stayed the same. The session
+retains the latest set of findings and their encodings in memory. Callers
+holding earlier shared reports keep the corresponding data alive.
+
+A check takes the cache out of the session before scheduling workers and
+returns it after the check. Concurrent checks can start cold and use
+different options. Updates require exclusive access to the session.
 
 The CLI uses one session for both directories of a `diff`. It reuses parsed
 files and resolves imports against each checkout's root. A standalone `check`
@@ -291,14 +319,21 @@ format is independent of the diagnostic and baseline schemas.
 - `rules` preserves repeated IDs and counts findings before suppression.
   `reused` means the rule was skipped entirely. `scoped_pages` counts the
   source pages offered to a rule before its own filters. It is omitted
-  for the two external checks. Findings include retained results.
+  for rendered-link checks. Findings include retained results.
   The enclosing analysis counts diagnostics after suppression. The cache
   build durations in `caches` are included in rule time and can overlap.
+- `context.counts` reports `plan_reused` (0 or 1) and `selected_pages`.
+  On incremental checks, `rules.counts.retained` includes hidden findings.
+  `suppress.counts.checked` covers new findings and retained findings with
+  potentially changed suppressions. `sort.counts.incoming` counts new
+  findings before the merge. `collect` measures building the visible list.
 - Phase-specific `counts` include read attempts, source status totals
   and the number of modules evaluated. Updates record `reparsed` and
   `evaluated` from the matching `WorkspaceUpdate`, including attempts
   on unreadable files, plus `rebuilt` (0 or 1) for inventory changes.
-  Empty maps and lists are omitted.
+  During a native update, `recompute/escapes` counts the modules whose
+  resolved references were inspected after linking. Empty maps and lists
+  are omitted.
 
 ### Measuring workspace performance
 

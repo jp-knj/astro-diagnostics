@@ -1,6 +1,6 @@
 //! Rule execution context, diagnostic assembly and suppression.
 
-use std::{num::NonZeroU32, path::Path};
+use std::{num::NonZeroU32, path::Path, sync::Arc};
 
 use glob::Pattern;
 
@@ -20,7 +20,9 @@ use super::{
     files::{matches_filters, AnalysisFiles, AnalyzedFile},
     modules::ComponentIndex,
     paths::{is_content_markdown_file, posix_path},
-    registry::{known_rule, selected_rules, Rule, BROKEN_BUILT_LINK},
+    registry::{known_rule, selected_rules, Dependency, Rule, BROKEN_BUILT_LINK},
+    routes::{config_permits_route_enumeration, RouteIndex},
+    DiagnosticCache,
 };
 
 #[derive(Default)]
@@ -34,17 +36,21 @@ pub(crate) struct AnalysisContext<'a> {
     pub(super) caches: Option<Box<Caches>>,
     pub(super) workspace: &'a Workspace,
     pub(super) facts: &'a FactsStore,
-    pub(super) rules: Vec<&'static Rule>,
-    include_patterns: Vec<Pattern>,
-    exclude_patterns: Vec<Pattern>,
-    pub(super) files: AnalysisFiles<'a>,
-    pub(super) options: &'a CheckOptions,
-    thresholds: Thresholds,
-    /// Compiled `[[overrides]]`: path-scoped rule suppression.
-    overrides: Vec<CompiledOverride>,
+    pub(super) plan: Arc<CheckPlan>,
+    pub(super) routes_enabled: Vec<bool>,
     /// Fresh `dist/` output discovered for each app. Rendered-link validation
     /// is automatic and stays silent when no build output exists.
     built_sites: Vec<BuiltSiteCheck>,
+}
+
+/// Inventory-derived inputs. No source text, checkout roots or borrowed views.
+pub(super) struct CheckPlan {
+    pub(super) options: CheckOptions,
+    pub(super) rules: Vec<&'static Rule>,
+    pub(super) files: AnalysisFiles,
+    include_patterns: Vec<Pattern>,
+    exclude_patterns: Vec<Pattern>,
+    overrides: Vec<CompiledOverride>,
 }
 
 struct CompiledOverride {
@@ -76,18 +82,58 @@ impl AnalyzedFile<'_> {
     }
 }
 
+impl CheckPlan {
+    fn new(
+        workspace: &Workspace,
+        facts: &FactsStore,
+        options: &CheckOptions,
+    ) -> Result<Self, Error> {
+        let include_patterns = compile_patterns(&options.include)?;
+        let exclude_patterns = compile_patterns(&options.exclude)?;
+        let overrides = compile_overrides(&options.overrides)?;
+        let rules = selected_rules(&options.rules)?;
+        let files = AnalysisFiles::new(
+            workspace,
+            facts,
+            &include_patterns,
+            &exclude_patterns,
+            rules.iter().any(|r| r.dependency == Dependency::Routes),
+        );
+        Ok(Self {
+            options: options.clone(),
+            rules,
+            files,
+            include_patterns,
+            exclude_patterns,
+            overrides,
+        })
+    }
+}
+
 pub(crate) fn build_context<'a>(
     workspace: &'a Workspace,
     facts: &'a FactsStore,
-    options: &'a CheckOptions,
+    options: &CheckOptions,
+    cache: Option<&DiagnosticCache>,
     r: &mut Recorder<'_>,
 ) -> Result<AnalysisContext<'a>, Error> {
-    let include_patterns = compile_patterns(&options.include)?;
-    let exclude_patterns = compile_patterns(&options.exclude)?;
-    let files = AnalysisFiles::new(workspace, facts, &include_patterns, &exclude_patterns);
-    let overrides = compile_overrides(&options.overrides)?;
-    let rules = selected_rules(&options.rules)?;
-    let built_sites = if rules.iter().any(|rule| rule.id == BROKEN_BUILT_LINK) {
+    let previous = cache
+        .and_then(|c| c.plan.as_ref())
+        .filter(|plan| &plan.options == options);
+    r.count("plan_reused", usize::from(previous.is_some()));
+    let plan = match previous {
+        Some(plan) => Arc::clone(plan),
+        None => Arc::new(CheckPlan::new(workspace, facts, options)?),
+    };
+    r.count("selected_pages", plan.files.pages.len());
+    let routes_enabled = plan
+        .files
+        .routes
+        .iter()
+        .zip(&workspace.apps)
+        .map(|(index, app)| index.is_some() && config_permits_route_enumeration(&app.root))
+        .collect();
+    let built_sites = if plan.rules.iter().any(|rule| rule.id == BROKEN_BUILT_LINK) {
         r.phase("built_sites", |_| {
             workspace
                 .apps
@@ -106,13 +152,8 @@ pub(crate) fn build_context<'a>(
         caches: r.0.is_some().then(Box::default),
         workspace,
         facts,
-        options,
-        rules,
-        include_patterns,
-        exclude_patterns,
-        files,
-        thresholds: options.thresholds,
-        overrides,
+        plan,
+        routes_enabled,
         built_sites,
     })
 }
@@ -149,13 +190,17 @@ impl AnalysisContext<'_> {
 
     pub(crate) fn workspace_summary(&self) -> WorkspaceSummary {
         let apps = self
+            .plan
             .files
             .app_counts
             .iter()
-            .map(|&(app, file_count)| AppSummary {
-                root: app.root.clone(),
-                name: app_name(self.workspace, app),
-                file_count,
+            .map(|&(index, file_count)| {
+                let app = &self.workspace.apps[index];
+                AppSummary {
+                    root: app.root.clone(),
+                    name: app_name(self.workspace, app),
+                    file_count,
+                }
             })
             .collect::<Vec<_>>();
 
@@ -170,7 +215,7 @@ impl AnalysisContext<'_> {
 /// Rules iterate their assigned pages, but resolve targets against the full workspace.
 pub(crate) struct RuleContext<'a> {
     pub(super) inner: &'a AnalysisContext<'a>,
-    pub(super) pages: &'a [AnalyzedFile<'a>],
+    pub(super) pages: &'a [FileId],
 }
 
 impl<'a> std::ops::Deref for RuleContext<'a> {
@@ -183,7 +228,7 @@ impl<'a> std::ops::Deref for RuleContext<'a> {
 
 impl<'a> RuleContext<'a> {
     pub(crate) fn analyzed_files(&self) -> impl Iterator<Item = AnalyzedFile<'a>> + '_ {
-        self.pages.iter().copied()
+        self.pages.iter().map(|&id| self.inner.page(id))
     }
 
     pub(crate) fn markdown_files(&self) -> impl Iterator<Item = AnalyzedFile<'a>> + '_ {
@@ -202,6 +247,27 @@ impl<'a> RuleContext<'a> {
 }
 
 impl AnalysisContext<'_> {
+    pub(super) fn route_index(&self, id: FileId) -> Option<&RouteIndex> {
+        let app = self.facts.records[id.0].position.0;
+        if self.routes_enabled[app] {
+            self.plan.files.routes[app].as_ref()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn page(&self, id: FileId) -> AnalyzedFile<'_> {
+        let (a, i) = self.facts.records[id.0].position;
+        let app = &self.workspace.apps[a];
+        AnalyzedFile {
+            app_root: &app.relative_root,
+            file: &app.files[i],
+            id,
+            facts: self.facts.view(id),
+            source: self.facts.source(id).expect("every page has a source"),
+        }
+    }
+
     pub(crate) fn file_exists(&self, relative_path: &Path) -> bool {
         self.facts.id(relative_path).is_some()
     }
@@ -213,7 +279,7 @@ impl AnalysisContext<'_> {
     }
 
     pub(crate) fn thresholds(&self) -> &Thresholds {
-        &self.thresholds
+        &self.plan.options.thresholds
     }
 
     pub(crate) fn built_sites(&self) -> &[BuiltSiteCheck] {
@@ -221,7 +287,11 @@ impl AnalysisContext<'_> {
     }
 
     pub(crate) fn path_is_included(&self, path: &Path) -> bool {
-        matches_filters(path, &self.include_patterns, &self.exclude_patterns)
+        matches_filters(
+            path,
+            &self.plan.include_patterns,
+            &self.plan.exclude_patterns,
+        )
     }
 
     /// Whether a diagnostic is silenced by an `[[overrides]]` entry or an
@@ -230,20 +300,20 @@ impl AnalysisContext<'_> {
         let Some(path) = &diagnostic.path else {
             return false;
         };
-        let path_text = posix_path(path);
-
-        let by_override = self.overrides.iter().any(|entry| {
-            entry
-                .disabled_rules
-                .iter()
-                .any(|rule| rule == &diagnostic.rule)
-                && entry
-                    .paths
+        if !self.plan.overrides.is_empty() {
+            let path_text = posix_path(path);
+            if self.plan.overrides.iter().any(|entry| {
+                entry
+                    .disabled_rules
                     .iter()
-                    .any(|pattern| pattern.matches(&path_text))
-        });
-        if by_override {
-            return true;
+                    .any(|rule| rule == &diagnostic.rule)
+                    && entry
+                        .paths
+                        .iter()
+                        .any(|pattern| pattern.matches(&path_text))
+            }) {
+                return true;
+            }
         }
 
         self.facts

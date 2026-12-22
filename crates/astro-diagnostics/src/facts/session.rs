@@ -14,7 +14,7 @@ use crate::{
     pipeline::check_facts,
     profile::{self, FileClock, FileTiming, Profiled, Recorder},
     repo::{load_workspace, Workspace, WorkspaceFileKind},
-    CheckOptions, CheckReport, Error,
+    CheckOptions, CheckReport, Error, SharedDiagnostic,
 };
 use rayon::prelude::*;
 use std::{
@@ -88,16 +88,51 @@ impl WorkspaceSession {
         profile::record("session_check", |r| self.check_with(options, r))
     }
 
+    /// Return a snapshot that shares unchanged diagnostics with the session.
+    /// Holding the report does not prevent subsequent updates.
+    pub fn check_shared(
+        &self,
+        options: &CheckOptions,
+    ) -> Result<CheckReport<SharedDiagnostic>, Error> {
+        self.report_with(options, &mut Recorder::default(), SharedDiagnostic::clone)
+    }
+
+    /// Measure a check that shares its diagnostic data.
+    pub fn check_shared_profiled(
+        &self,
+        options: &CheckOptions,
+    ) -> Result<Profiled<CheckReport<SharedDiagnostic>>, Error> {
+        profile::record("session_check", |r| {
+            self.report_with(options, r, SharedDiagnostic::clone)
+        })
+    }
+
     pub(crate) fn check_with(
         &self,
         options: &CheckOptions,
         r: &mut Recorder<'_>,
     ) -> Result<CheckReport, Error> {
+        self.report_with(options, r, |d| (**d).clone())
+    }
+
+    fn report_with<T>(
+        &self,
+        options: &CheckOptions,
+        r: &mut Recorder<'_>,
+        project: fn(&SharedDiagnostic) -> T,
+    ) -> Result<CheckReport<T>, Error> {
         // Do not hold a lock while Rayon is executing rules. Concurrent
         // checks may start cold, and only publish complete results. Updates
         // require exclusive access to the session.
         let mut cache = std::mem::take(&mut *self.diagnostics.lock().unwrap());
-        let report = check_facts(&self.workspace, &self.store, options, Some(&mut cache), r);
+        let report = check_facts(
+            &self.workspace,
+            &self.store,
+            options,
+            &mut cache,
+            r,
+            project,
+        );
         *self.diagnostics.lock().unwrap() = cache;
         report
     }
@@ -454,7 +489,7 @@ impl WorkspaceSession {
         r: &mut Recorder<'_>,
     ) -> BTreeSet<usize> {
         let ws = &mut self.store.analysis;
-        let previous = (!all).then(|| evaluate::escapes(ws));
+        let mut escapes = evaluate::EscapeChanges::default();
         let mut dirty = BTreeSet::new();
         let mut relink = BTreeSet::new();
         let mut reevaluate = BTreeSet::new();
@@ -466,6 +501,7 @@ impl WorkspaceSession {
                 self.importers = None;
             }
             if !all {
+                escapes.remove(ws, id);
                 if old.component.interactions != file.component.interactions {
                     self.store.components.take();
                 }
@@ -490,6 +526,10 @@ impl WorkspaceSession {
                 .importers
                 .get_or_insert_with(|| dependents(&self.workspace, ws, &self.store.records));
             expand(&mut relink, importers);
+            // Edited modules already contributed their old edges above.
+            for &id in relink.difference(&dirty) {
+                escapes.remove(ws, id);
+            }
             for &id in &relink {
                 mdx.extend_from_slice(&importers[id].mdx);
             }
@@ -505,10 +545,14 @@ impl WorkspaceSession {
         // A consumer can invalidate an imported object's shape by passing it
         // to arbitrary code. Adding or removing that use affects its producer
         // and every other consumer, even when their imports did not change.
-        let current = evaluate::escapes(ws);
-        if let Some(previous) = previous {
-            reevaluate.extend(previous.symmetric_difference(&current).map(|&(id, _)| id));
-        }
+        r.phase("escapes", |r| {
+            r.count("modules", dirty.len());
+            if all {
+                evaluate::rebuild_escapes(ws);
+            } else {
+                escapes.apply(ws, &dirty, &mut reevaluate);
+            }
+        });
         if !reevaluate.is_empty() {
             let importers = self
                 .importers
@@ -523,7 +567,7 @@ impl WorkspaceSession {
         for &id in &dirty {
             mask[id] = true;
         }
-        r.phase("evaluate", |_| evaluate::selected(ws, &mask, current));
+        r.phase("evaluate", |_| evaluate::selected(ws, &mask));
         dirty
     }
 }

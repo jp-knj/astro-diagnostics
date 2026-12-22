@@ -11,6 +11,7 @@ pub(super) enum Dependency {
     Directory,
     Fragment,
     Components,
+    Routes,
     External,
 }
 
@@ -103,7 +104,7 @@ static RULES: &[Rule] = &[
         description: "Absolute link does not match any statically known page route. Only \
             checked when the app's routes are fully enumerable (no content \
             collections, redirects, integrations, i18n, or base path).",
-        dependency: Dependency::External,
+        dependency: Dependency::Routes,
         check: rules::links::broken_absolute_link,
     },
     Rule {

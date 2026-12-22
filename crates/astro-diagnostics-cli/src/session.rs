@@ -22,9 +22,9 @@ enum Request {
 }
 
 #[derive(Serialize)]
-struct Reply {
+struct Reply<'a> {
     exit_code: u8,
-    report: CheckReport,
+    report: CheckReport<&'a serde_json::value::RawValue>,
     /// The first request opens a complete workspace.
     update: Option<Counts>,
 }
@@ -98,16 +98,27 @@ fn respond(
     };
     let report = timer.analyze(
         workspace,
-        |ws| ws.check(&options),
-        |ws| ws.check_profiled(&options),
+        |ws| ws.check_shared(&options),
+        |ws| ws.check_shared_profiled(&options),
     )?;
-    let reply = Reply {
-        exit_code: check_code(&report, options.fail_on),
-        report,
-        update,
-    };
     let bytes = timer
-        .phase("report", || serde_json::to_vec(&reply))
+        .phase("report", || {
+            let exit_code = check_code(&report, options.fail_on);
+            let diagnostics = report
+                .diagnostics
+                .iter()
+                .map(astro_diagnostics::SharedDiagnostic::compact_json)
+                .collect::<Result<Vec<_>, _>>()?;
+            serde_json::to_vec(&Reply {
+                exit_code,
+                report: CheckReport {
+                    schema_version: report.schema_version,
+                    workspace: report.workspace,
+                    diagnostics,
+                },
+                update,
+            })
+        })
         .map_err(|error| Error::Analysis(error.to_string()))?;
     timer.finish(&command.options, "cli_session")?;
     Ok(bytes)

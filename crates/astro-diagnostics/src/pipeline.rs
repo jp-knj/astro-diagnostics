@@ -35,24 +35,36 @@ pub(crate) fn check_once(
     options: &CheckOptions,
     r: &mut Recorder<'_>,
 ) -> Result<CheckReport, Error> {
-    let report = check_facts(workspace, &facts, options, None, r);
+    let report = r.phase("analysis", |r| {
+        let context = r.phase("context", |r| {
+            analysis::build_context(workspace, &facts, options, None, r)
+        })?;
+        let diagnostics = analysis::run(&context, r);
+        r.count("diagnostics", diagnostics.len());
+        Ok(CheckReport::new(context.workspace_summary(), diagnostics))
+    });
     r.phase("cleanup", |_| facts.release());
     report
 }
 
-pub(crate) fn check_facts(
+pub(crate) fn check_facts<T>(
     workspace: &repo::Workspace,
     facts: &astro::FactsStore,
     options: &CheckOptions,
-    cache: Option<&mut analysis::DiagnosticCache>,
+    cache: &mut analysis::DiagnosticCache,
     r: &mut Recorder<'_>,
-) -> Result<CheckReport, Error> {
+    project: fn(&crate::SharedDiagnostic) -> T,
+) -> Result<CheckReport<T>, Error> {
     r.phase("analysis", |r| {
         let context = r.phase("context", |r| {
-            analysis::build_context(workspace, facts, options, r)
+            analysis::build_context(workspace, facts, options, Some(cache), r)
         })?;
-        let diagnostics = analysis::run(&context, cache, r);
+        let diagnostics = analysis::run_session(&context, cache, r, project);
         r.count("diagnostics", diagnostics.len());
-        Ok(CheckReport::new(context.workspace_summary(), diagnostics))
+        Ok(CheckReport {
+            schema_version: crate::SchemaVersion::CURRENT,
+            workspace: context.workspace_summary(),
+            diagnostics,
+        })
     })
 }
