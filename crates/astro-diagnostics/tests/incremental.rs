@@ -706,3 +706,186 @@ fn app_verify_diff(base: &App, head: &App, session: &WorkspaceSession) {
     .unwrap();
     assert_eq!(render_diff_json(&actual), render_diff_json(&expected));
 }
+
+fn phase<'a>(
+    parent: &'a astro_diagnostics::profile::Phase,
+    name: &str,
+) -> &'a astro_diagnostics::profile::Phase {
+    parent
+        .children
+        .iter()
+        .find(|p| p.name == name)
+        .unwrap_or_else(|| panic!("missing {name} in {}", parent.name))
+}
+
+fn validate_timings(p: &astro_diagnostics::profile::Phase) {
+    assert!(p.children.iter().map(|c| c.wall_ns).sum::<u64>() <= p.wall_ns);
+    for child in &p.children {
+        validate_timings(child);
+    }
+    if p.name == "sources" {
+        assert_eq!(p.work_ns, Some(p.files.iter().map(|f| f.wall_ns).sum()));
+        assert_eq!(p.files.len(), p.counts["read"]);
+        assert_eq!(
+            p.files.len(),
+            p.counts["parsed"] + p.counts["reused"] + p.counts["unreadable"]
+        );
+        for f in &p.files {
+            assert!(!Path::new(&f.path).is_absolute());
+            assert_eq!(
+                f.wall_ns,
+                f.read_ns
+                    + f.compare_ns
+                    + f.validate_ns
+                    + f.parse_ns
+                    + f.semantic_ns
+                    + f.mask_ns
+                    + f.template_ns
+                    + f.extract_ns
+            );
+            assert!(f.wall_ns <= p.wall_ns);
+            if f.status == "reused" {
+                assert_eq!(f.wall_ns, f.read_ns + f.compare_ns);
+            }
+        }
+    } else if p.name == "rules" {
+        assert_eq!(p.work_ns, Some(p.rules.iter().map(|r| r.wall_ns).sum()));
+        assert!(p.rules.iter().all(|r| r.wall_ns <= p.wall_ns));
+    }
+}
+
+#[test]
+fn profiles_preserve_rule_order_suppression_and_excluded_targets() {
+    let app = App::new();
+    app.write("src/hidden.md", "# Heading");
+    app.write(
+        "src/view.mdx",
+        "<!-- astro-diagnostics-ignore-file broken-link-fragment -->\n\n[bad](./hidden.md#missing)",
+    );
+    fs::write(app.0.join("src/invalid.md"), [0xff]).unwrap();
+    let request = CheckRequest {
+        root: app.0.clone(),
+        options: CheckOptions {
+            include: vec!["src/view.mdx".into()],
+            rules: RuleFilter::Only(vec![
+                "broken-link-fragment".into(),
+                "unused-local-import".into(),
+                "broken-link-fragment".into(),
+            ]),
+            ..CheckOptions::default()
+        },
+    };
+    for threads in [1, 4] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        let measured = pool.install(|| astro_diagnostics::profile::check(&request).unwrap());
+        assert_eq!(
+            render_json(&measured.value),
+            render_json(&check(&request).unwrap())
+        );
+        assert_eq!(measured.profile.threads, threads);
+        let root = &measured.profile.root;
+        validate_timings(root);
+        let sources = phase(phase(root, "facts"), "sources");
+        assert_eq!(sources.counts["unreadable"], 1);
+        let analysis = phase(root, "analysis");
+        let rules = phase(analysis, "rules");
+        assert_eq!(
+            rules
+                .rules
+                .iter()
+                .map(|r| (r.id, r.findings))
+                .collect::<Vec<_>>(),
+            [
+                ("broken-link-fragment", 1),
+                ("unused-local-import", 0),
+                ("broken-link-fragment", 1)
+            ]
+        );
+        assert_eq!(rules.caches["anchors"].builds, 1);
+        assert_eq!(rules.caches["anchors"].reuses, 1);
+        assert_eq!(phase(analysis, "suppress").counts["suppressed"], 2);
+        assert_eq!(analysis.counts["diagnostics"], 0);
+    }
+}
+
+#[test]
+fn concurrent_profiles_attribute_shared_builds_once_without_mixing_rules() {
+    let app = App::new();
+    app.write(
+        "src/view.mdx",
+        "import Card from './Card.astro';\n\n<Card />\n\n# Hello\n\n[ok](#hello)",
+    );
+    let opened = WorkspaceSession::open_profiled(&app.0).unwrap();
+    validate_timings(&opened.profile.root);
+    let session = opened.value;
+    let options = CheckOptions::default();
+    let filtered = CheckOptions {
+        rules: RuleFilter::Only(vec!["broken-link-fragment".into()]),
+        ..CheckOptions::default()
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| session.check_profiled(&options).unwrap());
+        let b = scope.spawn(|| session.check_profiled(&filtered).unwrap());
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    validate_timings(&first.profile.root);
+    validate_timings(&second.profile.root);
+    let a = phase(phase(&first.profile.root, "analysis"), "rules");
+    let b = phase(phase(&second.profile.root, "analysis"), "rules");
+    assert_eq!(b.rules.len(), 1);
+    assert!(a.rules.len() > 1);
+    assert_eq!(a.caches["anchors"].builds + b.caches["anchors"].builds, 1);
+    assert_eq!(a.caches["anchors"].reuses + b.caches["anchors"].reuses, 1);
+    assert_eq!(a.caches["components"].builds, 1);
+    assert_eq!(b.caches["components"].builds, 0);
+    assert_eq!(a.caches["unused_imports"].builds, 1);
+    let again = session.check_profiled(&options).unwrap();
+    let warm = phase(phase(&again.profile.root, "analysis"), "rules");
+    assert!(warm.caches.values().all(|c| c.builds == 0 && c.reuses > 0));
+    assert_eq!(render_json(&first.value), render_json(&again.value));
+    assert_eq!(render_json(&first.value), render_json(&app.check()));
+}
+
+#[test]
+fn profiled_edits_measure_reuse_reevaluation_and_rediscovery() {
+    let app = App::new();
+    let mut session = WorkspaceSession::open(&app.0).unwrap();
+    let same = session.refresh_profiled().unwrap();
+    validate_timings(&same.profile.root);
+    assert_eq!(phase(&same.profile.root, "sources").counts["reused"], 5);
+    assert_eq!(same.value, WorkspaceUpdate::default());
+    app.write("src/data.ts", "export const attrs = { width: 42 };");
+    let updated = session
+        .update_profiled(["src/data.ts", "src/data.ts"])
+        .unwrap();
+    validate_timings(&updated.profile.root);
+    assert_eq!(updated.profile.root.counts["reparsed"], 1);
+    assert_eq!(
+        updated.profile.root.counts["evaluated"],
+        updated.value.evaluated.len()
+    );
+    assert!(updated
+        .value
+        .evaluated
+        .contains(&PathBuf::from("src/page.astro")));
+    app.verify(&session);
+
+    app.write("src/added.mdx", "# New");
+    let added = session.update_profiled(["src/added.mdx"]).unwrap();
+    assert_eq!(added.profile.root.counts["rebuilt"], 1);
+    assert_eq!(phase(&added.profile.root, "sources").counts["reused"], 5);
+    assert!(added.value.rebuilt);
+    fs::write(app.0.join("src/added.mdx"), [0xff]).unwrap();
+    let invalid = session.update_profiled(["src/added.mdx"]).unwrap();
+    assert_eq!(
+        phase(&invalid.profile.root, "sources").counts["unreadable"],
+        1
+    );
+    app.write("src/added.mdx", "");
+    let fixed = session.update_profiled(["src/added.mdx"]).unwrap();
+    assert_eq!(phase(&fixed.profile.root, "sources").counts["parsed"], 1);
+    app.verify(&session);
+}

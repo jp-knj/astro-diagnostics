@@ -9,6 +9,7 @@ use crate::{
     built_site::BuiltSiteCheck,
     config::Thresholds,
     fingerprint,
+    profile::{cached, CacheCounter, Recorder},
     repo::{App, Workspace, WorkspaceFileKind},
     span::Span,
     AppSummary, CheckOptions, Diagnostic, Error, RuleId, Severity, WorkspaceSummary,
@@ -21,7 +22,15 @@ use super::{
     registry::{known_rule, selected_rules, Rule, BROKEN_BUILT_LINK},
 };
 
+#[derive(Default)]
+pub(super) struct Caches {
+    pub components: CacheCounter,
+    pub anchors: CacheCounter,
+    pub imports: CacheCounter,
+}
+
 pub(crate) struct AnalysisContext<'a> {
+    pub(super) caches: Option<Box<Caches>>,
     pub(super) workspace: &'a Workspace,
     pub(super) facts: &'a FactsStore,
     pub(super) rules: Vec<&'static Rule>,
@@ -69,6 +78,7 @@ pub(crate) fn build_context<'a>(
     workspace: &'a Workspace,
     facts: &'a FactsStore,
     options: &CheckOptions,
+    r: &mut Recorder<'_>,
 ) -> Result<AnalysisContext<'a>, Error> {
     let include_patterns = compile_patterns(&options.include)?;
     let exclude_patterns = compile_patterns(&options.exclude)?;
@@ -76,19 +86,22 @@ pub(crate) fn build_context<'a>(
     let overrides = compile_overrides(&options.overrides)?;
     let rules = selected_rules(&options.rules)?;
     let built_sites = if rules.iter().any(|rule| rule.id == BROKEN_BUILT_LINK) {
-        workspace
-            .apps
-            .iter()
-            .map(|app| BuiltSiteCheck::discover(workspace, app))
-            .collect::<Result<Vec<_>, Error>>()?
-            .into_iter()
-            .flatten()
-            .collect()
+        r.phase("built_sites", |_| {
+            workspace
+                .apps
+                .iter()
+                .map(|app| BuiltSiteCheck::discover(workspace, app))
+                .collect::<Result<Vec<_>, Error>>()
+        })?
+        .into_iter()
+        .flatten()
+        .collect()
     } else {
         Vec::new()
     };
 
     Ok(AnalysisContext {
+        caches: r.0.is_some().then(Box::default),
         workspace,
         facts,
         rules,
@@ -118,14 +131,18 @@ fn compile_overrides(overrides: &[crate::Override]) -> Result<Vec<CompiledOverri
 
 impl<'a> AnalysisContext<'a> {
     pub(super) fn components(&self) -> &ComponentIndex {
-        self.facts.components.get_or_init(|| {
-            let files = self.workspace.apps.iter().flat_map(|app| {
-                app.files
-                    .iter()
-                    .map(|file| (app.relative_root.as_path(), file))
-            });
-            ComponentIndex::collect(self.facts, files)
-        })
+        cached(
+            &self.facts.components,
+            self.caches.as_ref().map(|c| &c.components),
+            || {
+                let files = self.workspace.apps.iter().flat_map(|app| {
+                    app.files
+                        .iter()
+                        .map(|file| (app.relative_root.as_path(), file))
+                });
+                ComponentIndex::collect(self.facts, files)
+            },
+        )
     }
 
     pub(crate) fn workspace_summary(&self) -> WorkspaceSummary {

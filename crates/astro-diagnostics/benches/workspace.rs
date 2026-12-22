@@ -1,8 +1,11 @@
 //! Run with `RAYON_NUM_THREADS=4 cargo bench --locked -p astro-diagnostics --bench workspace`.
 //! Set `ASTRO_BENCH_ROOT` to measure an existing checkout instead.
+//! Set `ASTRO_BENCH_PROFILE_DIR` to save profiles outside the timed samples.
 use astro_diagnostics::{
-    analyze_workspace, check, facts::Location, render_json, CheckOptions, CheckRequest, Span,
-    WorkspaceSession,
+    analyze_workspace, check,
+    facts::Location,
+    profile::{self, Profiled},
+    render_json, CheckOptions, CheckRequest, Span, WorkspaceSession,
 };
 use std::{
     fmt::Write,
@@ -90,6 +93,7 @@ fn main() {
             .collect();
         assert!(!targets.is_empty(), "No Astro components found");
         measure(&root, &targets, None);
+        save_profiles(&root, false);
         return;
     }
 
@@ -100,7 +104,67 @@ fn main() {
     // Each component also has one re-export.
     measure(&root, &targets, Some((PAGES * 2, PAGES * 6 + COMPONENTS)));
     measure_edits(&root);
+    save_profiles(&root, true);
     fs::remove_dir_all(root).unwrap();
+}
+
+const EDITS: [(&str, &str, &str, &str, usize); 2] = [
+    (
+        "page",
+        "src/pages/page0.astro",
+        "id=\"next\"",
+        "id=\"last\"",
+        1,
+    ),
+    ("shared", "src/settings.ts", "width: 40,", "", PAGES + 1),
+];
+
+fn save_profiles(root: &Path, generated: bool) {
+    let Some(dir) = std::env::var_os("ASTRO_BENCH_PROFILE_DIR") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    fs::create_dir_all(&dir).unwrap();
+    let request = CheckRequest {
+        root: root.into(),
+        options: CheckOptions::default(),
+    };
+    let expected = save(&dir, "check", profile::check(&request).unwrap());
+    let mut session = save(&dir, "open", WorkspaceSession::open_profiled(root).unwrap());
+    for name in ["first_check", "repeat_check"] {
+        let report = save(
+            &dir,
+            name,
+            session.check_profiled(&request.options).unwrap(),
+        );
+        assert_eq!(render_json(&report), render_json(&expected));
+    }
+    save(&dir, "refresh", session.refresh_profiled().unwrap());
+    if !generated {
+        return;
+    }
+
+    for (name, file, find, replacement, affected) in EDITS {
+        let path = root.join(file);
+        let original = fs::read_to_string(&path).unwrap();
+        fs::write(&path, original.replace(find, replacement)).unwrap();
+        let change = save(&dir, name, session.update_profiled([file]).unwrap());
+        assert_eq!(change.evaluated.len(), affected);
+        let report = save(
+            &dir,
+            &format!("{name}_check"),
+            session.check_profiled(&request.options).unwrap(),
+        );
+        assert_eq!(render_json(&report), render_json(&check(&request).unwrap()));
+        fs::write(&path, original).unwrap();
+        session.update([file]).unwrap();
+    }
+}
+
+fn save<T>(dir: &Path, name: &str, result: Profiled<T>) -> T {
+    let output = dir.join(format!("{name}.json"));
+    fs::write(output, serde_json::to_vec(&result.profile).unwrap()).unwrap();
+    result.value
 }
 
 // Only edit the generated fixture. ASTRO_BENCH_ROOT is always read-only.
@@ -110,10 +174,7 @@ fn measure_edits(root: &Path) {
         options: CheckOptions::default(),
     };
     let mut session = WorkspaceSession::open(root).unwrap();
-    for (file, find, replacement, affected) in [
-        ("src/pages/page0.astro", "id=\"next\"", "id=\"last\"", 1),
-        ("src/settings.ts", "width: 40,", "", PAGES + 1),
-    ] {
+    for (_, file, find, replacement, affected) in EDITS {
         let path = root.join(file);
         let original = fs::read_to_string(&path).unwrap();
         let edited = original.replace(find, replacement);

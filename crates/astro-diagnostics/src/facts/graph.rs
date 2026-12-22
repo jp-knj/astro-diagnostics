@@ -133,10 +133,20 @@ impl WorkspaceAnalysis {
     pub(crate) fn mdx_import(&self, path: &Path, source: &str) -> Option<&Target> {
         self.mdx_imports.get(path)?.get(source)
     }
-    pub(crate) fn link(&mut self, workspace: &Workspace, mdx: Vec<(PathBuf, String)>) {
-        self.import_aliases = collect_import_aliases(workspace);
-        self.relink(workspace, mdx, 0..self.files.len());
-        evaluate::workspace(self);
+    pub(crate) fn link(
+        &mut self,
+        workspace: &Workspace,
+        mdx: Vec<(PathBuf, String)>,
+        r: &mut crate::profile::Recorder<'_>,
+    ) {
+        r.phase("resolve", |_| {
+            self.import_aliases = collect_import_aliases(workspace);
+            self.relink(workspace, mdx, 0..self.files.len());
+        });
+        r.phase("evaluate", |r| {
+            r.count("evaluated", self.files.len());
+            evaluate::workspace(self);
+        });
     }
 
     pub(super) fn relink(

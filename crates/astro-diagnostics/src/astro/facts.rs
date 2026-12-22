@@ -6,6 +6,7 @@ use std::{
     sync::OnceLock,
 };
 
+use crate::profile::{FileClock, Recorder};
 use crate::repo::{App, Workspace, WorkspaceFile, WorkspaceFileKind};
 
 use super::{
@@ -50,15 +51,15 @@ pub(crate) struct Facts {
 }
 
 pub(crate) fn collect_source_facts(workspace: &Workspace) -> crate::WorkspaceAnalysis {
-    collect(workspace, Mode::Sources).analysis
+    collect(workspace, Mode::Sources, &mut Recorder::default()).analysis
 }
 
-pub(crate) fn collect_facts(workspace: &Workspace) -> FactsStore {
-    collect(workspace, Mode::Check)
+pub(crate) fn collect_facts(workspace: &Workspace, r: &mut Recorder<'_>) -> FactsStore {
+    r.phase("facts", |r| collect(workspace, Mode::Check, r))
 }
 
-pub(crate) fn collect_session(workspace: &Workspace) -> FactsStore {
-    collect(workspace, Mode::Session)
+pub(crate) fn collect_session(workspace: &Workspace, r: &mut Recorder<'_>) -> FactsStore {
+    r.phase("facts", |r| collect(workspace, Mode::Session, r))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,32 +69,45 @@ enum Mode {
     Session,
 }
 
+pub(crate) type Extracted = (Option<crate::FileFacts>, Option<Facts>, Box<str>);
+
 pub(crate) fn extract_file(
     app: &App,
     file: &WorkspaceFile,
     input: std::io::Result<Vec<u8>>,
-) -> (Option<crate::FileFacts>, Option<Facts>, Box<str>) {
+    timer: &mut FileClock<'_>,
+) -> Extracted {
     let path = &file.relative_path;
     let native = matches!(
         file.kind,
         WorkspaceFileKind::Astro | WorkspaceFileKind::Component
     );
-    let source = input
-        .map_err(|error| error.to_string())
-        .and_then(|bytes| String::from_utf8(bytes).map_err(|error| error.to_string()));
+    let source = timer.time(
+        |t| &mut t.validate_ns,
+        || {
+            input
+                .map_err(|error| error.to_string())
+                .and_then(|bytes| String::from_utf8(bytes).map_err(|error| error.to_string()))
+        },
+    );
     match source {
         Ok(source) => {
             let snapshot = native.then(|| {
-                crate::facts::extract::file(path, &source).expect("indexed source extension")
+                crate::facts::extract::file(path, &source, timer).expect("indexed source extension")
             });
             let page = match file.kind {
-                WorkspaceFileKind::Markdown => Some(super::parse_markdown_file(app, file, &source)),
-                WorkspaceFileKind::Mdx => Some(super::parse_mdx_file(app, file, &source)),
+                WorkspaceFileKind::Markdown => {
+                    Some(super::parse_markdown_file(app, file, &source, timer))
+                }
+                WorkspaceFileKind::Mdx => Some(super::parse_mdx_file(app, file, &source, timer)),
                 _ => None,
             };
             (snapshot, page, source.into_boxed_str())
         }
         Err(message) => {
+            if let Some(t) = &mut timer.0 {
+                t.status = "unreadable";
+            }
             let snapshot = native.then(|| {
                 let mut f = crate::facts::extract::empty(path, "");
                 f.lines.clear();
@@ -110,7 +124,7 @@ pub(crate) fn extract_file(
     }
 }
 
-fn collect(workspace: &Workspace, mode: Mode) -> FactsStore {
+fn collect(workspace: &Workspace, mode: Mode, r: &mut Recorder<'_>) -> FactsStore {
     use rayon::prelude::*;
     let include_pages = mode != Mode::Sources;
 
@@ -124,11 +138,10 @@ fn collect(workspace: &Workspace, mode: Mode) -> FactsStore {
             WorkspaceFileKind::Astro | WorkspaceFileKind::Component => true,
         })
         .collect::<Vec<_>>();
-    let extracted = files
-        .par_iter()
-        .map(|&(app, file)| {
-            let (snapshot, page, source) =
-                extract_file(app, file, std::fs::read(&file.absolute_path));
+    let extract = |&(app, file): &(&App, &WorkspaceFile),
+                   timing: Option<&mut crate::profile::FileTiming>| {
+        FileClock::read(file, timing, |input, timer| {
+            let (snapshot, page, source) = extract_file(app, file, input, timer);
             match mode {
                 Mode::Sources => (snapshot, None, Box::default()),
                 Mode::Check if file.kind == WorkspaceFileKind::Component => {
@@ -137,55 +150,70 @@ fn collect(workspace: &Workspace, mode: Mode) -> FactsStore {
                 _ => (snapshot, page, source),
             }
         })
-        .collect::<Vec<_>>();
-    let mut store = FactsStore::default();
-    if include_pages {
-        let pages = files
-            .iter()
-            .filter(|(_, f)| f.kind != WorkspaceFileKind::Component)
-            .count();
-        store.by_path.reserve(pages);
-        store.sources.reserve(pages);
-    }
-    let mut mdx = vec![];
-    let mut snapshots = Vec::new();
-    for ((_, file), (snapshot, page, source)) in files.iter().zip(extracted) {
-        let path = &file.relative_path;
-        if let Some(snapshot) = snapshot {
-            snapshots.push(snapshot);
+    };
+    let extracted: Vec<_> = r.files(files.len(), |timings| match timings {
+        Some(slots) => files
+            .par_iter()
+            .zip(slots)
+            .map(|(file, t)| extract(file, Some(t)))
+            .collect(),
+        None => files.par_iter().map(|file| extract(file, None)).collect(),
+    });
+    let (mut store, mdx) = r.phase("index", |r| {
+        let mut store = FactsStore::default();
+        if include_pages {
+            let pages = files
+                .iter()
+                .filter(|(_, f)| f.kind != WorkspaceFileKind::Component)
+                .count();
+            store.by_path.reserve(pages);
+            store.sources.reserve(pages);
         }
-        if let Some(page) = page {
-            mdx.extend(
-                page.imports
-                    .iter()
-                    .map(|i| (path.clone(), i.source.to_string())),
-            );
-            store.by_path.insert(path.clone(), page);
+        let mut mdx = vec![];
+        let mut snapshots = Vec::new();
+        for ((_, file), (snapshot, page, source)) in files.iter().zip(extracted) {
+            let path = &file.relative_path;
+            if let Some(snapshot) = snapshot {
+                snapshots.push(snapshot);
+            }
+            if let Some(page) = page {
+                mdx.extend(
+                    page.imports
+                        .iter()
+                        .map(|i| (path.clone(), i.source.to_string())),
+                );
+                store.by_path.insert(path.clone(), page);
+            }
+            if mode == Mode::Session || (include_pages && file.kind != WorkspaceFileKind::Component)
+            {
+                store.sources.insert(path.clone(), source);
+            }
         }
-        if mode == Mode::Session || (include_pages && file.kind != WorkspaceFileKind::Component) {
-            store.sources.insert(path.clone(), source);
-        }
-    }
-    store.analysis = crate::WorkspaceAnalysis::from_files(snapshots);
-    store.analysis.link(workspace, mdx);
+        r.count("modules", snapshots.len());
+        store.analysis = crate::WorkspaceAnalysis::from_files(snapshots);
+        (store, mdx)
+    });
+    store.analysis.link(workspace, mdx, r);
     if mode != Mode::Session {
         store.analysis.discard_recipes();
     }
     if !include_pages {
         return store;
     }
-    for (app, file) in files {
-        let path = &file.relative_path;
-        if file.kind == WorkspaceFileKind::Astro && !store.by_path.contains_key(path) {
-            let page = super::native::project(
-                app,
-                file,
-                &store.sources[path],
-                store.analysis.file(path).expect("indexed Astro file"),
-            );
-            store.by_path.insert(path.clone(), page);
+    r.phase("projection", |_| {
+        for (app, file) in files {
+            let path = &file.relative_path;
+            if file.kind == WorkspaceFileKind::Astro && !store.by_path.contains_key(path) {
+                let page = super::native::project(
+                    app,
+                    file,
+                    &store.sources[path],
+                    store.analysis.file(path).expect("indexed Astro file"),
+                );
+                store.by_path.insert(path.clone(), page);
+            }
         }
-    }
+    });
     store
 }
 
@@ -242,7 +270,7 @@ mod tests {
     #[test]
     fn collect_facts_extracts_expected_snapshot() {
         let workspace = load_workspace(&fixture_root("facts-app")).expect("workspace should load");
-        let facts = collect_facts(&workspace);
+        let facts = collect_facts(&workspace, &mut Recorder::default());
 
         assert_eq!(facts.by_path.len(), 4);
         assert_eq!(render_snapshot(&facts), expected_snapshot());

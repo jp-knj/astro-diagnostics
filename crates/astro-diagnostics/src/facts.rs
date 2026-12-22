@@ -20,7 +20,7 @@ use std::{
 
 /// Parse in memory. Imports are recorded but no filesystem lookup is attempted.
 pub fn analyze_file(path: &Path, source: &str) -> Result<FileFacts, Error> {
-    extract::file(path, source).map(evaluate::standalone)
+    extract::file(path, source, &mut crate::profile::FileClock::default()).map(evaluate::standalone)
 }
 
 #[derive(Debug, Clone, PartialEq)]

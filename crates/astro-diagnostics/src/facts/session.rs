@@ -7,10 +7,11 @@ use crate::{
     },
     astro::{
         self,
-        facts::{collect_session, extract_file},
+        facts::{collect_session, extract_file, Extracted},
         FactsStore,
     },
     pipeline::check_facts,
+    profile::{self, FileClock, FileTiming, Profiled, Recorder},
     repo::{load_workspace, Workspace, WorkspaceFileKind},
     CheckOptions, CheckReport, Error,
 };
@@ -31,6 +32,14 @@ pub struct WorkspaceUpdate {
     pub rebuilt: bool,
 }
 
+impl WorkspaceUpdate {
+    fn record(&self, r: &mut Recorder<'_>) {
+        r.count("reparsed", self.parsed.len());
+        r.count("evaluated", self.evaluated.len());
+        r.count("rebuilt", usize::from(self.rebuilt));
+    }
+}
+
 /// A disk-backed workspace that retains parsed files and lowered expressions.
 /// Use `update` for a complete list of changed paths or `refresh` to discover changes.
 pub struct WorkspaceSession {
@@ -43,9 +52,18 @@ pub struct WorkspaceSession {
 impl WorkspaceSession {
     /// Discover the workspace and collect its initial facts from disk.
     pub fn open(root: &Path) -> Result<Self, Error> {
-        let workspace = load_workspace(root)?;
-        let store = collect_session(&workspace);
-        let positions = source_positions(&workspace);
+        Self::open_with(root, &mut Recorder::default())
+    }
+
+    /// Open a session and measure discovery, extraction and indexing.
+    pub fn open_profiled(root: &Path) -> Result<Profiled<Self>, Error> {
+        profile::record("open", |r| Self::open_with(root, r))
+    }
+
+    pub(crate) fn open_with(root: &Path, r: &mut Recorder<'_>) -> Result<Self, Error> {
+        let workspace = r.phase("discovery", |_| load_workspace(root))?;
+        let store = collect_session(&workspace, r);
+        let positions = r.phase("positions", |_| source_positions(&workspace));
         Ok(Self {
             workspace,
             store,
@@ -61,11 +79,28 @@ impl WorkspaceSession {
 
     /// Run the requested rules on current facts, reusing valid indexes.
     pub fn check(&self, options: &CheckOptions) -> Result<CheckReport, Error> {
-        check_facts(&self.workspace, &self.store, options)
+        self.check_with(options, &mut Recorder::default())
     }
 
-    pub(crate) fn into_report(self, options: &CheckOptions) -> Result<CheckReport, Error> {
-        crate::pipeline::check_once(&self.workspace, self.store, options)
+    /// Measure one check, including cache construction performed by this call.
+    pub fn check_profiled(&self, options: &CheckOptions) -> Result<Profiled<CheckReport>, Error> {
+        profile::record("session_check", |r| self.check_with(options, r))
+    }
+
+    pub(crate) fn check_with(
+        &self,
+        options: &CheckOptions,
+        r: &mut Recorder<'_>,
+    ) -> Result<CheckReport, Error> {
+        check_facts(&self.workspace, &self.store, options, r)
+    }
+
+    pub(crate) fn into_report(
+        self,
+        options: &CheckOptions,
+        r: &mut Recorder<'_>,
+    ) -> Result<CheckReport, Error> {
+        crate::pipeline::check_once(&self.workspace, self.store, options, r)
     }
 
     /// Re-read the specified workspace-relative paths. Include both ends of
@@ -74,11 +109,27 @@ impl WorkspaceSession {
         &mut self,
         paths: impl IntoIterator<Item = impl AsRef<Path>>,
     ) -> Result<WorkspaceUpdate, Error> {
+        self.update_with(paths, &mut Recorder::default())
+    }
+
+    /// Measure an update, including a full refresh if rediscovery is required.
+    pub fn update_profiled(
+        &mut self,
+        paths: impl IntoIterator<Item = impl AsRef<Path>>,
+    ) -> Result<Profiled<WorkspaceUpdate>, Error> {
+        profile::record("update", |r| self.update_with(paths, r))
+    }
+
+    fn update_with(
+        &mut self,
+        paths: impl IntoIterator<Item = impl AsRef<Path>>,
+        r: &mut Recorder<'_>,
+    ) -> Result<WorkspaceUpdate, Error> {
         let mut positions = BTreeSet::new();
         for input in paths {
             let path = input.as_ref();
             let Some(&(a, i)) = self.positions.get(path) else {
-                return self.refresh();
+                return self.refresh_with(r);
             };
             let file = &self.workspace.apps[a].files[i];
             // Do not follow a symlink installed in place of a file or parent.
@@ -88,35 +139,52 @@ impl WorkspaceSession {
                     .canonicalize()
                     .is_ok_and(|p| p == file.absolute_path)
             {
-                return self.refresh();
+                return self.refresh_with(r);
             }
             positions.insert((a, i));
         }
-        Ok(self.apply(&positions.into_iter().collect::<Vec<_>>(), false))
+        let update = self.apply(&positions.into_iter().collect::<Vec<_>>(), false, r);
+        update.record(r);
+        Ok(update)
     }
 
     /// Discover additions, removals and config changes, then compare source
     /// contents. No modification times or file sizes are used for cache hits.
     pub fn refresh(&mut self) -> Result<WorkspaceUpdate, Error> {
-        Ok(self.refresh_from(load_workspace(&self.workspace.root)?))
+        self.refresh_with(&mut Recorder::default())
     }
 
-    pub(crate) fn refresh_from(&mut self, workspace: Workspace) -> WorkspaceUpdate {
+    /// Measure discovery, source reuse and recomputation across the workspace.
+    pub fn refresh_profiled(&mut self) -> Result<Profiled<WorkspaceUpdate>, Error> {
+        profile::record("refresh", |r| self.refresh_with(r))
+    }
+
+    fn refresh_with(&mut self, r: &mut Recorder<'_>) -> Result<WorkspaceUpdate, Error> {
+        let workspace = r.phase("discovery", |_| load_workspace(&self.workspace.root))?;
+        Ok(self.refresh_workspace(workspace, r))
+    }
+
+    pub(crate) fn refresh_workspace(
+        &mut self,
+        workspace: Workspace,
+        r: &mut Recorder<'_>,
+    ) -> WorkspaceUpdate {
         let rebuilt = !same_inventory(&self.workspace, &workspace);
         if rebuilt {
-            self.reindex(&workspace);
+            r.phase("reindex", |_| self.reindex(&workspace));
         }
         // A relative import can leave a checkout and re-enter it by name.
         // Its target may change across roots even with identical source text.
-        let aliases = collect_import_aliases(&workspace);
+        let aliases = r.phase("aliases", |_| collect_import_aliases(&workspace));
         let relink = rebuilt
             || workspace.root != self.workspace.root
             || aliases != self.store.analysis.import_aliases;
         self.workspace = workspace;
         self.store.analysis.import_aliases = aliases;
         let positions: Vec<_> = self.positions.values().copied().collect();
-        let mut update = self.apply(&positions, relink);
+        let mut update = self.apply(&positions, relink, r);
         update.rebuilt = rebuilt;
+        update.record(r);
         update
     }
 
@@ -158,35 +226,61 @@ impl WorkspaceSession {
         *current = WorkspaceAnalysis::from_files(files);
     }
 
-    fn apply(&mut self, positions: &[(usize, usize)], relink: bool) -> WorkspaceUpdate {
-        let changed: Vec<_> = positions
-            .par_iter()
-            .filter_map(|&(a, i)| {
-                let app = &self.workspace.apps[a];
-                let file = &app.files[i];
-                let path = &file.relative_path;
-                let input = std::fs::read(&file.absolute_path);
-                // Identical bytes from a readable snapshot are already valid UTF-8.
-                // An unreadable snapshot also stores an empty string, so it must
-                // be retried even when the new file is empty.
-                if input
-                    .as_deref()
-                    .is_ok_and(|bytes| self.store.source(path).map(str::as_bytes) == Some(bytes))
-                    && !self
-                        .store
-                        .get(path)
-                        .is_some_and(astro::Facts::is_unreadable)
-                    && self
-                        .analysis()
-                        .file(path)
-                        .is_none_or(FileFacts::is_readable)
-                {
+    fn read_changes(
+        &self,
+        positions: &[(usize, usize)],
+        r: &mut Recorder<'_>,
+    ) -> Vec<(PathBuf, Extracted)> {
+        let read = |&(a, i): &(usize, usize), timing: Option<&mut FileTiming>| {
+            let app = &self.workspace.apps[a];
+            let file = &app.files[i];
+            let path = &file.relative_path;
+            FileClock::read(file, timing, |input, timer| {
+                // The empty string in an unreadable snapshot isn't proof of a hit.
+                let unchanged = timer.time(
+                    |t| &mut t.compare_ns,
+                    || {
+                        input.as_deref().is_ok_and(|bytes| {
+                            self.store.source(path).map(str::as_bytes) == Some(bytes)
+                        }) && !self
+                            .store
+                            .get(path)
+                            .is_some_and(astro::Facts::is_unreadable)
+                            && self
+                                .analysis()
+                                .file(path)
+                                .is_none_or(FileFacts::is_readable)
+                    },
+                );
+                if unchanged {
+                    if let Some(t) = &mut timer.0 {
+                        t.status = "reused";
+                    }
                     return None;
                 }
-                Some((path.clone(), extract_file(app, file, input)))
+                Some((path.clone(), extract_file(app, file, input, timer)))
             })
-            .collect();
+        };
+        r.files(positions.len(), |timings| match timings {
+            Some(slots) => positions
+                .par_iter()
+                .zip(slots)
+                .filter_map(|(pos, t)| read(pos, Some(t)))
+                .collect(),
+            None => positions
+                .par_iter()
+                .filter_map(|pos| read(pos, None))
+                .collect(),
+        })
+    }
 
+    fn apply(
+        &mut self,
+        positions: &[(usize, usize)],
+        relink: bool,
+        r: &mut Recorder<'_>,
+    ) -> WorkspaceUpdate {
+        let changed = self.read_changes(positions, r);
         if !relink && changed.is_empty() {
             return WorkspaceUpdate::default();
         }
@@ -227,13 +321,15 @@ impl WorkspaceSession {
         update.parsed.sort_unstable();
         let ids = if modules.is_empty() && !relink {
             if !mdx.is_empty() {
-                self.store
-                    .analysis
-                    .relink(&self.workspace, mdx, std::iter::empty());
+                r.phase("resolve", |_| {
+                    self.store
+                        .analysis
+                        .relink(&self.workspace, mdx, std::iter::empty());
+                });
             }
             BTreeSet::new()
         } else {
-            self.recompute(modules, relink, mdx)
+            r.phase("recompute", |r| self.recompute(modules, relink, mdx, r))
         };
         // With stable bindings and no additional affected modules, the
         // edited files are the only possible changes to component usage.
@@ -244,18 +340,24 @@ impl WorkspaceSession {
                 self.store.components.take();
             }
         }
-        for id in ids {
-            let facts = &self.store.analysis.files[id];
-            let path = &facts.path;
-            update.evaluated.push(path.clone());
-            if facts.astro.is_some() && facts.is_readable() {
-                let (a, i) = self.positions[path];
-                let app = &self.workspace.apps[a];
-                let page =
-                    astro::native::project(app, &app.files[i], &self.store.sources[path], facts);
-                self.store.by_path.insert(path.clone(), page);
+        r.phase("projection", |_| {
+            for id in ids {
+                let facts = &self.store.analysis.files[id];
+                let path = &facts.path;
+                update.evaluated.push(path.clone());
+                if facts.astro.is_some() && facts.is_readable() {
+                    let (a, i) = self.positions[path];
+                    let app = &self.workspace.apps[a];
+                    let page = astro::native::project(
+                        app,
+                        &app.files[i],
+                        &self.store.sources[path],
+                        facts,
+                    );
+                    self.store.by_path.insert(path.clone(), page);
+                }
             }
-        }
+        });
         update
     }
 
@@ -275,6 +377,7 @@ impl WorkspaceSession {
         modules: Vec<FileFacts>,
         all: bool,
         mut mdx: Vec<(PathBuf, String)>,
+        r: &mut Recorder<'_>,
     ) -> BTreeSet<usize> {
         let ws = &mut self.store.analysis;
         let previous = (!all).then(|| evaluate::escapes(ws));
@@ -323,7 +426,9 @@ impl WorkspaceSession {
             mdx.sort_unstable();
             mdx.dedup();
         }
-        ws.relink(&self.workspace, mdx, dirty.iter().copied());
+        r.phase("resolve", |_| {
+            ws.relink(&self.workspace, mdx, dirty.iter().copied());
+        });
 
         // A consumer can invalidate an imported object's shape by passing it
         // to arbitrary code. Adding or removing that use affects its producer
@@ -346,7 +451,7 @@ impl WorkspaceSession {
         for &id in &dirty {
             mask[id] = true;
         }
-        evaluate::selected(ws, &mask, current);
+        r.phase("evaluate", |_| evaluate::selected(ws, &mask, current));
         dirty
     }
 }

@@ -1,0 +1,275 @@
+//! Opt-in wall-clock profiles for workspace checks and incremental operations.
+//! A profile belongs to one call. Parallel file and rule durations may overlap.
+
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        OnceLock,
+    },
+    time::Instant,
+};
+
+use serde::Serialize;
+
+use crate::{
+    pipeline, repo::WorkspaceFile, CheckReport, CheckRequest, DiffReport, DiffRequest, Error,
+};
+
+/// A normal result paired with the timings of the same invocation.
+#[derive(Debug)]
+pub struct Profiled<T> {
+    pub value: T,
+    pub profile: Profile,
+}
+
+/// Versioned separately from diagnostic reports. Durations are nanoseconds.
+#[derive(Debug, Serialize)]
+pub struct Profile {
+    pub schema_version: u32,
+    pub threads: usize,
+    pub root: Phase,
+}
+
+/// A timed region, inclusive of its children. Only parallel batches have
+/// `work_ns`, the sum of individual item durations (including any waits).
+#[derive(Debug, Default, Serialize)]
+pub struct Phase {
+    pub name: &'static str,
+    pub wall_ns: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_ns: Option<u64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub counts: BTreeMap<&'static str, usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<Self>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileTiming>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<RuleTiming>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub caches: BTreeMap<&'static str, CacheTiming>,
+}
+
+/// One source read. The named steps partition `wall_ns`. Extraction includes
+/// remaining work such as lowering, walks and constructing owned facts.
+#[derive(Debug, Default, Serialize)]
+pub struct FileTiming {
+    pub path: String,
+    pub kind: &'static str,
+    pub bytes: usize,
+    pub status: &'static str,
+    pub wall_ns: u64,
+    pub read_ns: u64,
+    pub compare_ns: u64,
+    pub validate_ns: u64,
+    pub parse_ns: u64,
+    pub semantic_ns: u64,
+    pub mask_ns: u64,
+    pub template_ns: u64,
+    pub extract_ns: u64,
+}
+
+/// One invocation in selection order, including repeated rule IDs.
+#[derive(Debug, Serialize)]
+pub struct RuleTiming {
+    pub id: &'static str,
+    pub wall_ns: u64,
+    /// Findings before report suppression.
+    pub findings: usize,
+}
+
+/// Reuses include readers waiting for another worker's initialization.
+#[derive(Debug, Serialize)]
+pub struct CacheTiming {
+    pub builds: u64,
+    pub reuses: u64,
+    pub build_ns: u64,
+}
+
+/// Run a fresh check with timings.
+pub fn check(request: &CheckRequest) -> Result<Profiled<CheckReport>, Error> {
+    record("check", |r| pipeline::check(request, r))
+}
+
+/// Compare checkouts with separate profiles for the base, refresh and head.
+pub fn diff(request: &DiffRequest) -> Result<Profiled<DiffReport>, Error> {
+    record("diff", |r| pipeline::diff(request, r))
+}
+
+pub(crate) fn record<T>(
+    name: &'static str,
+    run: impl FnOnce(&mut Recorder<'_>) -> Result<T, Error>,
+) -> Result<Profiled<T>, Error> {
+    let mut root = Phase {
+        name,
+        ..Phase::default()
+    };
+    let start = Instant::now();
+    let value = run(&mut Recorder(Some(&mut root)))?;
+    root.wall_ns = elapsed(start);
+    Ok(Profiled {
+        value,
+        profile: Profile {
+            schema_version: 1,
+            threads: rayon::current_num_threads(),
+            root,
+        },
+    })
+}
+
+pub(crate) fn elapsed(start: Instant) -> u64 {
+    start.elapsed().as_nanos() as u64
+}
+
+/// Pass the current destination down the call tree, never through global or
+/// thread-local state. Disabled calls borrow no storage and read no clocks.
+#[derive(Default)]
+pub(crate) struct Recorder<'a>(pub(crate) Option<&'a mut Phase>);
+
+impl Recorder<'_> {
+    pub(crate) fn phase<T>(
+        &mut self,
+        name: &'static str,
+        run: impl FnOnce(&mut Recorder<'_>) -> T,
+    ) -> T {
+        let Some(parent) = &mut self.0 else {
+            return run(self);
+        };
+        let mut child = Phase {
+            name,
+            ..Phase::default()
+        };
+        let start = Instant::now();
+        let result = run(&mut Recorder(Some(&mut child)));
+        child.wall_ns = elapsed(start);
+        parent.children.push(child);
+        result
+    }
+
+    pub(crate) fn count(&mut self, name: &'static str, value: usize) {
+        if let Some(phase) = &mut self.0 {
+            phase.counts.insert(name, value);
+        }
+    }
+
+    // Each parallel task owns its slot, including unchanged files that
+    // filter_map omits from the changed-facts collection.
+    pub(crate) fn files<T>(
+        &mut self,
+        len: usize,
+        run: impl FnOnce(Option<&mut [FileTiming]>) -> T,
+    ) -> T {
+        self.phase("sources", |r| {
+            let Some(phase) = &mut r.0 else {
+                return run(None);
+            };
+            phase.files.resize_with(len, FileTiming::default);
+            let result = run(Some(&mut phase.files));
+            phase.work_ns = Some(phase.files.iter().map(|f| f.wall_ns).sum());
+            phase.counts.insert("read", len);
+            for status in ["parsed", "reused", "unreadable"] {
+                phase.counts.insert(
+                    status,
+                    phase.files.iter().filter(|f| f.status == status).count(),
+                );
+            }
+            result
+        })
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct FileClock<'a>(pub(crate) Option<&'a mut FileTiming>);
+
+impl FileClock<'_> {
+    pub(crate) fn read<T>(
+        file: &WorkspaceFile,
+        timing: Option<&mut FileTiming>,
+        run: impl FnOnce(std::io::Result<Vec<u8>>, &mut FileClock<'_>) -> T,
+    ) -> T {
+        use crate::repo::WorkspaceFileKind;
+        let Some(t) = timing else {
+            return run(std::fs::read(&file.absolute_path), &mut FileClock(None));
+        };
+        t.path = file.relative_path.to_string_lossy().into_owned();
+        t.kind = match file.kind {
+            WorkspaceFileKind::Astro => "astro",
+            WorkspaceFileKind::Component => "component",
+            WorkspaceFileKind::Markdown => "markdown",
+            WorkspaceFileKind::Mdx => "mdx",
+            WorkspaceFileKind::PublicAsset => unreachable!("assets have no source facts"),
+        };
+        t.status = "parsed";
+        let start = Instant::now();
+        let input = std::fs::read(&file.absolute_path);
+        t.read_ns = elapsed(start);
+        t.bytes = input.as_ref().map_or(0, Vec::len);
+        let result = run(input, &mut FileClock(Some(t)));
+        t.wall_ns = elapsed(start);
+        if t.status == "reused" {
+            t.compare_ns = t.wall_ns - t.read_ns;
+            return result;
+        }
+        t.extract_ns = t.wall_ns.saturating_sub(
+            t.read_ns
+                + t.compare_ns
+                + t.validate_ns
+                + t.parse_ns
+                + t.semantic_ns
+                + t.mask_ns
+                + t.template_ns,
+        );
+        result
+    }
+
+    pub(crate) fn time<T>(
+        &mut self,
+        field: fn(&mut FileTiming) -> &mut u64,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        let Some(t) = &mut self.0 else { return run() };
+        let start = Instant::now();
+        let value = run();
+        *field(t) += elapsed(start);
+        value
+    }
+}
+
+/// Shared only by rules in a single check. Count the winning initializer
+/// inside `OnceLock`, since a miss on `get()` doesn't imply that we built it.
+#[derive(Default)]
+pub(crate) struct CacheCounter {
+    lookups: AtomicU64,
+    builds: AtomicU64,
+    build_ns: AtomicU64,
+}
+
+impl CacheCounter {
+    pub(crate) fn snapshot(&self) -> CacheTiming {
+        let builds = self.builds.load(Relaxed);
+        CacheTiming {
+            builds,
+            reuses: self.lookups.load(Relaxed) - builds,
+            build_ns: self.build_ns.load(Relaxed),
+        }
+    }
+}
+
+pub(crate) fn cached<'a, T>(
+    cell: &'a OnceLock<T>,
+    counter: Option<&CacheCounter>,
+    build: impl FnOnce() -> T,
+) -> &'a T {
+    let Some(counter) = counter else {
+        return cell.get_or_init(build);
+    };
+    counter.lookups.fetch_add(1, Relaxed);
+    cell.get_or_init(|| {
+        let start = Instant::now();
+        let value = build();
+        counter.build_ns.fetch_add(elapsed(start), Relaxed);
+        counter.builds.fetch_add(1, Relaxed);
+        value
+    })
+}

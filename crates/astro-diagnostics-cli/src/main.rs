@@ -1,5 +1,6 @@
 mod cli;
 mod commands;
+mod profile;
 
 use std::process::ExitCode;
 

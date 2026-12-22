@@ -102,3 +102,30 @@ while their inputs remain valid. You can change the rule selection and file
 filters between checks.
 
 [API documentation](https://docs.rs/astro-diagnostics/) · [Rules](https://github.com/jp-knj/astro-diagnostics/blob/main/docs/cli.md#rules)
+
+## Profile a check
+
+A profiled call returns the result in `value` and an independent, serializable
+`profile`. You can request timings on any call without changing the session
+or the diagnostic options.
+
+```rust,no_run
+use astro_diagnostics::{CheckOptions, Error, WorkspaceSession};
+use std::path::Path;
+
+fn main() -> Result<(), Error> {
+    let opened = WorkspaceSession::open_profiled(Path::new("."))?;
+    let mut session = opened.value;
+    let update = session.update_profiled(["src/settings.ts"])?;
+    let check = session.check_profiled(&CheckOptions::default())?;
+    println!("{} evaluated in {} ns", update.value.evaluated.len(), update.profile.root.wall_ns);
+    println!("{} findings", check.value.diagnostics.len());
+    println!("{}", serde_json::to_string(&check.profile).unwrap());
+    Ok(())
+}
+```
+
+Use `profile::check` and `profile::diff` for one-shot operations, or
+`session.refresh_profiled()` to rediscover the workspace. The CLI also
+measures configuration and report output. Parallel task durations can
+overlap. Use the root's `wall_ns` for the elapsed time of the operation.
