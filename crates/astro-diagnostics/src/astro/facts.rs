@@ -71,6 +71,18 @@ enum Mode {
 
 pub(crate) type Extracted = (Option<crate::FileFacts>, Option<Facts>, Box<str>);
 
+fn decode_source(bytes: Vec<u8>) -> Result<String, std::string::FromUtf8Error> {
+    // The SIMD validator borrows its input. Copy only for non-ASCII sources
+    // large enough for vectorized validation to pay for that allocation.
+    if bytes.len() >= 128 && !bytes.is_ascii() {
+        if let Ok(source) = simdutf8::basic::from_utf8(&bytes) {
+            return Ok(source.to_owned());
+        }
+    }
+    // Reuse the read buffer and retain Rust's precise byte offsets on errors.
+    String::from_utf8(bytes)
+}
+
 pub(crate) fn extract_file(
     app: &App,
     file: &WorkspaceFile,
@@ -87,7 +99,7 @@ pub(crate) fn extract_file(
         || {
             input
                 .map_err(|error| error.to_string())
-                .and_then(|bytes| String::from_utf8(bytes).map_err(|error| error.to_string()))
+                .and_then(|bytes| decode_source(bytes).map_err(|error| error.to_string()))
         },
     );
     match source {
@@ -266,6 +278,17 @@ mod tests {
     use crate::repo::load_workspace;
 
     use super::*;
+
+    #[test]
+    fn decode_source_preserves_multibyte_text_and_utf8_errors() {
+        let text = format!("{}🌙{}", "a".repeat(127), "日本語".repeat(64));
+        assert_eq!(decode_source(text.as_bytes().to_vec()).unwrap(), text);
+        for tail in [&[0xff][..], &[0xe3, 0x81], &[0xe3, 0x81, b'!']] {
+            let mut bytes = text.as_bytes().to_vec();
+            bytes.extend_from_slice(tail);
+            assert_eq!(decode_source(bytes.clone()), String::from_utf8(bytes));
+        }
+    }
 
     #[test]
     fn collect_facts_extracts_expected_snapshot() {
