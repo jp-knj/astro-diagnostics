@@ -31,8 +31,11 @@ jobs:
           build: true
       - working-directory: proofs
         run: |
+          lake env leanchecker -v Presence Incremental
           lake env lean -DwarningAsError=true --run Main.lean > "$RUNNER_TEMP/decisions.txt"
           diff -u ../crates/astro-diagnostics/src/facts/decisions.txt "$RUNNER_TEMP/decisions.txt"
+          lake env lean -DwarningAsError=true --run Cases.lean > "$RUNNER_TEMP/incremental.txt"
+          diff -u ../crates/astro-diagnostics/src/facts/incremental.txt "$RUNNER_TEMP/incremental.txt"
 
   astro-reference:
     runs-on: ubuntu-latest

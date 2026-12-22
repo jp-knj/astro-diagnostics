@@ -468,20 +468,48 @@ False negatives are acceptable; false positives erode trust in a CI gate.
 - CLI end-to-end tests spawn the real binary against generated temp repos
   (`crates/astro-diagnostics-cli/tests/cli.rs`).
 
-### Checking the decision model and rendered output
+### Checking the Lean models
 
-`proofs/Presence.lean` proves the absence conditions over lists of evidence,
-including unknown spreads, no callers and ambiguous target counts. The
-Rust test `matches_lean_decisions` compares the production decisions to a
-checked-in table. CI regenerates that table from Lean. These proofs cover
-the decision model only. Parser and resolver behavior are tested separately.
+The Lean package uses the compiler pinned in `proofs/lean-toolchain`.
+It builds separately from Cargo. The models cover the following decisions.
+
+| Model | What the proof establishes |
+| --- | --- |
+| [Presence](../proofs/Presence.lean) | Absence requires all evidence to be absent. Batching, reordering or duplicating the same evidence preserves the three-way decision after erasing unknown reasons. |
+| [Sources](../proofs/Incremental/Sources.lean) | A selective update agrees with a fresh read exactly when unreported, previously readable files still have the same contents. A failed read differs from an empty file. |
+| [Inventory](../proofs/Incremental/Inventory.lean) | Keeping the ordered module prefix preserves native IDs. With unique paths, each retained record has at most one new owner. |
+| [Dependencies](../proofs/Incremental/Dependencies.lean) | The worklist terminates and returns exactly the nodes reachable from edits. Cycles, repeated edges and self imports are allowed. |
+| [Escapes](../proofs/Incremental/Escapes.lean) | Applying a balanced batch of removed and added references gives the same count as a recount. A change in whether the count is zero determines invalidation. |
+| [Fragments](../proofs/Incremental/Fragments.lean) | Replacing outgoing links updates the reverse index. A skipped owner keeps the same findings when its facts and all direct targets are unchanged, even if the targets are excluded from reporting. |
+
+[`recheck_eq_full`](../proofs/Incremental.lean) connects reachability to
+diagnostic reuse. It assumes a fixed plan, a complete edit set and a graph
+that covers the inputs observed by the rule. Under these assumptions,
+recomputing affected owners and retaining other results gives the same
+list as running every owner, including repeated entries in the plan.
+The parser, filesystem notifications, graph construction, machine integer
+bounds and the dependency declarations of individual rules remain outside
+the proofs. For example, a watcher that misses an edit must use `refresh`.
+
+CI replays the declarations with Lean's kernel and regenerates two tables.
+Cargo tests compare these tables to the production paths. In particular,
+`Cases.lean` emits every three-module graph without self loops and all eight
+edit subsets. Rust also varies the self loops and duplicates imports, for
+4,096 comparisons. Other rows exercise actual session reads, MDX record
+moves, fragment scopes and escape-count updates. These finite checks test
+agreement between the model and Rust.
 
 ```sh
 mkdir -p target
-(cd proofs && lake build && lake env lean -DwarningAsError=true --run Main.lean > ../target/decisions.txt)
+(cd proofs && lake build && lake env leanchecker -v Presence Incremental)
+(cd proofs && lake env lean -DwarningAsError=true --run Main.lean > ../target/decisions.txt)
+(cd proofs && lake env lean -DwarningAsError=true --run Cases.lean > ../target/incremental.txt)
 diff -u crates/astro-diagnostics/src/facts/decisions.txt target/decisions.txt
-cargo test --locked -p astro-diagnostics matches_lean_decisions
+diff -u crates/astro-diagnostics/src/facts/incremental.txt target/incremental.txt
+cargo test --locked -p astro-diagnostics matches_lean
 ```
+
+### Checking rendered output
 
 The `astro-reference` job builds a pinned fixture with Node 24.22.3 and
 Astro. The Rust test checks headings, slot placement, links and image

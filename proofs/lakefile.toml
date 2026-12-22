@@ -1,8 +1,11 @@
 name = "facts"
-defaultTargets = ["Presence"]
+defaultTargets = ["Presence", "Incremental"]
 
 [leanOptions]
 warningAsError = true
 
 [[lean_lib]]
 name = "Presence"
+
+[[lean_lib]]
+name = "Incremental"

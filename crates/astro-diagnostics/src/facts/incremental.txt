@@ -1,0 +1,197 @@
+source new false bad parse
+source new false empty parse
+source new false a parse
+source new false b parse
+source new true bad parse
+source new true empty parse
+source new true a parse
+source new true b parse
+source bad false bad parse
+source bad false empty parse
+source bad false a parse
+source bad false b parse
+source bad true bad parse
+source bad true empty parse
+source bad true a parse
+source bad true b parse
+source empty false empty skip
+source empty true bad parse
+source empty true empty reuse
+source empty true a parse
+source empty true b parse
+source a false a skip
+source a true bad parse
+source a true empty parse
+source a true a reuse
+source a true b parse
+index 0 0 0 1
+index 0 1 0 1 -
+index 0 2 0 1 -
+index 0 3 0 1 - -
+index 0 4 0 1 -
+index 0 5 0 1 - -
+index 0 6 0 1 - -
+index 0 7 0 1 - - -
+index 1 0 0 1
+index 1 1 0 1 2
+index 1 2 0 1 -
+index 1 3 0 1 2 -
+index 1 4 0 1 -
+index 1 5 0 1 2 -
+index 1 6 0 1 - -
+index 1 7 0 1 2 - -
+index 2 0 0 1
+index 2 1 0 1 -
+index 2 2 0 1 2
+index 2 3 0 1 - 2
+index 2 4 0 1 -
+index 2 5 0 1 - -
+index 2 6 0 1 2 -
+index 2 7 0 1 - 2 -
+index 3 0 0 1
+index 3 1 0 1 2
+index 3 2 0 1 3
+index 3 3 0 1 2 3
+index 3 4 0 1 -
+index 3 5 0 1 2 -
+index 3 6 0 1 3 -
+index 3 7 0 1 2 3 -
+index 4 0 0 1
+index 4 1 0 1 -
+index 4 2 0 1 -
+index 4 3 0 1 - -
+index 4 4 0 1 2
+index 4 5 0 1 - 2
+index 4 6 0 1 - 2
+index 4 7 0 1 - - 2
+index 5 0 0 1
+index 5 1 0 1 2
+index 5 2 0 1 -
+index 5 3 0 1 2 -
+index 5 4 0 1 3
+index 5 5 0 1 2 3
+index 5 6 0 1 - 3
+index 5 7 0 1 2 - 3
+index 6 0 0 1
+index 6 1 0 1 -
+index 6 2 0 1 2
+index 6 3 0 1 - 2
+index 6 4 0 1 3
+index 6 5 0 1 - 3
+index 6 6 0 1 2 3
+index 6 7 0 1 - 2 3
+index 7 0 0 1
+index 7 1 0 1 2
+index 7 2 0 1 3
+index 7 3 0 1 2 3
+index 7 4 0 1 4
+index 7 5 0 1 2 4
+index 7 6 0 1 3 4
+index 7 7 0 1 2 3 4
+fragment 0 0 false false false false
+fragment 0 1 false true false true
+fragment 0 2 false false true true
+fragment 0 3 false true true true
+fragment 1 0 false false false false
+fragment 1 1 false true false true
+fragment 1 2 false false true true
+fragment 1 3 false true true true
+fragment 2 0 false false false false
+fragment 2 1 false true false true
+fragment 2 2 false false true true
+fragment 2 3 false true true true
+fragment 3 0 false false false false
+fragment 3 1 false true false true
+fragment 3 2 false false true true
+fragment 3 3 false true true true
+escape 0 0 0 0 false
+escape 0 0 1 1 true
+escape 0 0 2 2 true
+escape 0 1 0 0 true
+escape 0 1 1 1 false
+escape 0 1 2 2 false
+escape 0 2 0 0 true
+escape 0 2 1 1 false
+escape 0 2 2 2 false
+escape 1 0 0 1 false
+escape 1 0 1 2 false
+escape 1 0 2 3 false
+escape 1 1 0 1 false
+escape 1 1 1 2 false
+escape 1 1 2 3 false
+escape 1 2 0 1 false
+escape 1 2 1 2 false
+escape 1 2 2 3 false
+escape 2 0 0 2 false
+escape 2 0 1 3 false
+escape 2 0 2 4 false
+escape 2 1 0 2 false
+escape 2 1 1 3 false
+escape 2 1 2 4 false
+escape 2 2 0 2 false
+escape 2 2 1 3 false
+escape 2 2 2 4 false
+graph 0 0 1 2 3 4 5 6 7
+graph 1 0 3 2 3 4 7 6 7
+graph 2 0 5 2 7 4 5 6 7
+graph 3 0 7 2 7 4 7 6 7
+graph 4 0 1 3 3 4 5 7 7
+graph 5 0 3 3 3 4 7 7 7
+graph 6 0 5 7 7 4 5 7 7
+graph 7 0 7 7 7 4 7 7 7
+graph 8 0 1 6 7 4 5 6 7
+graph 9 0 7 6 7 4 7 6 7
+graph 10 0 5 6 7 4 5 6 7
+graph 11 0 7 6 7 4 7 6 7
+graph 12 0 1 7 7 4 5 7 7
+graph 13 0 7 7 7 4 7 7 7
+graph 14 0 5 7 7 4 5 7 7
+graph 15 0 7 7 7 4 7 7 7
+graph 16 0 1 2 3 5 5 7 7
+graph 17 0 3 2 3 7 7 7 7
+graph 18 0 5 2 7 5 5 7 7
+graph 19 0 7 2 7 7 7 7 7
+graph 20 0 1 3 3 5 5 7 7
+graph 21 0 3 3 3 7 7 7 7
+graph 22 0 5 7 7 5 5 7 7
+graph 23 0 7 7 7 7 7 7 7
+graph 24 0 1 7 7 5 5 7 7
+graph 25 0 7 7 7 7 7 7 7
+graph 26 0 5 7 7 5 5 7 7
+graph 27 0 7 7 7 7 7 7 7
+graph 28 0 1 7 7 5 5 7 7
+graph 29 0 7 7 7 7 7 7 7
+graph 30 0 5 7 7 5 5 7 7
+graph 31 0 7 7 7 7 7 7 7
+graph 32 0 1 2 3 6 7 6 7
+graph 33 0 3 2 3 6 7 6 7
+graph 34 0 7 2 7 6 7 6 7
+graph 35 0 7 2 7 6 7 6 7
+graph 36 0 1 3 3 7 7 7 7
+graph 37 0 3 3 3 7 7 7 7
+graph 38 0 7 7 7 7 7 7 7
+graph 39 0 7 7 7 7 7 7 7
+graph 40 0 1 6 7 6 7 6 7
+graph 41 0 7 6 7 6 7 6 7
+graph 42 0 7 6 7 6 7 6 7
+graph 43 0 7 6 7 6 7 6 7
+graph 44 0 1 7 7 7 7 7 7
+graph 45 0 7 7 7 7 7 7 7
+graph 46 0 7 7 7 7 7 7 7
+graph 47 0 7 7 7 7 7 7 7
+graph 48 0 1 2 3 7 7 7 7
+graph 49 0 3 2 3 7 7 7 7
+graph 50 0 7 2 7 7 7 7 7
+graph 51 0 7 2 7 7 7 7 7
+graph 52 0 1 3 3 7 7 7 7
+graph 53 0 3 3 3 7 7 7 7
+graph 54 0 7 7 7 7 7 7 7
+graph 55 0 7 7 7 7 7 7 7
+graph 56 0 1 7 7 7 7 7 7
+graph 57 0 7 7 7 7 7 7 7
+graph 58 0 7 7 7 7 7 7 7
+graph 59 0 7 7 7 7 7 7 7
+graph 60 0 1 7 7 7 7 7 7
+graph 61 0 7 7 7 7 7 7 7
+graph 62 0 7 7 7 7 7 7 7
+graph 63 0 7 7 7 7 7 7 7

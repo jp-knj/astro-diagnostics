@@ -220,6 +220,70 @@ pub(super) fn workspace(ws: &mut WorkspaceAnalysis) {
     selected(ws, &vec![true; ws.files.len()]);
 }
 
+#[test]
+fn matches_lean_escape_batches() {
+    fn writer(name: &str, count: usize) -> FileFacts {
+        let assignments = "obj.x = 1;\n".repeat(count);
+        analyze_file(
+            Path::new(name),
+            &format!("import {{obj}} from './data';\n{assignments}"),
+        )
+        .unwrap()
+    }
+
+    let workspace = crate::repo::Workspace {
+        root: std::env::current_dir().unwrap(),
+        apps: vec![],
+    };
+    let mut cases = 0;
+    for line in include_str!("incremental.txt")
+        .lines()
+        .filter_map(|l| l.strip_prefix("escape "))
+    {
+        let (inputs, dirty) = line.rsplit_once(' ').unwrap();
+        let [kept, removed, added, expected]: [usize; 4] = inputs
+            .split_whitespace()
+            .map(|n| n.parse().unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let data = analyze_file(Path::new("data.ts"), "export const obj = {};").unwrap();
+        let site = (FileId(0), data.module.declarations[0].span);
+        let mut ws = WorkspaceAnalysis::from_files(vec![
+            data,
+            writer("keep.ts", kept),
+            writer("replace.ts", removed),
+        ]);
+        ws.relink(&workspace, std::iter::empty(), 0..3);
+        rebuild_escapes(&mut ws);
+        assert_eq!(
+            ws.escapes.0.get(&site).copied().unwrap_or(0),
+            kept + removed
+        );
+        let mut changes = EscapeChanges::default();
+        changes.remove(&ws, 2);
+        ws.files[2] = writer("replace.ts", added);
+        ws.relink(&workspace, std::iter::empty(), std::iter::once(2));
+        let mut affected = BTreeSet::new();
+        changes.apply(&mut ws, &BTreeSet::from([2]), &mut affected);
+        assert_eq!(
+            ws.escapes.0.get(&site),
+            (expected > 0).then_some(&expected),
+            "{line}"
+        );
+        assert_eq!(
+            affected.contains(&0),
+            dirty.parse::<bool>().unwrap(),
+            "{line}"
+        );
+        let incremental = ws.escapes.0.clone();
+        rebuild_escapes(&mut ws);
+        assert_eq!(incremental, ws.escapes.0, "{line}");
+        cases += 1;
+    }
+    assert_eq!(cases, 27);
+}
+
 pub(super) fn selected(ws: &mut WorkspaceAnalysis, dirty: &[bool]) {
     let mut evaluator = Evaluator {
         dirty,

@@ -708,3 +708,45 @@ fn same_inventory(a: &Workspace, b: &Workspace) -> bool {
                     .all(|(l, r)| l.relative_path == r.relative_path && l.kind == r.kind)
         })
 }
+
+#[test]
+fn matches_lean_importer_closure() {
+    // Each row fixes the six edges between distinct modules. Also exercise
+    // every self-loop combination and duplicate imports of each target.
+    let mut graphs = 0;
+    for line in include_str!("incremental.txt")
+        .lines()
+        .filter_map(|l| l.strip_prefix("graph "))
+    {
+        let mut row = line.split_whitespace().map(|s| s.parse::<usize>().unwrap());
+        let mask = row.next().unwrap();
+        assert_eq!(mask, graphs);
+        let expected: [usize; 8] = row.collect::<Vec<_>>().try_into().unwrap();
+        for loops in 0..8_usize {
+            let mut graph: [Importers; 3] = Default::default();
+            let mut edge = 0;
+            for (source, users) in graph.iter_mut().enumerate() {
+                for target in 0..3 {
+                    let present = if source == target {
+                        loops & (1 << source) != 0
+                    } else {
+                        let present = mask & (1 << edge) != 0;
+                        edge += 1;
+                        present
+                    };
+                    if present {
+                        users.modules.extend([target, target]);
+                    }
+                }
+            }
+            for (seeds, &answer) in expected.iter().enumerate() {
+                let mut visited = (0..3).filter(|id| seeds & (1 << id) != 0).collect();
+                expand(&mut visited, &graph);
+                let actual = visited.iter().fold(0_usize, |bits, id| bits | (1 << id));
+                assert_eq!(actual, answer, "graph={mask} loops={loops} seeds={seeds}");
+            }
+        }
+        graphs += 1;
+    }
+    assert_eq!(graphs, 64);
+}
