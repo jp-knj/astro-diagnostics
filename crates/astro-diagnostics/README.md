@@ -93,8 +93,11 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-If the list of changes is incomplete, call `session.refresh()?` to discover
-files and compare their contents. Use `session.analysis()` to query the
+Additions, removals and config changes trigger rediscovery. Even then,
+`update` relies on your list for edits to existing files. It also reads
+new, reclassified and previously unreadable sources during rediscovery.
+If the list is incomplete, call `session.refresh()?` to discover files
+and compare all source contents. Use `session.analysis()` to query the
 updated facts. Each `session.check()` returns a full report and reuses
 unaffected findings. Edits can invalidate unchanged pages through imports,
 incoming fragment links, sibling titles and component usage. The session

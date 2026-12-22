@@ -231,8 +231,10 @@ fn detects_config_changes_new_targets_deletions_and_invalid_utf8() {
         "tsconfig.json",
         r#"{"compilerOptions":{"paths":{"@data":["./src/data.ts"]}}}"#,
     );
-    let changed = session.update(["tsconfig.json"]).unwrap();
-    assert!(changed.parsed.is_empty());
+    let changed = session.update_profiled(["tsconfig.json"]).unwrap();
+    assert!(changed.value.parsed.is_empty());
+    assert_eq!(phase(&changed.profile.root, "sources").counts["read"], 0);
+    assert_eq!(changed.profile.root.counts["skipped_sources"], 5);
     app.verify(&session);
     app.write("src/data.js", "export const attrs = {}");
     let added = session.update(["src/data.js"]).unwrap();
@@ -240,7 +242,10 @@ fn detects_config_changes_new_targets_deletions_and_invalid_utf8() {
     assert_eq!(added.parsed, [Path::new("src/data.js")]);
     app.verify(&session);
     fs::remove_file(app.0.join("src/data.ts")).unwrap();
-    assert!(session.update(["src/data.ts"]).unwrap().parsed.is_empty());
+    let deleted = session.update_profiled(["src/data.ts"]).unwrap();
+    assert!(deleted.value.parsed.is_empty());
+    assert!(deleted.value.rebuilt);
+    assert_eq!(phase(&deleted.profile.root, "sources").counts["read"], 0);
     app.verify(&session);
     fs::write(app.0.join("src/page.astro"), [0xff]).unwrap();
     session.refresh().unwrap();
@@ -1148,9 +1153,16 @@ fn profiled_edits_measure_reuse_reevaluation_and_rediscovery() {
     assert_eq!(same.value, WorkspaceUpdate::default());
     app.write("src/data.ts", "export const attrs = { width: 42 };");
     let updated = session
-        .update_profiled(["src/data.ts", "src/data.ts"])
+        .update_profiled(["./src/data.ts", "src/data.ts"])
         .unwrap();
     validate_timings(&updated.profile.root);
+    assert_eq!(phase(&updated.profile.root, "sources").counts["read"], 1);
+    assert!(!updated
+        .profile
+        .root
+        .children
+        .iter()
+        .any(|p| p.name == "discovery"));
     assert_eq!(updated.profile.root.counts["reparsed"], 1);
     assert_eq!(
         updated.profile.root.counts["evaluated"],
@@ -1165,7 +1177,12 @@ fn profiled_edits_measure_reuse_reevaluation_and_rediscovery() {
     app.write("src/added.mdx", "# New");
     let added = session.update_profiled(["src/added.mdx"]).unwrap();
     assert_eq!(added.profile.root.counts["rebuilt"], 1);
-    assert_eq!(phase(&added.profile.root, "sources").counts["reused"], 5);
+    assert!(added.value.evaluated.is_empty());
+    assert_eq!(added.profile.root.counts["skipped_sources"], 5);
+    let sources = phase(&added.profile.root, "sources");
+    assert_eq!(sources.counts["read"], 1);
+    assert_eq!(sources.counts["reused"], 0);
+    assert_eq!(sources.files[0].path, "src/added.mdx");
     assert!(added.value.rebuilt);
     fs::write(app.0.join("src/added.mdx"), [0xff]).unwrap();
     let invalid = session.update_profiled(["src/added.mdx"]).unwrap();
@@ -1176,6 +1193,159 @@ fn profiled_edits_measure_reuse_reevaluation_and_rediscovery() {
     app.write("src/added.mdx", "");
     let fixed = session.update_profiled(["src/added.mdx"]).unwrap();
     assert_eq!(phase(&fixed.profile.root, "sources").counts["parsed"], 1);
+    app.verify(&session);
+}
+
+#[test]
+fn rediscovery_remaps_both_sides_of_a_mixed_batch_and_skips_assets() {
+    let app = App::new();
+    fs::create_dir(app.0.join("public")).unwrap();
+    app.write("src/guide.md", "[missing](./absent.md)");
+    let mut session = WorkspaceSession::open(&app.0).unwrap();
+    app.verify(&session);
+    app.write("src/page.astro", "<img />");
+    app.write("src/data.ts", "export const attrs = {};");
+    app.write("public/banner.svg", "<svg/>");
+    fs::rename(app.0.join("src/other.astro"), app.0.join("src/A.astro")).unwrap();
+    let batch = session
+        .update_profiled([
+            "src/page.astro",
+            "src/other.astro",
+            "src/A.astro",
+            "public/banner.svg",
+            "./src/data.ts",
+            "src/guide.md",
+            "src/page.astro",
+        ])
+        .unwrap();
+    validate_timings(&batch.profile.root);
+    assert!(batch.value.rebuilt);
+    assert_eq!(
+        batch.value.parsed,
+        ["src/A.astro", "src/data.ts", "src/page.astro"].map(PathBuf::from)
+    );
+    let sources = phase(&batch.profile.root, "sources");
+    assert_eq!(sources.counts["read"], 4);
+    assert_eq!(sources.counts["reused"], 1);
+    assert_eq!(batch.profile.root.counts["skipped_sources"], 2);
+    app.verify(&session);
+
+    app.write("public/banner.svg", "<svg></svg>");
+    let asset = session.update_profiled(["public/banner.svg"]).unwrap();
+    assert_eq!(phase(&asset.profile.root, "sources").counts["read"], 0);
+    assert_eq!(asset.value, WorkspaceUpdate::default());
+    app.verify(&session);
+}
+
+#[test]
+fn rediscovery_reads_reclassified_and_unreadable_sources() {
+    let app = App::new();
+    fs::create_dir_all(app.0.join("src/nested/src")).unwrap();
+    let page = "src/nested/src/index.md";
+    app.write(page, "# Same contents");
+    app.write("src/empty.md", "");
+    fs::write(app.0.join("src/bad.mdx"), [0xff]).unwrap();
+    fs::write(app.0.join("src/bad.ts"), [0xff]).unwrap();
+    let mut session = WorkspaceSession::open(&app.0).unwrap();
+    let config = "src/nested/astro.config.mjs";
+    app.write(config, "export default {};");
+    let new_root = session.update_profiled([config]).unwrap();
+    let sources = phase(&new_root.profile.root, "sources");
+    assert!(new_root.value.rebuilt);
+    assert_eq!(sources.counts["read"], 3);
+    assert_eq!(sources.counts["unreadable"], 2);
+    assert_eq!(sources.files[2].path, page);
+    assert_eq!(new_root.profile.root.counts["skipped_sources"], 6);
+    app.verify(&session);
+
+    app.write("src/bad.mdx", "");
+    app.write("src/bad.ts", "");
+    let retry = session.update_profiled(["tsconfig.json"]).unwrap();
+    assert_eq!(phase(&retry.profile.root, "sources").counts["read"], 2);
+    assert_eq!(
+        retry.value.parsed,
+        ["src/bad.mdx", "src/bad.ts"].map(PathBuf::from)
+    );
+    app.verify(&session);
+}
+
+#[test]
+fn directory_events_and_refresh_still_compare_all_sources() {
+    let app = App::new();
+    let mut session = WorkspaceSession::open(&app.0).unwrap();
+    app.write("src/other.astro", "<img />");
+    let directory = session.update_profiled(["src"]).unwrap();
+    assert_eq!(phase(&directory.profile.root, "sources").counts["read"], 5);
+    assert_eq!(directory.value.parsed, [Path::new("src/other.astro")]);
+    app.verify(&session);
+
+    app.write("src/other.astro", "<div />");
+    let refresh = session.refresh_profiled().unwrap();
+    assert_eq!(phase(&refresh.profile.root, "sources").counts["read"], 5);
+    assert_eq!(refresh.value.parsed, [Path::new("src/other.astro")]);
+    app.verify(&session);
+}
+
+#[test]
+fn page_renumbering_preserves_imports_and_invalidates_mdx_callers() {
+    let app = App::new();
+    let barrel = "src/barrel.ts";
+    let card = "export {default} from './Card.astro';";
+    let other = "export {default} from './other.astro';";
+    app.write(barrel, card);
+    app.write(
+        "src/view.mdx",
+        "import Item from './barrel';\n\n<Item title='Hello' />",
+    );
+    let mut session = WorkspaceSession::open(&app.0).unwrap();
+    let options = CheckOptions {
+        rules: RuleFilter::Only(vec!["unused-component-prop".into()]),
+        ..CheckOptions::default()
+    };
+    let unused = |s: &WorkspaceSession| app.verify_rules(s, &options);
+    assert!(unused(&session).is_empty());
+    // Populate reverse dependencies before moving the existing MDX page.
+    app.write(barrel, other);
+    session.update([barrel]).unwrap();
+    assert_eq!(unused(&session), ["unused-component-prop"]);
+    app.write("src/aaa.md", "# New");
+    let added = session.update(["src/aaa.md"]).unwrap();
+    assert!(added.rebuilt && added.evaluated.is_empty());
+    assert_eq!(unused(&session), ["unused-component-prop"]);
+
+    app.write(barrel, card);
+    session.update([barrel]).unwrap();
+    assert!(unused(&session).is_empty());
+    // Shift the MDX ID back and retarget the re-export in the same batch.
+    fs::remove_file(app.0.join("src/aaa.md")).unwrap();
+    app.write(barrel, other);
+    let mixed = session.update([barrel, "src/aaa.md"]).unwrap();
+    assert_eq!(mixed.evaluated, [Path::new(barrel)]);
+    assert_eq!(unused(&session), ["unused-component-prop"]);
+    app.verify(&session);
+
+    fs::remove_file(app.0.join("src/view.mdx")).unwrap();
+    let removed = session.refresh().unwrap();
+    assert!(removed.rebuilt && removed.evaluated.is_empty());
+    app.verify(&session);
+}
+
+#[test]
+fn page_addition_with_new_aliases_relinks_native_imports() {
+    let app = App::new();
+    app.write("src/ui.ts", "export {attrs} from '@data';");
+    let mut session = WorkspaceSession::open(&app.0).unwrap();
+    app.write(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@data":["./src/data.ts"]}}}"#,
+    );
+    app.write("src/new.md", "# New");
+    let update = session
+        .update_profiled(["src/new.md", "tsconfig.json"])
+        .unwrap();
+    assert!(update.value.rebuilt);
+    assert_eq!(update.value.evaluated.len(), 5);
+    assert_eq!(phase(&update.profile.root, "sources").counts["read"], 1);
     app.verify(&session);
 }
 

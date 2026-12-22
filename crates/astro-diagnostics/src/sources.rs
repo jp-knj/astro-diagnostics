@@ -5,7 +5,7 @@ use std::{io, sync::Mutex};
 use rayon::prelude::*;
 
 use crate::{
-    profile::{FileClock, Recorder},
+    profile::{FileClock, FileTiming, Recorder},
     repo::WorkspaceFile,
 };
 
@@ -46,16 +46,6 @@ pub(crate) fn process<'a, K: Copy + Send + Sync, T: Send>(
     file_for: impl Fn(K) -> &'a WorkspaceFile + Sync,
     parse: impl Fn(K, &WorkspaceFile, io::Result<Vec<u8>>, &mut FileClock<'_>) -> T + Sync,
 ) -> Vec<Option<T>> {
-    let workers = rayon::current_num_threads();
-    let configured = std::env::var("ASTRO_DIAGNOSTICS_MAX_READERS")
-        .ok()
-        .and_then(|s| s.parse().ok());
-    let readers = reader_limit(
-        items.len(),
-        workers,
-        matches!(batch, Batch::Fresh),
-        configured,
-    );
     let read = |key, clock: &mut FileClock<'_>| {
         let file = file_for(key);
         let input = clock.read(file);
@@ -71,13 +61,32 @@ pub(crate) fn process<'a, K: Copy + Send + Sync, T: Send>(
         }
         Some((file, input))
     };
+    let run = |&key: &K, timing: Option<&mut FileTiming>| {
+        let mut clock = FileClock(timing);
+        let (file, input) = read(key, &mut clock)?;
+        Some(clock.extract(|timer| parse(key, file, input, timer)))
+    };
+    // Most watcher requests need at most one read. No pool or reader
+    // configuration can increase the parallelism in that case.
+    if items.len() <= 1 {
+        return r.files(items.len(), items.len(), |timings| match items {
+            [key] => vec![run(key, timings.and_then(|slots| slots.first_mut()))],
+            _ => Vec::new(),
+        });
+    }
+
+    let workers = rayon::current_num_threads();
+    let configured = std::env::var("ASTRO_DIAGNOSTICS_MAX_READERS")
+        .ok()
+        .and_then(|s| s.parse().ok());
+    let readers = reader_limit(
+        items.len(),
+        workers,
+        matches!(batch, Batch::Fresh),
+        configured,
+    );
     r.files(items.len(), readers, |timings| {
         if readers == items.len().min(workers) {
-            let run = |&key: &K, timing| {
-                let mut clock = FileClock(timing);
-                let (file, input) = read(key, &mut clock)?;
-                Some(clock.extract(|timer| parse(key, file, input, timer)))
-            };
             return match timings {
                 Some(slots) => items
                     .par_iter()
