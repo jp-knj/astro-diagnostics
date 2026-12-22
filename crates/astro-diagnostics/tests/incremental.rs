@@ -333,6 +333,33 @@ fn rechecks_excluded_anchor_targets_and_mdx_import_uses_across_filters() {
 }
 
 #[test]
+fn mdx_usage_includes_gaps_before_and_between_imports() {
+    let app = App::new();
+    let file = "src/uses.mdx";
+    app.write(
+        file,
+        concat!(
+            "<Before />\n",
+            "import Before from './Card.astro';\n",
+            "<Between />\n",
+            "import Between from './Card.astro';\n",
+            "import Missing from './Missing';\n",
+            "import './Missing.css';\n",
+            "<MissingSuffix />",
+        ),
+    );
+    let session = WorkspaceSession::open(&app.0).unwrap();
+    let options = CheckOptions {
+        include: vec![file.into()],
+        rules: RuleFilter::Only(vec!["unused-local-import".into()]),
+        ..CheckOptions::default()
+    };
+    let report = session.check(&options).unwrap();
+    assert_eq!(report.diagnostics.len(), 1);
+    assert!(report.diagnostics[0].message.contains("Missing"));
+}
+
+#[test]
 fn cached_identifier_uses_follow_tsconfig_alias_changes() {
     let app = App::new();
     app.write(

@@ -125,6 +125,10 @@ it tracks fences, reads ATX headings from the original lines and passes
 masked MDX lines to the import collector. This keeps inline code in heading
 text and skips code examples when extracting imports. A multiline import
 retains its starting line and spans through the end of its last line.
+Inside a fence, the scanner checks only lines containing a run of at least
+three matching markers. A closing line must still satisfy the opening run
+length and whitespace rules. The scanner blanks the entire block in fixed
+size chunks, preserving every CR and LF and counting only LF as a line break.
 
 The template scanner visits opening tags, matched closing tags and opaque
 regions in source order. It borrows names and values from the input, reuses
@@ -161,7 +165,10 @@ page's anchor set (`astro/anchors.rs`), built once per target and cached across
 the source files that link into it. The set collects heading slugs using
 github-slugger semantics (Astro's default `rehypeHeadingIds`) with `-1`/`-2`
 duplicate counters, `{#custom-id}` suffixes (which replace the auto-slug), and
-explicit `id=`/`name=` attributes scraped from raw HTML. Slug reconstruction
+explicit `id=`/`name=` attributes scraped from raw HTML. A single scan of
+the raw source checks both names at each equals sign. Each combination of
+name and quote style tracks its own closing quote so malformed markup
+cannot hide a different kind of anchor. Slug reconstruction
 keeps non-ASCII characters unless they fall in punctuation/symbol/emoji Unicode
 blocks — Rust's `is_alphanumeric()` drops combining marks that github-slugger
 keeps (Devanagari viramas/matras, Arabic diacritics), which false-positived
@@ -190,7 +197,9 @@ diffs either):
 Discovery reads directories in parallel, one level at a time. Each directory
 is read once and symlinks are skipped. An Astro config takes ownership of
 its subtree before the next level is queued. Sorting the apps and their
-files by path keeps file numbers independent of worker scheduling.
+files by path keeps file numbers independent of worker scheduling. Discovery
+builds a temporary sort key once per file. Replacing separators with NUL in
+the key preserves component order, including `a/b.mdx` before `a.mdx`.
 One inventory maps workspace-relative paths to snapshot-local `FileId`s.
 Native modules occupy a sorted prefix so module resolution can never
 mistake a Markdown page or a public asset for a module. The same IDs index

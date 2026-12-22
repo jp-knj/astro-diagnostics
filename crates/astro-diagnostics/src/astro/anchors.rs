@@ -74,7 +74,7 @@ impl AnchorSet {
         }
 
         for id in explicit_html_ids(source) {
-            ids.entry(id).or_insert(None).get_or_insert(0);
+            ids.entry(id.to_owned()).or_insert(None).get_or_insert(0);
         }
 
         Self {
@@ -118,12 +118,12 @@ impl AnchorSet {
 fn github_slug(text: &str) -> String {
     let mut slug = String::with_capacity(text.len());
     for ch in text.chars() {
-        if ch.is_whitespace() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            slug.push(ch.to_ascii_lowercase());
+        } else if ch.is_whitespace() {
             slug.push('-');
-        } else if ch == '-' || ch == '_' || ch.is_alphanumeric() || keeps_non_ascii(ch) {
-            for lowered in ch.to_lowercase() {
-                slug.push(lowered);
-            }
+        } else if ch.is_alphanumeric() || keeps_non_ascii(ch) {
+            slug.extend(ch.to_lowercase());
         }
     }
     slug
@@ -180,38 +180,37 @@ fn confidently_sluggable(text: &str) -> bool {
 /// Explicit `id="…"` / `name="…"` attribute values anywhere in the raw
 /// source. Over-collecting is fine — extra anchors only make the checker more
 /// conservative.
-fn explicit_html_ids(source: &str) -> Vec<String> {
-    let mut ids = Vec::new();
-    for (needle, quote) in [
-        ("id=\"", '"'),
-        ("id='", '\''),
-        ("name=\"", '"'),
-        ("name='", '\''),
-    ] {
-        let mut cursor = 0;
-        while let Some(found) =
-            memchr::memmem::find(&source.as_bytes()[cursor..], needle.as_bytes())
-        {
-            let at = cursor + found;
-            let value_start = at + needle.len();
-            let Some(len) = source[value_start..].find(quote) else {
-                break;
-            };
-            // Attribute boundary: reject `data-id="…"`, `uuid="…"`, ….
-            let attribute_like = source[..at]
-                .chars()
-                .next_back()
-                .is_some_and(char::is_whitespace);
-            if attribute_like {
-                let id = &source[value_start..value_start + len];
-                if !id.is_empty() && !id.contains(char::is_whitespace) {
-                    ids.push(id.to_owned());
-                }
-            }
-            cursor = value_start + len + 1;
+fn explicit_html_ids(source: &str) -> impl Iterator<Item = &str> {
+    let bytes = source.as_bytes();
+    // Keep an independent cursor for each name and quote combination.
+    // An opening quote can also close an earlier malformed attribute.
+    let mut id = [0; 2];
+    let mut name = [0; 2];
+    memchr::memchr_iter(b'=', bytes).filter_map(move |eq| {
+        let (at, ends) = if bytes[..eq].ends_with(b"id") {
+            (eq - 2, &mut id)
+        } else if bytes[..eq].ends_with(b"name") {
+            (eq - 4, &mut name)
+        } else {
+            return None;
+        };
+        let &quote @ (b'"' | b'\'') = bytes.get(eq + 1)? else {
+            return None;
+        };
+        let cursor = &mut ends[usize::from(quote == b'"')];
+        if at < *cursor {
+            return None;
         }
-    }
-    ids
+        let start = eq + 2;
+        let end = start + memchr::memchr(quote, &bytes[start..])?;
+        *cursor = end + 1;
+        // Reject data-id, uuid and other attribute suffixes.
+        if !source[..at].ends_with(char::is_whitespace) {
+            return None;
+        }
+        let value = &source[start..end];
+        (!value.is_empty() && !value.contains(char::is_whitespace)).then_some(value)
+    })
 }
 
 /// Percent-decodes a URL fragment; `None` when the escape sequences are
@@ -260,6 +259,7 @@ mod tests {
         assert_eq!(github_slug("Install Steps"), "install-steps");
         assert_eq!(github_slug("a  b"), "a--b");
         assert_eq!(github_slug("snake_case_name"), "snake_case_name");
+        assert_eq!(github_slug("API_v2-İ\t日本語"), "api_v2-i\u{307}-日本語");
         assert_eq!(github_slug("Émigré Café"), "émigré-café");
         assert_eq!(github_slug("v2.0 (beta)"), "v20-beta");
         // Combining marks (virama, matras) are part of the served anchor.
@@ -350,6 +350,23 @@ mod tests {
         // `data-id` style near-matches must not be collected.
         let set = AnchorSet::build(&[], r#"<div data-id="nope">"#);
         assert_eq!(set.verdict("nope"), AnchorVerdict::Missing);
+    }
+
+    #[test]
+    fn raw_id_scans_keep_name_and_quote_boundaries_independent() {
+        let source = concat!(
+            r#"<div id="partial id="nested" id="kept" name='old'>"#,
+            r#"<a name="partial id='inner' name="hidden">"#,
+            r#"<section　name="仕様" uuid='other' id='two words'>"#,
+            "<div id=",
+        );
+        let set = AnchorSet::build(&[], source);
+        for name in ["kept", "old", "inner", "仕様"] {
+            assert_eq!(set.verdict(name), AnchorVerdict::Found);
+        }
+        for name in ["nested", "hidden", "other", "two words"] {
+            assert_eq!(set.verdict(name), AnchorVerdict::Missing);
+        }
     }
 
     #[test]

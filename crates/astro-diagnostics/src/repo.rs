@@ -154,9 +154,23 @@ fn discover_apps(root: &Path) -> Result<Vec<App>, Error> {
     apps.sort_unstable_by(|a, b| a.root.cmp(&b.root));
     for app in &mut apps {
         app.files
-            .par_sort_unstable_by(|a, b| a.relative_path.cmp(&b.relative_path));
+            .par_sort_by_cached_key(|file| file_sort_key(&file.relative_path));
     }
     Ok(apps)
+}
+
+/// Discovery constructs relative paths from directory entry names. Each
+/// separator must sort before every filename byte so e.g. a/b precedes
+/// a.md. NUL cannot occur in a filename. Build this key once per file
+/// instead of walking path components on every comparison.
+fn file_sort_key(path: &Path) -> Vec<u8> {
+    let mut key = path.as_os_str().as_encoded_bytes().to_vec();
+    for byte in &mut key {
+        if std::path::is_separator(char::from(*byte)) {
+            *byte = 0;
+        }
+    }
+    key
 }
 
 /// Identify a nested app before classifying any files in its directory.
@@ -261,5 +275,32 @@ impl WorkspaceFileKind {
             Some("jsx" | "tsx" | "ts" | "js" | "mjs") => Some(Self::Component),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_keys_match_component_order() {
+        // Sibling names can sort on either side of the separator byte.
+        let mut paths = Vec::new();
+        for dir in ["api", "api!", "api-tools", "api.v2", "api2", "仕様"] {
+            for name in ["index.md", "index", "index.astro", "β.mdx"] {
+                paths.push(Path::new("src").join(dir).join(name));
+            }
+            paths.push(Path::new("src").join(format!("{dir}.mdx")));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            paths.push(Path::new("src").join(OsStr::from_bytes(b"api\xff.md")));
+            paths.push(Path::new("src").join(r"api\intro.md"));
+        }
+        let mut expected = paths.clone();
+        expected.sort_unstable();
+        paths.sort_by_cached_key(|path| file_sort_key(path));
+        assert_eq!(paths, expected);
     }
 }

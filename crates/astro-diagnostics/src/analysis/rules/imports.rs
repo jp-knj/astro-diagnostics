@@ -74,12 +74,14 @@ pub(crate) fn unused_local_import(
 fn identifier_is_used(page: &Facts, source: &str, identifier: &str) -> bool {
     // Import spans are source-absolute and ordered. Skip only those ranges:
     // a side-effect import can end without a semicolon or a "from" clause.
-    let mut start = 0;
-    for import in &page.imports {
-        if contains_identifier_token(&source[start..import.span.start], identifier) {
+    // Try the body after the last import first. Most component uses
+    // are there, so a hit avoids a separate search per preceding gap.
+    let mut end = source.len();
+    for import in page.imports.iter().rev() {
+        if contains_identifier_token(&source[import.span.end..end], identifier) {
             return true;
         }
-        start = import.span.end;
+        end = import.span.start;
     }
-    contains_identifier_token(&source[start..], identifier)
+    contains_identifier_token(&source[..end], identifier)
 }
