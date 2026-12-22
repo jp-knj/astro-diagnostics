@@ -55,7 +55,7 @@ pub(super) fn scan_markdown(source: &str, body: &str, mdx: bool) -> MarkdownBody
             continue;
         }
         if trimmed.starts_with('#') {
-            if let Some(heading) = markdown_heading(trimmed, number) {
+            if let Some(heading) = markdown_heading(trimmed, start, number) {
                 headings.push(heading);
             }
         }

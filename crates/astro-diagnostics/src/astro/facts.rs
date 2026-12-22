@@ -107,10 +107,9 @@ pub(crate) fn extract_file(
                 crate::facts::extract::file(path, &source, timer).expect("indexed source extension")
             });
             let page = match file.kind {
-                WorkspaceFileKind::Markdown => {
+                WorkspaceFileKind::Markdown | WorkspaceFileKind::Mdx => {
                     Some(super::parse_markdown_file(app, file, &source, timer))
                 }
-                WorkspaceFileKind::Mdx => Some(super::parse_mdx_file(app, file, &source, timer)),
                 _ => None,
             };
             (snapshot, page, source.into_boxed_str())

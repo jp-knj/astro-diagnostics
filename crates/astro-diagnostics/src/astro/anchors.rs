@@ -41,6 +41,10 @@ impl AnchorSet {
         let mut fuzzy = false;
 
         for heading in headings {
+            if heading.dynamic {
+                fuzzy = true;
+                continue;
+            }
             let (text, custom_id) = split_custom_id(&heading.text);
             // rehypeHeadingIds respects an existing id, so a custom id replaces
             // the auto slug entirely.
@@ -242,8 +246,10 @@ mod tests {
 
     fn heading(text: &str) -> HeadingFact {
         HeadingFact {
+            start: 0,
             level: 2,
             text: text.into(),
+            dynamic: false,
             line: NonZeroU32::new(1),
         }
     }

@@ -220,13 +220,34 @@ fn parse_attribute_value(source: &str, cursor: usize) -> Option<(AttrValue<'_>, 
     ))
 }
 
-/// Visit each valid opening tag in source order. Only unmatched names and
-/// the current attribute buffer are live. Text, comments and expressions
-/// require no owned nodes, including in very deeply nested documents.
+/// Consumers such as rendered HTML checks only need opening tags.
 pub(crate) fn scan_template<'s>(
     source: &'s str,
     warnings: &mut Vec<ParseWarning>,
     mut visit: impl FnMut(&Element<'s>),
+) {
+    scan_markup(source, warnings, |_, event| {
+        if let Markup::Open(tag) = event {
+            visit(tag);
+        }
+    });
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Markup<'a, 's> {
+    Open(&'a Element<'s>),
+    /// Only emitted for a matching close, never for a stray tag or EOF.
+    Close(&'s str),
+    /// Comments, expressions and raw text cannot introduce headings or images.
+    Opaque,
+}
+
+/// Ordered, disjoint spans leave the original text between events available
+/// to consumers. Only unmatched names and the current attributes stay live.
+pub(crate) fn scan_markup<'s>(
+    source: &'s str,
+    warnings: &mut Vec<ParseWarning>,
+    mut visit: impl FnMut(Span, Markup<'_, 's>),
 ) {
     let mut stack: Vec<&str> = Vec::new();
     let mut attributes = Vec::new();
@@ -239,6 +260,7 @@ pub(crate) fn scan_template<'s>(
             if let Some((name, end)) = detect_close_tag(source, start) {
                 if stack.last() == Some(&name) {
                     stack.pop();
+                    visit(Span::new(start, end), Markup::Close(name));
                 } else {
                     warnings.push(ParseWarning::StrayCloseTag { name: name.into() });
                 }
@@ -252,6 +274,7 @@ pub(crate) fn scan_template<'s>(
         }
         if bytes[start] == b'{' {
             if let Some(end) = match_braced(bytes, start) {
+                visit(Span::new(start, end), Markup::Opaque);
                 cursor = end;
             }
             continue;
@@ -259,17 +282,19 @@ pub(crate) fn scan_template<'s>(
         if source[start..].starts_with("<!--") {
             if let Some(end) = memchr::memmem::find(&bytes[start + 4..], b"-->") {
                 cursor = start + 4 + end + 3;
+                visit(Span::new(start, cursor), Markup::Opaque);
             }
             continue;
         }
         let Some((tag, end)) = parse_element(source, start, std::mem::take(&mut attributes)) else {
             continue;
         };
-        visit(&tag);
+        visit(tag.open_tag_span, Markup::Open(&tag));
         cursor = end;
         if !tag.self_closing && !tag.kind.is_void() {
             if tag.kind.is_raw_text() {
                 cursor = raw_text_end(source, end, tag.name, warnings);
+                visit(Span::new(end, cursor), Markup::Opaque);
             } else {
                 stack.push(tag.name);
             }

@@ -3,7 +3,10 @@
 
 use std::num::NonZeroU32;
 
-use crate::{facts::Presence, span::Span};
+use crate::{
+    facts::{Presence, UnknownReason},
+    span::Span,
+};
 
 use super::{
     offset::LineCursor,
@@ -12,11 +15,53 @@ use super::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ImageTagFact {
-    pub(crate) has_width: bool,
-    pub(crate) has_height: bool,
+    pub(crate) width: Presence,
+    pub(crate) height: Presence,
     pub(crate) nonempty_alt: Presence,
     pub(crate) line: Option<NonZeroU32>,
     pub(crate) span: Span,
+}
+
+pub(super) fn mdx_image_fact(
+    element: &super::template::Element<'_>,
+    lines: &mut LineCursor<'_>,
+) -> ImageTagFact {
+    let mut image = ImageTagFact {
+        width: Presence::Absent,
+        height: Presence::Absent,
+        nonempty_alt: Presence::Absent,
+        line: lines.at(element.open_tag_span.start),
+        span: element.open_tag_span,
+    };
+    let dynamic = Presence::Unknown(UnknownReason::Dynamic);
+    for attribute in &element.attributes {
+        let (name, value) = match attribute {
+            AttributeOrSpread::Spread(_) => {
+                image.width = image.width.merge(dynamic);
+                image.height = image.height.merge(dynamic);
+                image.nonempty_alt = dynamic;
+                continue;
+            }
+            AttributeOrSpread::Shorthand(slot) => (slot.raw, None),
+            AttributeOrSpread::Attribute(attr) => (attr.name, Some(&attr.value)),
+        };
+        match name {
+            "width" => image.width = Presence::Present,
+            "height" => image.height = Presence::Present,
+            // A later JSX attribute can override the value from a spread.
+            "alt" => {
+                image.nonempty_alt = match value {
+                    Some(AttrValue::StringLit { content, .. }) => {
+                        Presence::known(!content.trim().is_empty())
+                    }
+                    Some(AttrValue::None) => Presence::Absent,
+                    Some(AttrValue::Expression(_)) | None => dynamic,
+                }
+            }
+            _ => {}
+        }
+    }
+    image
 }
 
 /// One use of an image component imported from `astro:assets`.
@@ -95,6 +140,7 @@ fn mark_image_attribute(fact: &mut ComponentImageFact, name: &str, value: Option
     }
 }
 
+/// Plain Markdown permits literal braces and has no MDX expression syntax.
 pub(super) fn extract_image_tags(body: &str, body_offset: usize) -> Vec<ImageTagFact> {
     let bytes = body.as_bytes();
     let mut lines = LineCursor::new(body);
@@ -116,8 +162,8 @@ pub(super) fn extract_image_tags(body: &str, body_offset: usize) -> Vec<ImageTag
         let contents = &body[cursor..cursor + close_offset];
 
         images.push(ImageTagFact {
-            has_width: tag_has_attribute(contents, "width"),
-            has_height: tag_has_attribute(contents, "height"),
+            width: Presence::known(tag_has_attribute(contents, "width")),
+            height: Presence::known(tag_has_attribute(contents, "height")),
             nonempty_alt: Presence::known(
                 tag_attribute_value(contents, "alt").is_some_and(|alt| !alt.trim().is_empty()),
             ),
@@ -132,7 +178,6 @@ pub(super) fn extract_image_tags(body: &str, body_offset: usize) -> Vec<ImageTag
 }
 
 /// Skips quoted and `{...}` values so attribute *values* aren't matched as names.
-/// Known gap: Astro shorthand `<img {width} />` is missed (treated as opaque). OK for v1.
 fn tag_has_attribute(contents: &str, name: &str) -> bool {
     tag_attribute_value(contents, name).is_some()
 }
@@ -236,14 +281,47 @@ fn braced_end(bytes: &[u8], start: usize) -> (usize, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::astro::tests::mdx;
+
+    #[test]
+    fn mdx_image_values_and_spreads_preserve_uncertainty_in_source_order() {
+        let source = concat!(
+            "説明\r\n<img alt='a > b' width={w} height='20'/>\r\n",
+            "<img alt={x > y ? a : b} {width} data-height='5' />\n",
+            "<img width='10' alt='' {...props} />\n",
+            "<img {...props} height='20' alt=' ' />\n",
+            "<img {alt} />",
+        );
+        let images = mdx(source).images;
+        let unknown = Presence::Unknown(UnknownReason::Dynamic);
+        let facts: Vec<_> = images
+            .iter()
+            .map(|img| (img.width, img.height, img.nonempty_alt))
+            .collect();
+        assert_eq!(
+            facts,
+            [
+                (Presence::Present, Presence::Present, Presence::Present),
+                (Presence::Present, Presence::Absent, unknown),
+                (Presence::Present, unknown, unknown),
+                (unknown, Presence::Present, Presence::Absent),
+                (Presence::Absent, Presence::Absent, unknown),
+            ]
+        );
+        assert_eq!(images[1].line.unwrap().get(), 3);
+        assert_eq!(
+            images[1].span.slice(source),
+            "<img alt={x > y ? a : b} {width} data-height='5' />"
+        );
+    }
 
     #[test]
     fn image_tag_with_width_and_height_records_both() {
         let source = "<img src=\"x\" width=\"100\" height=\"200\" />";
         let images = extract_image_tags(source, 0);
         assert_eq!(images.len(), 1);
-        assert!(images[0].has_width);
-        assert!(images[0].has_height);
+        assert_eq!(images[0].width, Presence::Present);
+        assert_eq!(images[0].height, Presence::Present);
         assert_eq!(images[0].span.slice(source), source);
     }
 
@@ -252,8 +330,8 @@ mod tests {
         let source = "<img src=\"x\" />";
         let images = extract_image_tags(source, 0);
         assert_eq!(images.len(), 1);
-        assert!(!images[0].has_width);
-        assert!(!images[0].has_height);
+        assert_eq!(images[0].width, Presence::Absent);
+        assert_eq!(images[0].height, Presence::Absent);
     }
 
     #[test]
@@ -261,8 +339,9 @@ mod tests {
         let source = "<img alt=\"width 100\" src=\"x\" />";
         let images = extract_image_tags(source, 0);
         assert_eq!(images.len(), 1);
-        assert!(
-            !images[0].has_width,
+        assert_eq!(
+            images[0].width,
+            Presence::Absent,
             "`width` inside a quoted attribute value must not register"
         );
     }
@@ -272,11 +351,12 @@ mod tests {
         let source = "<img data-width=\"100\" data-height=\"200\" src=\"x\" />";
         let images = extract_image_tags(source, 0);
         assert_eq!(images.len(), 1);
-        assert!(
-            !images[0].has_width,
+        assert_eq!(
+            images[0].width,
+            Presence::Absent,
             "`data-width` must not satisfy the `width` attribute check"
         );
-        assert!(!images[0].has_height);
+        assert_eq!(images[0].height, Presence::Absent);
     }
 
     #[test]
@@ -284,8 +364,8 @@ mod tests {
         let source = "<img src={src} width={w} height={h} />";
         let images = extract_image_tags(source, 0);
         assert_eq!(images.len(), 1);
-        assert!(images[0].has_width);
-        assert!(images[0].has_height);
+        assert_eq!(images[0].width, Presence::Present);
+        assert_eq!(images[0].height, Presence::Present);
     }
 
     #[test]
@@ -303,20 +383,13 @@ mod tests {
         assert_eq!(images[0].span.end, 100 + body.len());
     }
 
-    fn images(source: &str, locals: &[&str]) -> Vec<ComponentImageFact> {
-        let imports = [super::super::imports::ImportFact {
-            source: "astro:assets".into(),
-            local_names: locals.iter().copied().map(Box::from).collect(),
-            span: Span::empty(0),
-            line: None,
-        }];
-        super::super::scan_mdx(source, &imports, &mut vec![], &mut vec![]).component_images
-    }
-
     #[test]
     fn component_image_extraction_matches_renamed_imports_and_reads_attributes() {
         let source = "<Img src=\"/x.png\" {width} height={h} alt=\"a\" />";
-        let facts = images(source, &["Img"]);
+        let facts = mdx(&format!(
+            "import {{Image as Img}} from 'astro:assets';\n{source}"
+        ))
+        .component_images;
 
         assert_eq!(facts.len(), 1);
         let fact = &facts[0];
@@ -330,7 +403,8 @@ mod tests {
     #[test]
     fn component_image_extraction_marks_spread_and_expression_src() {
         let source = "<Image {...props} /><Image src={hero} />";
-        let facts = images(source, &["Image"]);
+        let facts =
+            mdx(&format!("import {{Image}} from 'astro:assets';\n{source}")).component_images;
 
         assert_eq!(facts.len(), 2);
         assert!(facts[0].has_spread);
@@ -341,8 +415,9 @@ mod tests {
     fn component_image_extraction_ignores_components_not_from_astro_assets() {
         let source = "<Card src=\"/x.png\" /><Image src=\"/y.png\" />";
 
-        assert!(images(source, &[]).is_empty());
-        let facts = images(source, &["Image"]);
+        assert!(mdx(source).component_images.is_empty());
+        let facts =
+            mdx(&format!("import {{Image}} from 'astro:assets';\n{source}")).component_images;
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].component.as_ref(), "Image");
     }

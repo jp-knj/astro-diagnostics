@@ -119,13 +119,22 @@ masked MDX lines to the import collector. This keeps inline code in heading
 text and skips code examples when extracting imports. A multiline import
 retains its starting line and spans through the end of its last line.
 
-The template scanner visits opening tags in source order. It borrows names
-and values from the input, reuses an attribute buffer and tracks unclosed
-tags on an explicit stack. A single line cursor counts newlines between
-successive spans for islands, component images and attribute links. Only
-imported tags need call records for later prop and interaction analysis.
+The template scanner visits opening tags, matched closing tags and opaque
+regions in source order. It borrows names and values from the input, reuses
+an attribute buffer and tracks unclosed tags on an explicit stack. MDX
+collects headings, images, islands and attribute links with one line cursor.
+Only imported tags need call records for later prop and interaction analysis.
 Rendered HTML uses the same scanner for links and IDs. Neither path retains
 a document tree or copies prose into text nodes.
+
+MDX combines ATX and HTML headings by their opening byte offsets. An ATX
+marker inside an attribute, comment, expression or raw text is ignored.
+HTML heading text comes from the original source between markup spans.
+Dynamic headings still contribute a level, but an uncertain slug or ID
+prevents a missing-fragment warning. Image dimensions use the same presence
+checks as Astro. A spread can supply missing attributes, and an explicit
+`alt` after a spread determines the final value. Plain Markdown keeps its
+own image extraction because braces there can be literal prose.
 
 ### Route index and absolute links
 
