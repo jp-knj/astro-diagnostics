@@ -719,7 +719,13 @@ fn phase<'a>(
 }
 
 fn validate_timings(p: &astro_diagnostics::profile::Phase) {
-    assert!(p.children.iter().map(|c| c.wall_ns).sum::<u64>() <= p.wall_ns);
+    let child_ns = p.children.iter().map(|c| c.wall_ns).sum::<u64>();
+    if p.name == "prepare" {
+        assert_eq!(p.work_ns, Some(child_ns));
+        assert!(p.children.iter().all(|c| c.wall_ns <= p.wall_ns));
+    } else {
+        assert!(child_ns <= p.wall_ns);
+    }
     for child in &p.children {
         validate_timings(child);
     }
@@ -752,6 +758,131 @@ fn validate_timings(p: &astro_diagnostics::profile::Phase) {
         assert_eq!(p.work_ns, Some(p.rules.iter().map(|r| r.wall_ns).sum()));
         assert!(p.rules.iter().all(|r| r.wall_ns <= p.wall_ns));
     }
+}
+
+fn verify_profiled_diff(
+    base: &App,
+    head: &App,
+    threads: usize,
+) -> astro_diagnostics::profile::Phase {
+    let expected = diff_reports(&base.check(), &head.check());
+    let request = DiffRequest {
+        base: base.0.clone(),
+        head: head.0.clone(),
+        options: CheckOptions::default(),
+    };
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .unwrap();
+    let measured = pool.install(|| astro_diagnostics::profile::diff(&request).unwrap());
+    assert_eq!(
+        render_diff_json(&measured.value),
+        render_diff_json(&expected)
+    );
+    assert_eq!(measured.profile.threads, threads);
+    validate_timings(&measured.profile.root);
+    measured.profile.root
+}
+
+#[test]
+fn diff_profiles_both_checkouts_and_reuses_unchanged_bindings() {
+    let base = App::new();
+    let head = App::new();
+    for app in [&base, &head] {
+        app.write(
+            "tsconfig.json",
+            r#"{"compilerOptions":{"paths":{"ui":["./src/Card.astro"]}}}"#,
+        );
+        app.write(
+            "src/view.mdx",
+            "import Card from 'ui';\n\n<Card title='Hi' />",
+        );
+        app.write("src/guide.md", "# Hello");
+    }
+    head.write("src/guide.md", "# New\n[link](./missing.md)");
+    for threads in [1, 4] {
+        let root = verify_profiled_diff(&base, &head, threads);
+        let prepare = phase(&root, "prepare");
+        assert_eq!(
+            prepare.children.iter().map(|p| p.name).collect::<Vec<_>>(),
+            ["base_open", "head_discovery"]
+        );
+        let refresh = phase(&root, "head_refresh");
+        assert_eq!(refresh.counts["reparsed"], 1);
+        assert_eq!(refresh.counts["evaluated"], 0);
+        let sources = phase(refresh, "sources");
+        assert_eq!(sources.counts["reused"], 6);
+        assert!(sources
+            .files
+            .windows(2)
+            .all(|pair| pair[0].path < pair[1].path));
+        let analysis = phase(phase(&root, "head_check"), "analysis");
+        assert_eq!(phase(analysis, "rules").caches["components"].builds, 0);
+    }
+}
+
+#[test]
+fn diff_checks_alias_targets_in_each_app_before_reusing_links() {
+    let base = App::new();
+    let head = App::new();
+    let card = r#"{"compilerOptions":{"paths":{"ui":["./src/Card.astro"]}}}"#;
+    for app in [&base, &head] {
+        fs::create_dir_all(app.0.join("nested/src")).unwrap();
+        app.write("nested/astro.config.ts", "export default {};");
+        app.write(
+            "nested/src/Card.astro",
+            "---\ninterface Props { title?: string }\n---\n<slot/>",
+        );
+        app.write("nested/src/other.astro", "<aside/>");
+        app.write(
+            "nested/src/page.astro",
+            "---\nimport Card from './Card.astro';\n---\n<Card/>",
+        );
+        for prefix in ["", "nested/"] {
+            app.write(&format!("{prefix}tsconfig.json"), card);
+            app.write(
+                &format!("{prefix}src/one.mdx"),
+                "import Card from 'ui';\n\n<Card title='Hello' />",
+            );
+        }
+    }
+    head.write(
+        "nested/tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"ui":["./src/other.astro"]}}}"#,
+    );
+    assert_ne!(
+        base.check().diagnostics.len(),
+        head.check().diagnostics.len()
+    );
+    let root = verify_profiled_diff(&base, &head, 4);
+    let refresh = phase(&root, "head_refresh");
+    assert_eq!(refresh.counts["reparsed"], 0);
+    assert!(refresh.counts["evaluated"] > 0);
+}
+
+#[test]
+fn diff_preserves_base_errors_when_head_discovery_fails() {
+    let base = App::new();
+    let request = DiffRequest {
+        base: base.0.clone(),
+        head: base.0.join("missing"),
+        options: CheckOptions {
+            include: vec!["[".into()],
+            ..CheckOptions::default()
+        },
+    };
+    assert!(matches!(
+        diff(&request),
+        Err(astro_diagnostics::Error::Analysis(_))
+    ));
+    let missing = DiffRequest {
+        base: base.0.join("missing-base"),
+        options: CheckOptions::default(),
+        ..request
+    };
+    assert!(matches!(astro_diagnostics::profile::diff(&missing),
+        Err(astro_diagnostics::Error::Io {path, ..}) if path == missing.base));
 }
 
 #[test]

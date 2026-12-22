@@ -128,6 +128,17 @@ pub(crate) fn elapsed(start: Instant) -> u64 {
 pub(crate) struct Recorder<'a>(pub(crate) Option<&'a mut Phase>);
 
 impl Recorder<'_> {
+    fn timed<T>(name: &'static str, run: impl FnOnce(&mut Recorder<'_>) -> T) -> (T, Phase) {
+        let mut child = Phase {
+            name,
+            ..Phase::default()
+        };
+        let start = Instant::now();
+        let result = run(&mut Recorder(Some(&mut child)));
+        child.wall_ns = elapsed(start);
+        (result, child)
+    }
+
     pub(crate) fn phase<T>(
         &mut self,
         name: &'static str,
@@ -136,15 +147,33 @@ impl Recorder<'_> {
         let Some(parent) = &mut self.0 else {
             return run(self);
         };
-        let mut child = Phase {
-            name,
-            ..Phase::default()
-        };
-        let start = Instant::now();
-        let result = run(&mut Recorder(Some(&mut child)));
-        child.wall_ns = elapsed(start);
+        let (result, child) = Self::timed(name, run);
         parent.children.push(child);
         result
+    }
+
+    /// Run two independent operations on the current pool. Each branch owns
+    /// its profile, and the parent records both in a stable order.
+    pub(crate) fn join<A: Send, B: Send>(
+        &mut self,
+        left_name: &'static str,
+        left: impl FnOnce(&mut Recorder<'_>) -> A + Send,
+        right_name: &'static str,
+        right: impl FnOnce(&mut Recorder<'_>) -> B + Send,
+    ) -> (A, B) {
+        let Some(parent) = &mut self.0 else {
+            return rayon::join(
+                || left(&mut Recorder::default()),
+                || right(&mut Recorder::default()),
+            );
+        };
+        let ((a, first), (b, second)) = rayon::join(
+            || Self::timed(left_name, left),
+            || Self::timed(right_name, right),
+        );
+        parent.work_ns = Some(first.wall_ns + second.wall_ns);
+        parent.children.extend([first, second]);
+        (a, b)
     }
 
     pub(crate) fn count(&mut self, name: &'static str, value: usize) {

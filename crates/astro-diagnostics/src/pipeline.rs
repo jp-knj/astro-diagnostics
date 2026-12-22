@@ -10,11 +10,18 @@ pub(crate) fn check(request: &CheckRequest, r: &mut Recorder<'_>) -> Result<Chec
 }
 
 pub(crate) fn diff(request: &DiffRequest, r: &mut Recorder<'_>) -> Result<DiffReport, Error> {
-    let mut session = r.phase("base_open", |r| {
-        crate::WorkspaceSession::open_with(&request.base, r)
-    })?;
+    let (session, head_workspace) = r.phase("prepare", |r| {
+        r.join(
+            "base_open",
+            |r| crate::WorkspaceSession::open_with(&request.base, r),
+            "head_discovery",
+            |_| repo::load_workspace(&request.head),
+        )
+    });
+    // Preserve base error precedence even if head discovery failed first.
+    let mut session = session?;
     let base = r.phase("base_check", |r| session.check_with(&request.options, r))?;
-    let head_workspace = r.phase("head_discovery", |_| repo::load_workspace(&request.head))?;
+    let head_workspace = head_workspace?;
     r.phase("head_refresh", |r| {
         session.refresh_workspace(head_workspace, r)
     });
