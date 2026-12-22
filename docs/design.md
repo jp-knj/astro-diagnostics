@@ -198,17 +198,34 @@ source records, module links, MDX imports, component evidence and fragment
 dependencies. Reindexing assigns fresh IDs and discards old diagnostic
 dependencies. API callers still use workspace-relative paths.
 
+Each link pass caches module lookups by importing directory and specifier.
+In a single app, all directories share non-relative lookups. The cache
+borrows the path and specifier and stores a file ID or the reason resolution failed.
+It expires at the end of the pass, so a newly added file can resolve a
+missing import or make a previous match ambiguous. Export resolution
+tracks cycles by file ID and export name.
+
+Each MDX page keeps one link per import in source order. A local link
+holds the definition's file ID and span or a resolution error. External
+imports keep their slot empty. Component usage and unused-import checks
+read these links alongside the parsed imports. Replacing the imports
+replaces the whole list, including when the last import disappears.
+
 `callers` and `references_to` each build a reverse index on the first query.
 The indexes belong to one immutable snapshot. Calls return elements in
 source order, and references exclude the definition itself. A CLI check
 does not allocate either reverse index.
 
-Rayon workers extract per-file facts and run rules over shared immutable
-inputs. Fragment checks share a lazily initialized anchor set per target,
+Rayon workers extract per-file facts. Recursive evaluation visits recipes
+in source order to keep cycle and depth-limit decisions deterministic.
+Once values are fixed, workers can assemble attributes, headings and
+links independently for each changed file. Rules share immutable inputs.
+Fragment checks share a lazily initialized anchor set per target,
 including pages outside the report filters. A case-insensitive lookup table
 is built only when a fragment misses the exact set on a fully understood
-page. A one-shot check or diff releases large batches of page facts on the
-worker pool. Ordered inputs and a final sort determine report order.
+page. A one-shot check or diff releases large batches of page facts,
+native files, link tables and expression recipes on the worker pool.
+Ordered inputs and a final sort determine report order.
 Hash maps are used for lookup.
 
 ### Incremental analysis
@@ -224,9 +241,7 @@ unchanged parses within the same app.
 For an ordinary source edit, the session follows imports and re-exports
 back to their consumers, including imports of previously missing bindings.
 It relinks affected MDX imports and reevaluates static values in affected
-modules. In a single app, MDX pages can share the default target of a
-TypeScript alias during one link pass. Relative imports always resolve from
-the importing page. If a consumer starts or stops mutating an imported
+modules. If a consumer starts or stops mutating an imported
 object, its producer and other consumers also need new values.
 
 The evaluator counts references that can mutate an object or pass it to

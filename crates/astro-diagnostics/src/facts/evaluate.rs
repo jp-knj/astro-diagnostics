@@ -227,12 +227,18 @@ pub(super) fn selected(ws: &mut WorkspaceAnalysis, dirty: &[bool]) {
         visiting: BTreeSet::new(),
         cache: ws.files.iter().map(|_| BTreeMap::new()).collect(),
     };
+    let mut changed_count = 0;
     for (id, file) in ws.files.iter().enumerate() {
         if !dirty[id] {
             continue;
         }
+        changed_count += 1;
         for &span in ws.recipes[id].keys() {
-            evaluator.value(id, span, 0);
+            // Top-level results are consumed by assemble, so populate the
+            // cache without cloning the complete value for a discarded return.
+            if !evaluator.cache[id].contains_key(&span) {
+                evaluator.populate(id, span, 0).expect("root recipe");
+            }
         }
         for binding in file
             .module
@@ -246,12 +252,23 @@ pub(super) fn selected(ws: &mut WorkspaceAnalysis, dirty: &[bool]) {
         }
     }
     let cache = evaluator.cache;
-    for ((f, values), &changed) in ws.files.iter_mut().zip(cache).zip(dirty) {
-        if !changed {
-            continue;
+    let finish = |((f, values), &changed): ((&mut FileFacts, _), &bool)| {
+        if changed {
+            f.values = values;
+            assemble(f);
         }
-        f.values = values;
-        assemble(f);
+    };
+    // Keep recursive evaluation in source order (cycles and depth limits).
+    // Once all values are fixed, rendering attributes is file-local.
+    if parallel_batch(changed_count) {
+        use rayon::prelude::*;
+        ws.files
+            .par_iter_mut()
+            .zip(cache)
+            .zip(dirty)
+            .for_each(finish);
+    } else {
+        ws.files.iter_mut().zip(cache).zip(dirty).for_each(finish);
     }
 }
 
@@ -292,17 +309,21 @@ impl Evaluator<'_> {
         if let Some(value) = self.cache[file].get(&span) {
             return value.clone();
         }
+        match self.populate(file, span, depth) {
+            Ok(()) => self.cache[file][&span].clone(),
+            Err(reason) => Unknown(reason),
+        }
+    }
+    fn populate(&mut self, file: usize, span: Span, depth: usize) -> Result<(), UnknownReason> {
         if depth > 64 {
-            return Unknown(Limit);
+            return Err(Limit);
         }
         // A lookup from another module must not add a synthetic value to
         // this file. Explicit import values are recorded separately.
-        let Some(expr) = self.ws.recipes[file].get(&span) else {
-            return Unknown(Unresolved);
-        };
+        let expr = self.ws.recipes[file].get(&span).ok_or(Unresolved)?;
         let site = (file, span);
         if !self.visiting.insert(site) {
-            return Unknown(UnknownReason::Cycle);
+            return Err(UnknownReason::Cycle);
         }
         let mut result = self.expr(file, expr, depth);
         if matches!(result, Object(_) | PartialObject { .. })
@@ -311,8 +332,8 @@ impl Evaluator<'_> {
             result = Unknown(UnknownReason::MutatedOrEscaped);
         }
         self.visiting.remove(&site);
-        self.cache[file].insert(span, result.clone());
-        result
+        self.cache[file].insert(span, result);
+        Ok(())
     }
     fn expr(&mut self, file: usize, expr: &Expr, depth: usize) -> StaticValue {
         if depth > 64 {

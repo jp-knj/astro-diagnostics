@@ -1,9 +1,9 @@
 use rayon::prelude::*;
-use std::path::PathBuf;
 
 use crate::{
     analysis::{has_file_derived_route, AnalyzedFile, RuleContext},
     astro::{percent_decode, AnchorSet, AnchorVerdict, LinkFact, LinkTarget},
+    facts::FileId,
     Diagnostic, Severity,
 };
 
@@ -87,21 +87,26 @@ pub(crate) fn broken_link_fragment(
                 .links
                 .iter()
                 .filter_map(|link| {
-                    let (target_path, raw_fragment) = fragment_target(context, entry, link)?;
+                    let (target, raw_fragment) = fragment_target(context, entry, link)?;
                     let fragment = percent_decode(raw_fragment)?;
                     if fragment.is_empty() {
                         return None;
                     }
                     // Excluded pages are still valid targets. Derive the anchors
                     // once per target revision, shared across workers and checks.
-                    let (facts, source) = context.file_facts(&target_path)?;
+                    let facts = context.facts.markdown(target)?;
                     if !facts.parse_warnings.is_empty() {
                         return None;
                     }
                     let set = crate::profile::cached(
                         &facts.anchors,
                         context.caches.as_ref().map(|c| &c.anchors),
-                        || Box::new(AnchorSet::build(&facts.headings, source)),
+                        || {
+                            Box::new(AnchorSet::build(
+                                &facts.headings,
+                                context.facts.source(target).expect("page source"),
+                            ))
+                        },
                     );
                     if set.verdict(&fragment) != AnchorVerdict::Missing {
                         return None;
@@ -117,7 +122,7 @@ pub(crate) fn broken_link_fragment(
                         format!(
                             "Link fragment `#{fragment}` does not match any heading or \
                          anchor id in `{}`.",
-                            target_path.display()
+                            context.page(target).file.relative_path.display()
                         ),
                         "Fix the fragment or add the missing heading/id, or silence with \
                      `<!-- astro-diagnostics-ignore broken-link-fragment -->`.",
@@ -155,11 +160,11 @@ pub(in crate::analysis) fn fragment_target<'l>(
     context: &crate::analysis::AnalysisContext<'_>,
     entry: &AnalyzedFile<'_>,
     link: &'l LinkFact,
-) -> Option<(PathBuf, &'l str)> {
+) -> Option<(FileId, &'l str)> {
     match &link.target {
         LinkTarget::Anchor(raw) => {
             let fragment = raw.trim_start_matches('#');
-            Some((entry.file.relative_path.clone(), fragment))
+            Some((entry.id, fragment))
         }
         LinkTarget::Relative(raw) => {
             let (path_part, fragment) = raw.split_once('#')?;
@@ -167,12 +172,9 @@ pub(in crate::analysis) fn fragment_target<'l>(
             if clean.is_empty() {
                 return None;
             }
-            let target = context.resolve_relative_doc_path(&entry.file.relative_path, clean)?;
-            let is_markdown = target
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext == "md" || ext == "mdx");
-            is_markdown.then_some((target, fragment))
+            let target = context.resolve_relative_doc(&entry.file.relative_path, clean)?;
+            context.facts.markdown(target)?;
+            Some((target, fragment))
         }
         LinkTarget::Absolute(_) | LinkTarget::External(_) => None,
     }

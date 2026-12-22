@@ -47,10 +47,11 @@ pub(crate) fn unused_local_import(
                 }
             }
             PageView::Markdown(page) => {
-                for import in &page.imports {
-                    if !local(&import.source) {
-                        continue;
-                    }
+                for (import, _) in context
+                    .facts
+                    .analysis
+                    .local_mdx_imports(entry.id, &page.imports)
+                {
                     let unused = crate::profile::cached(&page.unused_imports, counter, || {
                         page.imports
                             .iter()

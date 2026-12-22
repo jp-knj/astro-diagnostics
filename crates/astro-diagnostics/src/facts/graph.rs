@@ -2,6 +2,7 @@
 use super::*;
 use crate::{
     analysis::resolve::{collect_import_aliases, ImportAlias, ModuleResolver},
+    astro::imports::ImportFact,
     repo::{load_workspace, Workspace},
 };
 use std::{
@@ -47,6 +48,7 @@ impl FileIndex {
 }
 
 type Target = Result<Resolution, UnknownReason>;
+type MdxTarget = Result<(FileId, Span), UnknownReason>;
 
 #[derive(Debug, Default)]
 pub(super) struct FileLinks {
@@ -66,7 +68,9 @@ pub struct WorkspaceAnalysis {
     pub(super) escapes: evaluate::EscapeIndex,
     pub(crate) index: FileIndex,
     pub(super) links: Vec<FileLinks>,
-    pub(super) mdx_imports: HashMap<FileId, HashMap<String, Target>>,
+    // One entry per import in source order. External imports have no target,
+    // while failed local lookups retain the reason for conservative diagnostics.
+    mdx_imports: Vec<Box<[Option<MdxTarget>]>>,
     references: OnceLock<HashMap<Location, Vec<Location>>>,
     callers: OnceLock<HashMap<Location, Vec<(usize, usize)>>>,
 }
@@ -96,8 +100,21 @@ impl WorkspaceAnalysis {
         }
     }
     pub(crate) fn discard_update_state(&mut self) {
-        self.recipes = Vec::new();
+        use rayon::prelude::*;
+        let recipes = std::mem::take(&mut self.recipes);
+        if parallel_batch(recipes.len()) {
+            recipes.into_par_iter().for_each(drop);
+        }
         self.escapes = evaluate::EscapeIndex::default();
+    }
+    pub(crate) fn release(mut self) {
+        use rayon::prelude::*;
+        if parallel_batch(self.files.len()) {
+            if !self.recipes.is_empty() {
+                self.discard_update_state();
+            }
+            self.files.into_par_iter().zip_eq(self.links).for_each(drop);
+        }
     }
     pub fn files(&self) -> impl Iterator<Item = &FileFacts> {
         self.files.iter()
@@ -108,7 +125,10 @@ impl WorkspaceAnalysis {
     /// Resolve an identifier, import binding, named export or opening tag name.
     pub fn resolve(&self, path: &Path, span: Span) -> Result<&Resolution, UnknownReason> {
         let id = self.index.module(path).ok_or(UnknownReason::Unresolved)?;
-        self.links[id]
+        self.resolve_id(FileId(id), span)
+    }
+    pub(crate) fn resolve_id(&self, id: FileId, span: Span) -> Result<&Resolution, UnknownReason> {
+        self.links[id.0]
             .targets
             .get(&span)
             .ok_or(UnknownReason::Unresolved)?
@@ -163,15 +183,23 @@ impl WorkspaceAnalysis {
             (file.path.as_path(), &file.elements[el])
         })
     }
-    /// Missing entries are external imports. Keep failed local lookups so
-    /// component rules can still account for unresolved bindings.
-    pub(crate) fn mdx_import(&self, id: FileId, source: &str) -> Option<&Target> {
-        self.mdx_imports.get(&id)?.get(source)
+    pub(crate) fn local_mdx_imports<'a>(
+        &'a self,
+        id: FileId,
+        imports: &'a [ImportFact],
+    ) -> impl Iterator<Item = (&'a ImportFact, MdxTarget)> {
+        let targets = self.mdx_imports.get(id.0).map_or(&[][..], AsRef::as_ref);
+        debug_assert_eq!(imports.len(), targets.len());
+        imports
+            .iter()
+            .zip(targets)
+            .filter_map(|(import, &target)| target.map(|result| (import, result)))
     }
+
     pub(crate) fn link<'a>(
         &mut self,
         workspace: &Workspace,
-        mdx: impl Iterator<Item = (FileId, &'a Path, &'a str)>,
+        mdx: impl Iterator<Item = (FileId, &'a Path, &'a [ImportFact])>,
         r: &mut crate::profile::Recorder<'_>,
     ) {
         r.phase("resolve", |_| {
@@ -187,32 +215,31 @@ impl WorkspaceAnalysis {
     pub(super) fn relink<'a>(
         &mut self,
         workspace: &Workspace,
-        mdx: impl Iterator<Item = (FileId, &'a Path, &'a str)>,
+        mdx: impl Iterator<Item = (FileId, &'a Path, &'a [ImportFact])>,
         ids: impl Iterator<Item = usize>,
     ) {
         self.references.take();
         self.callers.take();
-        let resolver = ModuleResolver {
-            workspace,
-            import_aliases: &self.import_aliases,
-            paths: &self.index,
-        };
+        let resolver = ModuleResolver::new(workspace, &self.import_aliases, &self.index);
         let mut linker = Linker {
             files: &self.files,
             resolver,
             cache: HashMap::new(),
-            mdx_aliases: HashMap::new(),
+            defaults: HashMap::new(),
             visiting: BTreeSet::new(),
         };
-        for (id, path, source) in mdx {
-            if !self.is_local_import(path, source) {
-                continue;
+        for (id, path, imports) in mdx {
+            if self.mdx_imports.is_empty() {
+                self.mdx_imports
+                    .resize_with(self.index.paths.len(), Box::default);
             }
-            let target = linker.mdx_default(path, source);
-            self.mdx_imports
-                .entry(id)
-                .or_default()
-                .insert(source.to_owned(), target);
+            self.mdx_imports[id.0] = imports
+                .iter()
+                .map(|import| {
+                    self.is_local_import(path, &import.source)
+                        .then(|| linker.mdx_default(path, &import.source))
+                })
+                .collect();
         }
         for id in ids {
             let f = &self.files[id];
@@ -246,7 +273,7 @@ impl WorkspaceAnalysis {
             if f.astro.is_some() {
                 links
                     .targets
-                    .insert(Span::empty(0), linker.resolve(path, "default"));
+                    .insert(Span::empty(0), linker.resolve(FileId(id), "default"));
             }
             for export in &f.module.exports {
                 // An export-star span stands for several distinct definitions.
@@ -254,7 +281,7 @@ impl WorkspaceAnalysis {
                     links
                         .targets
                         .entry(export.span)
-                        .or_insert_with(|| linker.resolve(path, &export.name));
+                        .or_insert_with(|| linker.resolve(FileId(id), &export.name));
                 }
             }
             for r in &f.module.references {
@@ -335,9 +362,9 @@ fn via(target: Target, location: Location) -> Target {
 struct Linker<'a> {
     files: &'a [FileFacts],
     resolver: ModuleResolver<'a>,
-    cache: HashMap<(PathBuf, String), Target>,
-    mdx_aliases: HashMap<String, Target>,
-    visiting: BTreeSet<(PathBuf, String)>,
+    cache: HashMap<(FileId, String), Target>,
+    defaults: HashMap<FileId, MdxTarget>,
+    visiting: BTreeSet<(FileId, String)>,
 }
 
 impl<'a> Linker<'a> {
@@ -353,54 +380,59 @@ impl<'a> Linker<'a> {
         binding: Option<&Target>,
         name: &str,
     ) -> Option<Target> {
-        let module = &self.file(&site.path)?.module;
-        if let Some(i) = module.imports.iter().find(|i| {
+        let file = self.file(&site.path)?;
+        if let Some(i) = file.module.imports.iter().find(|i| {
             i.bindings
                 .iter()
                 .any(|b| !b.type_only && b.span == site.span && b.exported == "*")
         }) {
-            return Some(via(self.import(&site.path, &i.source, name), site.clone()));
+            return Some(via(self.import(&file.path, &i.source, name), site.clone()));
         }
         let binding = binding?.as_ref().ok()?;
         let def = &binding.definition;
-        let source = self
-            .file(&def.path)?
+        let file = self.file(&def.path)?;
+        let source = file
             .module
             .exports
             .iter()
             .find(|e| e.span == def.span && e.local == "*" && e.name != "*")?
             .source
             .as_ref()?;
-        let mut result = via(self.import(&def.path, source, name), def.clone());
+        let mut result = via(self.import(&file.path, source, name), def.clone());
         if let Ok(resolution) = &mut result {
             resolution.via.splice(0..0, binding.via.iter().cloned());
         }
         Some(result)
     }
 
-    // Only a single app can share aliases by specifier alone. Relative
-    // imports still depend on the page directory. Keep this cache local
-    // to one link pass so edits and config changes invalidate it.
-    fn mdx_default(&mut self, path: &Path, source: &str) -> Target {
-        if self.resolver.workspace.apps.len() != 1 || source.starts_with('.') {
-            return self.import(path, source, "default");
+    // MDX consumers only need the definition, not the full re-export chain.
+    fn mdx_default(&mut self, path: &'a Path, source: &'a str) -> MdxTarget {
+        let module = self.resolver.resolve_module(path, source)?;
+        if let Some(&target) = self.defaults.get(&module) {
+            return target;
         }
-        if let Some(target) = self.mdx_aliases.get(source) {
-            return target.clone();
-        }
-        let target = self.import(path, source, "default");
+        let target = self.resolve(module, "default").map(|r| {
+            let def = r.definition;
+            (
+                self.resolver
+                    .paths
+                    .id(&def.path)
+                    .expect("linked definition"),
+                def.span,
+            )
+        });
         if !matches!(target, Err(UnknownReason::Cycle | UnknownReason::Limit)) {
-            self.mdx_aliases.insert(source.to_owned(), target.clone());
+            self.defaults.insert(module, target);
         }
         target
     }
 
-    fn import(&mut self, path: &Path, source: &str, name: &str) -> Target {
+    fn import(&mut self, path: &'a Path, source: &'a str, name: &str) -> Target {
         let next = self.resolver.resolve_module(path, source)?;
-        self.resolve(&next, name)
+        self.resolve(next, name)
     }
-    fn resolve(&mut self, path: &Path, name: &str) -> Target {
-        let key = (path.to_path_buf(), name.to_owned());
+    fn resolve(&mut self, id: FileId, name: &str) -> Target {
+        let key = (id, name.to_owned());
         if let Some(target) = self.cache.get(&key) {
             return target.clone();
         }
@@ -410,15 +442,16 @@ impl<'a> Linker<'a> {
         if !self.visiting.insert(key.clone()) {
             return Err(UnknownReason::Cycle);
         }
-        let result = self.find(path, name);
+        let result = self.find(id, name);
         self.visiting.remove(&key);
         if !matches!(result, Err(UnknownReason::Cycle | UnknownReason::Limit)) {
             self.cache.insert(key, result.clone());
         }
         result
     }
-    fn find(&mut self, path: &Path, name: &str) -> Target {
-        let file = self.file(path).ok_or(UnknownReason::Unresolved)?;
+    fn find(&mut self, id: FileId, name: &str) -> Target {
+        let file = &self.files[id.0];
+        let path = &file.path;
         if !file.server_complete() {
             return Err(if file.is_readable() {
                 UnknownReason::Syntax
@@ -481,7 +514,7 @@ impl<'a> Linker<'a> {
         for edge in m.exports.iter().filter(|e| e.name == "*" && !e.type_only) {
             let Some(src) = &edge.source else { continue };
             let next = self.resolver.resolve_module(path, src)?;
-            match via(self.resolve(&next, name), site(edge.span)) {
+            match via(self.resolve(next, name), site(edge.span)) {
                 Ok(target) => {
                     if found
                         .as_ref()

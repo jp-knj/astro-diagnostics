@@ -19,6 +19,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Keep small batches and sparse edits on the calling thread.
+pub(crate) fn parallel_batch(count: usize) -> bool {
+    count >= 128 && rayon::current_num_threads() > 1
+}
+
 /// Parse in memory. Imports are recorded but no filesystem lookup is attempted.
 pub fn analyze_file(path: &Path, source: &str) -> Result<FileFacts, Error> {
     extract::file(path, source, &mut crate::profile::FileClock::default()).map(evaluate::standalone)

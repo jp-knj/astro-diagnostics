@@ -6,9 +6,7 @@ use crate::{
         ComponentIndex, DiagnosticCache,
     },
     astro::{
-        facts::{
-            collect_session, extract_file, inventory, mdx_sources, Extracted, FileRecord, Page,
-        },
+        facts::{collect_session, extract_file, inventory, mdx_pages, Extracted, FileRecord, Page},
         FactsStore,
     },
     pipeline::check_facts,
@@ -18,7 +16,7 @@ use crate::{
 };
 use rayon::prelude::*;
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::BTreeSet,
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -255,39 +253,24 @@ impl WorkspaceSession {
         {
             return false;
         }
-        let before = ModuleResolver {
-            workspace: &self.workspace,
-            import_aliases: &ws.import_aliases,
-            paths: &ws.index,
-        };
-        let after = ModuleResolver {
-            workspace: next,
-            import_aliases: aliases,
-            paths: &ws.index,
-        };
-        let mut checked = HashSet::new();
+        let mut before = ModuleResolver::new(&self.workspace, &ws.import_aliases, &ws.index);
+        let mut after = ModuleResolver::new(next, aliases, &ws.index);
         let modules = ws.files.iter().flat_map(|file| {
             sources(file).map(move |source| (file.path.as_path(), source.as_str()))
         });
         modules
             .chain(
-                mdx_sources(
+                mdx_pages(
                     &self.workspace,
                     &self.store.records,
                     (0..self.store.records.len()).map(FileId),
                 )
-                .map(|(_, path, source)| (path, source)),
+                .flat_map(|(_, path, imports)| {
+                    imports.iter().map(move |i| (path, i.source.as_ref()))
+                }),
             )
             .all(|(path, source)| {
-                // As in the MDX linker, only non-relative specifiers in a
-                // single app are independent of the importing directory.
-                let scope = if next.apps.len() == 1 && !source.starts_with('.') {
-                    None
-                } else {
-                    path.parent()
-                };
-                !checked.insert((scope, source))
-                    || before.resolve_module(path, source) == after.resolve_module(path, source)
+                before.resolve_module(path, source) == after.resolve_module(path, source)
             })
     }
 
@@ -370,7 +353,7 @@ impl WorkspaceSession {
                     }
                     return None;
                 }
-                Some((id, extract_file(app, file, input, timer)))
+                Some((id, extract_file(file, input, timer)))
             })
         };
         r.files(positions.len(), |timings| match timings {
@@ -427,7 +410,6 @@ impl WorkspaceSession {
                 let page = after.expect("MDX facts");
                 if before.is_none_or(|prev| prev.imports != page.imports) {
                     self.importers = None;
-                    self.store.analysis.mdx_imports.remove(&id);
                     mdx.push(id);
                 }
             }
@@ -442,7 +424,7 @@ impl WorkspaceSession {
                 r.phase("resolve", |_| {
                     self.store.analysis.relink(
                         &self.workspace,
-                        mdx_sources(&self.workspace, &self.store.records, mdx),
+                        mdx_pages(&self.workspace, &self.store.records, mdx),
                         std::iter::empty(),
                     );
                 });
@@ -517,7 +499,6 @@ impl WorkspaceSession {
         }
         if all {
             self.importers = None;
-            ws.mdx_imports.clear();
             mdx.extend((0..self.store.records.len()).map(FileId));
             dirty.extend(0..ws.files.len());
         } else if !relink.is_empty() {
@@ -538,7 +519,7 @@ impl WorkspaceSession {
             mdx.dedup();
         }
         r.phase("resolve", |_| {
-            let imports = mdx_sources(&self.workspace, &self.store.records, mdx);
+            let imports = mdx_pages(&self.workspace, &self.store.records, mdx);
             ws.relink(&self.workspace, imports, dirty.iter().copied());
         });
 
@@ -618,26 +599,20 @@ fn dependents(
     ws: &WorkspaceAnalysis,
     pages: &[FileRecord],
 ) -> Vec<Importers> {
-    let resolver = ModuleResolver {
-        workspace,
-        import_aliases: &ws.import_aliases,
-        paths: &ws.index,
-    };
+    let mut resolver = ModuleResolver::new(workspace, &ws.import_aliases, &ws.index);
     let mut importers: Vec<_> = ws.files.iter().map(|_| Importers::default()).collect();
     for (id, file) in ws.files.iter().enumerate() {
         for source in sources(file) {
             if let Ok(target) = resolver.resolve_module(&file.path, source) {
-                importers[ws.index.module(&target).expect("resolved module")]
-                    .modules
-                    .push(id);
+                importers[target.0].modules.push(id);
             }
         }
     }
-    for (id, path, source) in mdx_sources(workspace, pages, (0..pages.len()).map(FileId)) {
-        if let Ok(target) = resolver.resolve_module(path, source) {
-            importers[ws.index.module(&target).expect("resolved module")]
-                .mdx
-                .push(id);
+    for (id, path, imports) in mdx_pages(workspace, pages, (0..pages.len()).map(FileId)) {
+        for import in imports {
+            if let Ok(target) = resolver.resolve_module(path, &import.source) {
+                importers[target.0].mdx.push(id);
+            }
         }
     }
     importers
