@@ -113,6 +113,16 @@ original UTF-8 source. A per-file line index handles CRLF and a trailing
 empty line. Markdown and MDX extractors mask code and frontmatter with
 equal-length whitespace to keep offsets in the same coordinate system.
 
+The Markdown scanner builds one buffer for the full file. During that pass
+it tracks fences, reads ATX headings from the original lines and passes
+masked MDX lines to the import collector. This keeps inline code in heading
+text and skips code examples when extracting imports. A multiline import
+retains its starting line and spans through the end of its last line.
+
+Extractors that visit spans in source order use a line cursor. Each cursor
+counts newlines only between successive offsets. Recursive visitors share
+their cursor with child elements and resume it for the next sibling.
+
 ### Route index and absolute links
 
 Per app, `analysis.rs` enumerates static routes from `src/pages/**` (plus
@@ -157,11 +167,12 @@ diffs either):
 
 ### Indexes and parallelism
 
-Discovery reads each directory once, locates its Astro config and assigns
-files to the nearest app. Traversal uses sorted names and skips symlinks.
-The snapshot assigns file numbers in path order. Link tables and constant
-evaluation caches use file numbers and spans internally. API callers still
-use workspace-relative paths.
+Discovery reads directories in parallel, one level at a time. Each directory
+is read once and symlinks are skipped. An Astro config takes ownership of
+its subtree before the next level is queued. Sorting the apps and their
+files by path keeps file numbers independent of worker scheduling.
+Link tables and constant evaluation caches use file numbers and spans
+internally. API callers still use workspace-relative paths.
 
 `callers` and `references_to` each build a reverse index on the first query.
 The indexes belong to one immutable snapshot. Calls return elements in
@@ -170,23 +181,29 @@ does not allocate either reverse index.
 
 Rayon workers extract per-file facts and run rules over shared immutable
 inputs. Fragment checks share a lazily initialized anchor set per target,
-including pages outside the report filters. The report order comes from
-ordered inputs and the final diagnostic sort. Hash maps are used for lookup.
+including pages outside the report filters. A case-insensitive lookup table
+is built only when a fragment misses the exact set on a fully understood
+page. A one-shot check or diff releases large batches of page trees on the
+worker pool. Ordered inputs and a final sort determine report order.
+Hash maps are used for lookup.
 
 ### Incremental analysis
 
 `WorkspaceSession` retains source text and lowered expressions in memory.
 `update` reads the paths supplied by a watcher. `refresh` discovers the
-workspace again and compares file contents, so equal timestamps or file
-sizes cannot hide edits. New paths, removals and configuration changes
-trigger discovery. If the inventory or import aliases change, the session
-relinks all modules and reuses unchanged parses within the same app.
+workspace again and compares bytes with the last readable source before
+validating UTF-8. Equal timestamps or file sizes cannot hide edits. New
+paths, removals and configuration changes trigger discovery. If the inventory
+or import aliases change, the session relinks all modules and reuses
+unchanged parses within the same app.
 
 For an ordinary source edit, the session follows imports and re-exports
 back to their consumers, including imports of previously missing bindings.
 It relinks affected MDX imports and reevaluates static values in affected
-modules. If a consumer starts or stops mutating an imported object, its
-producer and other consumers also need new values.
+modules. In a single app, MDX pages can share the default target of a
+TypeScript alias during one link pass. Relative imports always resolve from
+the importing page. If a consumer starts or stops mutating an imported
+object, its producer and other consumers also need new values.
 
 Each check reruns the selected rules with the current filters, thresholds
 and suppressions. It can reuse three inputs from earlier checks.
@@ -222,8 +239,10 @@ ASTRO_BENCH_ROOT="$PWD/../docs" RAYON_NUM_THREADS=4 cargo bench --locked -p astr
 
 The five samples follow a warm-up. Each measures a fresh `analyze_workspace`,
 a batch of caller and reference queries including index construction, the
-same batch on the same snapshot, and an independent `check` call. The last
-column excludes CLI startup and report rendering. For comparisons, use the
+same batch on the same snapshot, an independent `check` call and a fresh
+`WorkspaceSession::open`. The last column includes discovery, reading files,
+Markdown and MDX parsing, and module linking. It stops before running rules
+or dropping the session. For comparisons, use the
 same checkout, thread count and build profile, then compare the CLI JSON
 byte for byte. The benchmark also times five checks of an already open
 session after a warm-up. Each report must match the independent check.

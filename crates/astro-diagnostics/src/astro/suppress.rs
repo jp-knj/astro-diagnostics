@@ -8,7 +8,7 @@
 
 use std::num::NonZeroU32;
 
-use super::offset::line_number;
+use super::offset::LineCursor;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Suppression {
@@ -40,8 +40,9 @@ impl Suppression {
 pub(super) fn extract_suppressions(masked: &str) -> Vec<Suppression> {
     let mut suppressions = Vec::new();
     let mut cursor = 0;
+    let mut lines = LineCursor::new(masked);
 
-    while let Some(open_rel) = masked[cursor..].find("<!--") {
+    while let Some(open_rel) = memchr::memmem::find(&masked.as_bytes()[cursor..], b"<!--") {
         let comment_start = cursor + open_rel;
         let body_start = comment_start + "<!--".len();
         let Some(close_rel) = masked[body_start..].find("-->") else {
@@ -50,17 +51,17 @@ pub(super) fn extract_suppressions(masked: &str) -> Vec<Suppression> {
         cursor = body_start + close_rel + "-->".len();
 
         let body = masked[body_start..body_start + close_rel].trim();
-        suppressions.extend(comment(body, masked, comment_start));
+        suppressions.extend(comment(body, lines.at(comment_start)));
     }
 
     suppressions
 }
 
-pub(super) fn comment(body: &str, source: &str, start: usize) -> Option<Suppression> {
+pub(super) fn comment(body: &str, line: Option<NonZeroU32>) -> Option<Suppression> {
     let mut tokens = body.split_whitespace();
     let scope = match tokens.next()? {
         "astro-diagnostics-ignore-file" => SuppressionScope::File,
-        "astro-diagnostics-ignore" => SuppressionScope::Line(line_number(source, start)?),
+        "astro-diagnostics-ignore" => SuppressionScope::Line(line?),
         _ => return None,
     };
     Some(Suppression {

@@ -128,10 +128,12 @@ impl WorkspaceAnalysis {
             (file.path.as_path(), &file.elements[el])
         })
     }
-    pub(crate) fn mdx_import(&self, path: &Path, source: &str) -> Option<&Resolution> {
-        self.mdx_imports.get(path)?.get(source)?.as_ref().ok()
+    /// Missing entries are external imports. Keep failed local lookups so
+    /// component rules can still account for unresolved bindings.
+    pub(crate) fn mdx_import(&self, path: &Path, source: &str) -> Option<&Target> {
+        self.mdx_imports.get(path)?.get(source)
     }
-    pub(crate) fn link(&mut self, workspace: &Workspace, mdx: &[(PathBuf, String)]) {
+    pub(crate) fn link(&mut self, workspace: &Workspace, mdx: Vec<(PathBuf, String)>) {
         self.import_aliases = collect_import_aliases(workspace);
         self.relink(workspace, mdx, 0..self.files.len());
         evaluate::workspace(self);
@@ -140,7 +142,7 @@ impl WorkspaceAnalysis {
     pub(super) fn relink(
         &mut self,
         workspace: &Workspace,
-        mdx: &[(PathBuf, String)],
+        mdx: Vec<(PathBuf, String)>,
         ids: impl Iterator<Item = usize>,
     ) {
         self.references.take();
@@ -154,13 +156,18 @@ impl WorkspaceAnalysis {
             files: &self.files,
             resolver,
             cache: HashMap::new(),
+            mdx_aliases: HashMap::new(),
             visiting: BTreeSet::new(),
         };
         for (path, source) in mdx {
+            if !self.is_local_import(&path, &source) {
+                continue;
+            }
+            let target = linker.mdx_default(&path, &source);
             self.mdx_imports
-                .entry(path.clone())
+                .entry(path)
                 .or_default()
-                .insert(source.clone(), linker.import(path, source, "default"));
+                .insert(source, target);
         }
         for id in ids {
             let f = &self.files[id];
@@ -284,6 +291,7 @@ struct Linker<'a> {
     files: &'a [FileFacts],
     resolver: ModuleResolver<'a>,
     cache: HashMap<(PathBuf, String), Target>,
+    mdx_aliases: HashMap<String, Target>,
     visiting: BTreeSet<(PathBuf, String)>,
 }
 
@@ -323,6 +331,23 @@ impl<'a> Linker<'a> {
             resolution.via.splice(0..0, binding.via.iter().cloned());
         }
         Some(result)
+    }
+
+    // Only a single app can share aliases by specifier alone. Relative
+    // imports still depend on the page directory. Keep this cache local
+    // to one link pass so edits and config changes invalidate it.
+    fn mdx_default(&mut self, path: &Path, source: &str) -> Target {
+        if self.resolver.workspace.apps.len() != 1 || source.starts_with('.') {
+            return self.import(path, source, "default");
+        }
+        if let Some(target) = self.mdx_aliases.get(source) {
+            return target.clone();
+        }
+        let target = self.import(path, source, "default");
+        if !matches!(target, Err(UnknownReason::Cycle | UnknownReason::Limit)) {
+            self.mdx_aliases.insert(source.to_owned(), target.clone());
+        }
+        target
     }
 
     fn import(&mut self, path: &Path, source: &str, name: &str) -> Target {

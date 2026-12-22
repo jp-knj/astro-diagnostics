@@ -18,16 +18,9 @@ mod suppress;
 pub(crate) mod tree;
 mod warning;
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    path::Path,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{
-    repo::{App, WorkspaceFile},
-    Error,
-};
+use crate::repo::{App, WorkspaceFile};
 
 pub(crate) use anchors::{percent_decode, AnchorSet, AnchorVerdict};
 pub(crate) use facts::{collect_facts, collect_source_facts, Facts, FactsStore};
@@ -39,12 +32,11 @@ pub(crate) use props::PropDeclarations;
 pub(crate) use warning::ParseWarning;
 
 use frontmatter::parse_markdown_like;
-use headings::{extract_html_headings, extract_markdown_headings};
+use headings::extract_html_headings;
 use images::{extract_component_images, extract_image_tags};
-use imports::extract_imports;
 use islands::extract_islands_from_tree;
 use links::{extract_attribute_links, extract_markdown_links, extract_rendered_attribute_links};
-use masking::{mask_fenced_code_blocks, splice_masked_body};
+use masking::{scan_markdown, splice_masked_body, MarkdownBody};
 
 use slug::derive_slug;
 use suppress::extract_suppressions;
@@ -113,18 +105,6 @@ fn unreadable_file_facts(app: &App, file: &WorkspaceFile, message: &str) -> Fact
     }
 }
 
-pub(crate) fn read_source_file(path: &Path) -> Result<String, Error> {
-    let bytes = fs::read(path).map_err(|error| Error::Io {
-        path: path.to_path_buf(),
-        message: error.to_string(),
-    })?;
-
-    String::from_utf8(bytes).map_err(|error| Error::Parse {
-        path: path.to_path_buf(),
-        message: error.to_string(),
-    })
-}
-
 #[cfg(test)]
 fn parse_astro_file(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
     let snapshot = crate::analyze_file(&file.relative_path, source).unwrap();
@@ -133,16 +113,19 @@ fn parse_astro_file(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
 
 fn parse_markdown_file(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
     let parsed = parse_markdown_like(source);
-    let body_masked = mask_fenced_code_blocks(parsed.body);
-    let masked = splice_masked_body(source, &body_masked);
+    let MarkdownBody {
+        masked,
+        headings,
+        imports,
+    } = scan_markdown(source, parsed.body, false);
 
     Facts {
         frontmatter: parsed.frontmatter,
         frontmatter_non_empty_lines: parsed.frontmatter_non_empty_lines,
-        imports: Vec::new(),
+        imports,
         unused_imports: std::sync::OnceLock::new(),
         anchors: std::sync::OnceLock::new(),
-        headings: extract_markdown_headings(&masked, source),
+        headings,
         islands: Vec::new(),
         links: extract_markdown_links(&masked, 0),
         images: extract_image_tags(&masked, 0),
@@ -157,10 +140,11 @@ fn parse_markdown_file(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
 
 fn parse_mdx_file(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
     let parsed = parse_markdown_like(source);
-    let body_masked = mask_fenced_code_blocks(parsed.body);
-    let masked = splice_masked_body(source, &body_masked);
-
-    let mut headings = extract_markdown_headings(&masked, source);
+    let MarkdownBody {
+        masked,
+        mut headings,
+        imports,
+    } = scan_markdown(source, parsed.body, true);
     headings.extend(extract_html_headings(&masked, source));
 
     let mut parse_warnings = parsed.parse_warnings;
@@ -169,7 +153,6 @@ fn parse_mdx_file(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
 
     let mut links = extract_markdown_links(&masked, 0);
     links.extend(extract_attribute_links(&tree, source));
-    let imports = extract_imports(&masked);
     let component_images = extract_component_images(&tree, &imports, source);
 
     Facts {
@@ -194,7 +177,7 @@ fn parse_mdx_file(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
 #[cfg(test)]
 mod tests {
     use crate::repo::WorkspaceFileKind;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use super::*;
 
@@ -280,6 +263,90 @@ mod tests {
             "markdown files skip the tree parser in v1"
         );
         assert!(!facts.links.is_empty(), "links must still be extracted");
+    }
+
+    #[test]
+    fn mdx_collects_original_heading_text_and_import_spans_in_one_pass() {
+        let (app, file) = stub_app_and_file(WorkspaceFileKind::Mdx);
+        let source = concat!(
+            "\r\n---\r\ntitle: 日本語\r\n---\r\n",
+            "~~~mdx\r\n# Hidden\r\nimport Hidden from './hidden';\r\n~~~\r\n",
+            "　## 使い方 `<Inline />`\r\n",
+            "  import {\r\n\r\n    A as B,\r\n    C\r\n  } from './ui';  \r\n",
+            "import './theme.css';\r\n",
+            "<B /><C />",
+        );
+        let facts = parse_mdx_file(&app, &file, source);
+        assert_eq!(facts.headings.len(), 1);
+        let heading = &facts.headings[0];
+        assert_eq!(heading.line.unwrap().get(), 9);
+        assert_eq!(heading.text.as_ref(), "使い方 `<Inline />`");
+        assert_eq!(facts.imports.len(), 2);
+        let import = &facts.imports[0];
+        assert_eq!(import.line.unwrap().get(), 10);
+        assert_eq!(import.local_names, [Box::from("B"), Box::from("C")]);
+        assert_eq!(
+            import.span.slice(source),
+            "import {\r\n\r\n    A as B,\r\n    C\r\n  } from './ui';  \r\n"
+        );
+        assert_eq!(facts.imports[1].line.unwrap().get(), 15);
+        assert!(facts.imports[1].local_names.is_empty());
+        assert_eq!(facts.islands.len(), 2);
+        assert!(facts.islands.iter().all(|i| i.line.unwrap().get() == 16));
+    }
+
+    #[test]
+    fn markdown_skips_imports_and_preserves_fenced_and_inline_code_boundaries() {
+        let (app, file) = stub_app_and_file(WorkspaceFileKind::Markdown);
+        let source =
+            "import X from './x';\n```\n# Hidden\n```\n\n  # リンク `<img />`\n[次](./next)";
+        let facts = parse_markdown_file(&app, &file, source);
+        assert!(facts.imports.is_empty());
+        assert!(facts.images.is_empty());
+        assert_eq!(facts.headings.len(), 1);
+        assert_eq!(facts.headings[0].line.unwrap().get(), 6);
+        assert_eq!(facts.headings[0].text.as_ref(), "リンク `<img />`");
+        assert_eq!(facts.links[0].line.unwrap().get(), 7);
+        assert_eq!(facts.links[0].span.slice(source), "[次](./next)");
+    }
+
+    #[test]
+    fn nested_mdx_elements_keep_source_lines_across_siblings_and_attributes() {
+        let (app, file) = stub_app_and_file(WorkspaceFileKind::Mdx);
+        let source = concat!(
+            "import { Image } from 'astro:assets';\n",
+            "<Outer\n  href='/a'>\n",
+            "あ<Inner link='/b'><Image src='/one.png' /></Inner>\r\n",
+            "<img src='/two.png' />\n",
+            "</Outer>\n",
+            "<Next href='/c' />\n<Image src='/three.png' />",
+        );
+        let facts = parse_mdx_file(&app, &file, source);
+        assert_eq!(
+            facts
+                .islands
+                .iter()
+                .map(|i| i.line.unwrap().get())
+                .collect::<Vec<_>>(),
+            [2, 4, 4, 7, 8]
+        );
+        assert_eq!(
+            facts
+                .links
+                .iter()
+                .map(|l| l.line.unwrap().get())
+                .collect::<Vec<_>>(),
+            [3, 4, 7]
+        );
+        assert_eq!(
+            facts
+                .component_images
+                .iter()
+                .map(|i| i.line.unwrap().get())
+                .collect::<Vec<_>>(),
+            [4, 8]
+        );
+        assert_eq!(facts.images[0].line.unwrap().get(), 5);
     }
 
     #[test]

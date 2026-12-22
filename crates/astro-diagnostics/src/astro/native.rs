@@ -76,8 +76,7 @@ pub(crate) fn project(app: &App, file: &WorkspaceFile, source: &str, f: &FileFac
         .filter_map(|s| {
             suppress::comment(
                 s.slice(source).strip_prefix("<!--")?.strip_suffix("-->")?,
-                source,
-                s.start,
+                f.line(s.start),
             )
         })
         .collect();
@@ -190,6 +189,9 @@ fn images(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Error;
+    use std::path::Path;
+
     fn parse(source: &str) -> Result<FileFacts, Error> {
         crate::analyze_file(Path::new("page.astro"), source)
     }

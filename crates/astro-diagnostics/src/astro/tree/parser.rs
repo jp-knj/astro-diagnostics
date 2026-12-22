@@ -333,13 +333,8 @@ fn parse_node(
         ));
     }
 
-    let mut i = cursor;
-    while i < bytes.len() && bytes[i] != b'<' && bytes[i] != b'{' {
-        i += 1;
-    }
-    if i == cursor {
-        return None;
-    }
+    let i =
+        memchr::memchr2(b'<', b'{', &bytes[cursor..]).map_or(bytes.len(), |offset| cursor + offset);
     Some((
         Node::Text(TextNode {
             content: source[cursor..i].into(),

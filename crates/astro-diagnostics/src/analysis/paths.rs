@@ -116,11 +116,11 @@ pub(crate) fn has_file_derived_route(file: &WorkspaceFile) -> bool {
 /// Whether `text` contains `token` as a standalone identifier — not as a
 /// substring of a longer identifier like `baseUrl` or `database`.
 pub(crate) fn contains_identifier_token(text: &str, token: &str) -> bool {
-    if token.is_empty() {
+    if token.is_empty() || text.len() < token.len() {
         return false;
     }
 
-    text.match_indices(token).any(|(start, _)| {
+    memchr::memmem::find_iter(text.as_bytes(), token.as_bytes()).any(|start| {
         let end = start + token.len();
         let before = text[..start].chars().next_back();
         let after = text[end..].chars().next();
@@ -257,6 +257,13 @@ mod tests {
             );
         }
         assert!(!contains_identifier_token("anything", ""));
+        assert!(!contains_identifier_token("A", "AB"));
+        assert!(!contains_identifier_token(
+            "$Card <Card2 /> _Card Card$",
+            "Card"
+        ));
+        assert!(contains_identifier_token("CardList 例 <Card />", "Card"));
+        assert!(contains_identifier_token("例 <挨拶 />", "挨拶"));
     }
 
     #[test]

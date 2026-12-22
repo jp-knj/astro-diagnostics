@@ -64,6 +64,10 @@ impl WorkspaceSession {
         check_facts(&self.workspace, &self.store, options)
     }
 
+    pub(crate) fn into_report(self, options: &CheckOptions) -> Result<CheckReport, Error> {
+        crate::pipeline::check_once(&self.workspace, self.store, options)
+    }
+
     /// Re-read the specified workspace-relative paths. Include both ends of
     /// renames. Unknown paths, config files and removals trigger discovery.
     pub fn update(
@@ -161,10 +165,13 @@ impl WorkspaceSession {
                 let app = &self.workspace.apps[a];
                 let file = &app.files[i];
                 let path = &file.relative_path;
-                let input = astro::read_source_file(&file.absolute_path);
+                let input = std::fs::read(&file.absolute_path);
+                // Identical bytes from a readable snapshot are already valid UTF-8.
+                // An unreadable snapshot also stores an empty string, so it must
+                // be retried even when the new file is empty.
                 if input
                     .as_deref()
-                    .is_ok_and(|s| self.store.source(path) == Some(s))
+                    .is_ok_and(|bytes| self.store.source(path).map(str::as_bytes) == Some(bytes))
                     && !self
                         .store
                         .get(path)
@@ -222,7 +229,7 @@ impl WorkspaceSession {
             if !mdx.is_empty() {
                 self.store
                     .analysis
-                    .relink(&self.workspace, &mdx, std::iter::empty());
+                    .relink(&self.workspace, mdx, std::iter::empty());
             }
             BTreeSet::new()
         } else {
@@ -316,7 +323,7 @@ impl WorkspaceSession {
             mdx.sort_unstable();
             mdx.dedup();
         }
-        ws.relink(&self.workspace, &mdx, dirty.iter().copied());
+        ws.relink(&self.workspace, mdx, dirty.iter().copied());
 
         // A consumer can invalidate an imported object's shape by passing it
         // to arbitrary code. Adding or removing that use affects its producer

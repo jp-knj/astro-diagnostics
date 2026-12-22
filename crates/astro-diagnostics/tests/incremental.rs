@@ -360,6 +360,179 @@ fn cached_identifier_uses_follow_tsconfig_alias_changes() {
     assert!(app.verify_rules(&session, &options).is_empty());
 }
 
+#[cfg(unix)]
+#[test]
+fn discovery_handles_deep_directory_chains() {
+    let app = App::new();
+    let dir = Path::new("src").join("d/".repeat(225));
+    fs::create_dir_all(app.0.join(&dir)).unwrap();
+    let path = dir.join("page.mdx");
+    fs::write(app.0.join(&path), "# Heading").unwrap();
+    let workspace = astro_diagnostics::__test_support::load_workspace(&app.0).unwrap();
+    assert!(workspace.apps[0]
+        .files
+        .iter()
+        .any(|f| f.relative_path == path));
+}
+
+#[test]
+fn parallel_discovery_keeps_nested_owners_and_sorted_paths() {
+    use astro_diagnostics::__test_support::load_workspace;
+    let app = App::new();
+    for dir in [
+        "src/z",
+        "src/a",
+        "src/nested/src",
+        "src/dist",
+        "src/node_modules",
+        "public",
+        "second/src",
+    ] {
+        fs::create_dir_all(app.0.join(dir)).unwrap();
+    }
+    for file in [
+        "src/a/page.md",
+        "src/a.mdx",
+        "src/z/page.md",
+        "src/nested/astro.config.ts",
+        "src/nested/skip.md",
+        "src/nested/src/page.mdx",
+        "second/astro.config.js",
+        "second/src/index.astro",
+        "public/a.mdx",
+        "src/dist/ignored.md",
+        "src/node_modules/astro.config.ts",
+    ] {
+        app.write(file, "");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink("../page.astro", app.0.join("src/a/link.astro")).unwrap();
+        symlink(
+            "../../astro.config.mjs",
+            app.0.join("src/z/astro.config.mjs"),
+        )
+        .unwrap();
+        symlink("nested", app.0.join("src/linked")).unwrap();
+    }
+    let discover = |count| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(count)
+            .build()
+            .unwrap()
+            .install(|| load_workspace(&app.0).unwrap())
+    };
+    let workspace = discover(4);
+    assert_eq!(workspace, discover(1));
+    let roots: Vec<_> = workspace
+        .apps
+        .iter()
+        .map(|app| app.relative_root.as_path())
+        .collect();
+    assert_eq!(
+        roots,
+        [Path::new("."), Path::new("second"), Path::new("src/nested")]
+    );
+    let files = |i: usize| {
+        workspace.apps[i]
+            .files
+            .iter()
+            .map(|f| f.relative_path.as_path())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        files(0),
+        [
+            "public/a.mdx",
+            "src/Card.astro",
+            "src/a/page.md",
+            "src/a.mdx",
+            "src/data.ts",
+            "src/other.astro",
+            "src/page.astro",
+            "src/ui.ts",
+            "src/z/page.md"
+        ]
+        .map(Path::new)
+    );
+    assert_eq!(files(1), [Path::new("second/src/index.astro")]);
+    assert_eq!(files(2), [Path::new("src/nested/src/page.mdx")]);
+}
+
+#[test]
+fn identical_relative_mdx_imports_resolve_from_their_own_directories() {
+    let app = App::new();
+    fs::create_dir(app.0.join("src/sub")).unwrap();
+    app.write(
+        "src/sub/Card.astro",
+        "---\ninterface Props { title?: string }\n---\n<slot/>",
+    );
+    app.write(
+        "src/view.mdx",
+        "import Card from './Card.astro';\n\n<Card title='OK' />",
+    );
+    app.write(
+        "src/sub/view.mdx",
+        "import Card from './Card.astro';\n\n<Card />",
+    );
+    let session = WorkspaceSession::open(&app.0).unwrap();
+    let options = CheckOptions {
+        rules: RuleFilter::Only(vec!["unused-component-prop".into()]),
+        ..CheckOptions::default()
+    };
+    let report = session.check(&options).unwrap();
+    assert_eq!(report.diagnostics.len(), 1);
+    assert_eq!(
+        report.diagnostics[0].path.as_deref(),
+        Some(Path::new("src/sub/Card.astro"))
+    );
+}
+
+#[test]
+fn mdx_aliases_follow_config_edits_and_stay_scoped_to_each_app() {
+    let app = App::new();
+    let card = r#"{"compilerOptions":{"paths":{"ui":["./src/Card.astro"]}}}"#;
+    let other = r#"{"compilerOptions":{"paths":{"ui":["./src/other.astro"]}}}"#;
+    let caller = "import Item from 'ui';\n\n<Item title='hello' />";
+    app.write("tsconfig.json", card);
+    app.write("src/one.mdx", caller);
+    app.write("src/two.mdx", caller);
+    let options = CheckOptions {
+        rules: RuleFilter::Only(vec!["unused-component-prop".into()]),
+        ..CheckOptions::default()
+    };
+    let mut session = WorkspaceSession::open(&app.0).unwrap();
+    assert!(app.verify_rules(&session, &options).is_empty());
+
+    app.write("tsconfig.json", other);
+    assert!(session.refresh().unwrap().parsed.is_empty());
+    assert_eq!(
+        app.verify_rules(&session, &options),
+        ["unused-component-prop"]
+    );
+
+    fs::create_dir_all(app.0.join("nested/src")).unwrap();
+    app.write("nested/astro.config.mjs", "export default {};");
+    app.write("nested/tsconfig.json", card);
+    app.write(
+        "nested/src/Card.astro",
+        "---\ninterface Props { title?: string }\n---\n<slot/>",
+    );
+    app.write("nested/src/page.mdx", caller);
+    assert!(session.refresh().unwrap().rebuilt);
+    assert_eq!(
+        app.verify_rules(&session, &options),
+        ["unused-component-prop"]
+    );
+    app.write("nested/src/page.mdx", "import Item from 'ui';\n\n<Item />");
+    session.update(["nested/src/page.mdx"]).unwrap();
+    assert_eq!(
+        app.verify_rules(&session, &options),
+        ["unused-component-prop", "unused-component-prop"]
+    );
+}
+
 #[test]
 fn nested_apps_check_absolute_links_only_against_their_own_complete_routes() {
     let app = App::new();

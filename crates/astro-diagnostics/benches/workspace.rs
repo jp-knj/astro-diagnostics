@@ -148,7 +148,7 @@ fn measure(root: &Path, targets: &[Location], mut expected: Option<(usize, usize
         targets.len(),
         report.diagnostics.len()
     );
-    println!("analyze first_batch repeat_batch check (milliseconds)");
+    println!("analyze first_batch repeat_batch check session_open (milliseconds)");
     for _ in 0..5 {
         let (ws, analyze) = time(|| analyze_workspace(root).unwrap());
         let batch = || {
@@ -171,7 +171,11 @@ fn measure(root: &Path, targets: &[Location], mut expected: Option<(usize, usize
         assert_eq!(counts, *expected.get_or_insert(counts));
         drop(ws);
         let (_, diagnostics) = time(|| check(&request).unwrap());
-        for duration in [analyze, first, repeat, diagnostics] {
+        // Opening a fresh session includes Markdown and MDX parsing and
+        // module linking, independent of rule execution and report rendering.
+        let (session, open) = time(|| WorkspaceSession::open(root).unwrap());
+        drop(session);
+        for duration in [analyze, first, repeat, diagnostics, open] {
             print!("{:.4} ", duration.as_secs_f64() * 1000.0);
         }
         println!();

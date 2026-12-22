@@ -4,7 +4,7 @@ use std::{fmt, num::NonZeroU32};
 
 use crate::span::Span;
 
-use super::{offset::line_number, tree};
+use super::{offset::LineCursor, tree};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LinkFact {
@@ -102,10 +102,7 @@ pub(super) fn extract_markdown_links(body: &str, body_offset: usize) -> Vec<Link
     let mut links = Vec::new();
     let mut cursor = 0;
 
-    // Markdown links are in source order. Count each newline only once,
-    // even on pages with thousands of links.
-    let mut counted = 0;
-    let mut line = 1;
+    let mut line_cursor = LineCursor::new(body);
     while let Some(open_bracket_offset) = body[cursor..].find('[') {
         let open_bracket = cursor + open_bracket_offset;
         let Some(close_bracket_offset) = body[open_bracket + 1..].find(']') else {
@@ -130,14 +127,9 @@ pub(super) fn extract_markdown_links(body: &str, body_offset: usize) -> Vec<Link
         let target = target.trim();
 
         if !target.is_empty() {
-            line += body[counted..open_bracket]
-                .bytes()
-                .filter(|b| *b == b'\n')
-                .count() as u32;
-            counted = open_bracket;
             links.push(LinkFact {
                 target: LinkTarget::classify(target),
-                line: NonZeroU32::new(line),
+                line: line_cursor.at(open_bracket),
                 span: Span::new(body_offset + open_bracket, body_offset + target_end + 1),
             });
         }
@@ -209,7 +201,12 @@ fn expect_optional_title_then_paren(rest: &str, mut i: usize) -> Option<usize> {
 
 pub(super) fn extract_attribute_links(nodes: &[tree::Node], source: &str) -> Vec<LinkFact> {
     let mut links = Vec::new();
-    collect_link_attributes(nodes, source, &mut links, is_source_link_attribute_name);
+    collect_link_attributes(
+        nodes,
+        &mut LineCursor::new(source),
+        &mut links,
+        is_source_link_attribute_name,
+    );
     links
 }
 
@@ -222,13 +219,18 @@ pub(super) fn extract_rendered_attribute_links(
     source: &str,
 ) -> Vec<LinkFact> {
     let mut links = Vec::new();
-    collect_link_attributes(nodes, source, &mut links, is_rendered_link_attribute_name);
+    collect_link_attributes(
+        nodes,
+        &mut LineCursor::new(source),
+        &mut links,
+        is_rendered_link_attribute_name,
+    );
     links
 }
 
 fn collect_link_attributes(
     nodes: &[tree::Node],
-    source: &str,
+    line_cursor: &mut LineCursor<'_>,
     links: &mut Vec<LinkFact>,
     is_link_attribute: fn(&str) -> bool,
 ) {
@@ -254,12 +256,12 @@ fn collect_link_attributes(
 
             links.push(LinkFact {
                 target: LinkTarget::classify(target),
-                line: line_number(source, attr.span.start),
+                line: line_cursor.at(attr.span.start),
                 span: attr.span,
             });
         }
 
-        collect_link_attributes(&element.children, source, links, is_link_attribute);
+        collect_link_attributes(&element.children, line_cursor, links, is_link_attribute);
     }
 }
 

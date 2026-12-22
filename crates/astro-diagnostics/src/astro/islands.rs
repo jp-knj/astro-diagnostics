@@ -5,7 +5,7 @@ use std::{fmt, num::NonZeroU32};
 use crate::span::Span;
 
 use super::{
-    offset::line_number,
+    offset::LineCursor,
     tree::{self, TagKind},
 };
 
@@ -61,11 +61,15 @@ impl fmt::Display for ClientDirective {
 
 pub(super) fn extract_islands_from_tree(nodes: &[tree::Node], source: &str) -> Vec<IslandUse> {
     let mut islands = Vec::new();
-    collect_islands_from_tree(nodes, source, &mut islands);
+    collect_islands_from_tree(nodes, &mut LineCursor::new(source), &mut islands);
     islands
 }
 
-fn collect_islands_from_tree(nodes: &[tree::Node], source: &str, islands: &mut Vec<IslandUse>) {
+fn collect_islands_from_tree(
+    nodes: &[tree::Node],
+    lines: &mut LineCursor<'_>,
+    islands: &mut Vec<IslandUse>,
+) {
     for node in nodes {
         let tree::Node::Element(element) = node else {
             continue;
@@ -78,12 +82,12 @@ fn collect_islands_from_tree(nodes: &[tree::Node], source: &str, islands: &mut V
                     .attributes
                     .iter()
                     .find_map(client_directive_from_attr),
-                line: line_number(source, element.open_tag_span.start),
+                line: lines.at(element.open_tag_span.start),
                 span: element.open_tag_span,
             });
         }
 
-        collect_islands_from_tree(&element.children, source, islands);
+        collect_islands_from_tree(&element.children, lines, islands);
     }
 }
 
