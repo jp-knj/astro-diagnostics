@@ -98,9 +98,18 @@ files and compare their contents. Use `session.analysis()` to query the
 updated facts. Each `session.check()` returns a full report and reuses
 unaffected findings. Edits can invalidate unchanged pages through imports,
 incoming fragment links, sibling titles and component usage. The session
-checks routes and build output on each call when those rules are selected.
+checks the current route configuration and build output on each call when
+those rules are selected.
 Changing the check options, inventory or import resolution starts a full
 diagnostic pass.
+
+For an editor that keeps multiple snapshots, `session.check_shared(&options)`
+returns a `CheckReport<SharedDiagnostic>`. Each entry dereferences to a
+`Diagnostic`. Unchanged entries share memory across reports. Old reports
+remain readable after edits. Use `render_json(&report)` for the normal
+report format, or `diagnostic.compact_json()?` for a cached JSON fragment.
+`check_shared_profiled` measures the same operation. The existing
+`session.check()` continues to return owned diagnostics.
 
 [API documentation](https://docs.rs/astro-diagnostics/) · [Rules](https://github.com/jp-knj/astro-diagnostics/blob/main/docs/cli.md#rules)
 

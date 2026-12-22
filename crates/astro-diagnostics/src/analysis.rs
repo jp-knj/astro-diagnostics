@@ -6,6 +6,7 @@
 
 mod context;
 mod files;
+mod findings;
 mod incremental;
 mod modules;
 mod paths;
@@ -16,6 +17,7 @@ mod rules;
 
 pub(crate) use context::{build_context, AnalysisContext, RuleContext};
 pub(crate) use files::AnalyzedFile;
+pub use findings::SharedDiagnostic;
 pub(crate) use incremental::DiagnosticCache;
 pub(crate) use modules::ComponentIndex;
 pub(crate) use paths::{contains_identifier_token, has_file_derived_route};
@@ -28,31 +30,22 @@ use crate::{
 use rayon::prelude::*;
 use std::time::Instant;
 
-pub(crate) fn run(
+fn run_rules(
     context: &AnalysisContext<'_>,
     mut cache: Option<&mut DiagnosticCache>,
     r: &mut Recorder<'_>,
-) -> Vec<Diagnostic> {
-    let mut diagnostics: Vec<_> = r.phase("rules", |r| {
+) -> (Option<incremental::Scopes>, Vec<Vec<Diagnostic>>) {
+    r.phase("rules", |r| {
         let scopes = cache.as_mut().and_then(|cache| cache.prepare(context));
-        let mut results = cache
-            .as_mut()
-            .map(|c| std::mem::take(&mut c.findings))
-            .unwrap_or_default();
-        results.resize_with(context.rules.len(), Vec::new);
+        let mut results = vec![Vec::new(); context.plan.rules.len()];
         let check = |rule: &registry::Rule,
                      findings: &mut Vec<Diagnostic>,
                      timing: Option<&mut RuleTiming>| {
             let start = timing.as_ref().map(|_| Instant::now());
             let group = scopes.as_ref().and_then(|s| s.group(rule.dependency));
-            let pages = group.map_or(context.files.pages.as_slice(), |g| &g.pages);
+            let pages = group.unwrap_or(&context.plan.files.pages);
             let reused = group.is_some() && pages.is_empty();
             if !reused {
-                if let Some(group) = group {
-                    group.remove_stale(context, findings);
-                } else {
-                    findings.clear();
-                }
                 (rule.check)(
                     &RuleContext {
                         inner: context,
@@ -70,9 +63,17 @@ pub(crate) fn run(
                     (rule.dependency != registry::Dependency::External).then_some(pages.len());
             }
         };
-        let jobs = context.rules.par_iter().zip(&mut results);
+        // A warm check with no affected source pages only needs the current
+        // build output. Avoid waking a worker pool for skipped invocations.
+        let idle = scopes.as_ref().is_some_and(|scopes| {
+            context.plan.rules.iter().all(|rule| {
+                rule.dependency == registry::Dependency::External
+                    || scopes.group(rule.dependency).is_some_and(<[_]>::is_empty)
+            })
+        });
         if let Some(phase) = &mut r.0 {
             phase.rules = context
+                .plan
                 .rules
                 .iter()
                 .map(|rule| RuleTiming {
@@ -83,8 +84,25 @@ pub(crate) fn run(
                     reused: false,
                 })
                 .collect();
-            jobs.zip(&mut phase.rules)
-                .for_each(|((rule, results), t)| check(rule, results, Some(t)));
+        }
+        if idle {
+            for (i, (rule, findings)) in context.plan.rules.iter().zip(&mut results).enumerate() {
+                check(
+                    rule,
+                    findings,
+                    r.0.as_mut().map(|phase| &mut phase.rules[i]),
+                );
+            }
+        } else {
+            let jobs = context.plan.rules.par_iter().zip(&mut results);
+            if let Some(phase) = &mut r.0 {
+                jobs.zip(&mut phase.rules)
+                    .for_each(|((rule, findings), t)| check(rule, findings, Some(t)));
+            } else {
+                jobs.for_each(|(rule, findings)| check(rule, findings, None));
+            }
+        }
+        if let Some(phase) = &mut r.0 {
             phase.work_ns = Some(phase.rules.iter().map(|t| t.wall_ns).sum());
             if let Some(caches) = &context.caches {
                 phase
@@ -95,17 +113,29 @@ pub(crate) fn run(
                     .caches
                     .insert("unused_imports", caches.imports.snapshot());
             }
-        } else {
-            jobs.for_each(|(rule, results)| check(rule, results, None));
         }
-        if let Some(cache) = cache {
-            cache.findings = results;
-            cache.findings.iter().flatten().cloned().collect()
-        } else {
-            results.into_iter().flatten().collect()
+        if let (Some(cache), Some(scope)) = (cache, &scopes) {
+            cache.findings.retain(context, scope, r);
         }
-    });
+        (scopes, results)
+    })
+}
 
+pub(crate) fn run_session<T>(
+    context: &AnalysisContext<'_>,
+    cache: &mut DiagnosticCache,
+    r: &mut Recorder<'_>,
+    project: fn(&SharedDiagnostic) -> T,
+) -> Vec<T> {
+    let (scopes, results) = run_rules(context, Some(cache), r);
+    cache
+        .findings
+        .update(context, scopes.as_ref(), results, r, project)
+}
+
+pub(crate) fn run(context: &AnalysisContext<'_>, r: &mut Recorder<'_>) -> Vec<Diagnostic> {
+    let (_, results) = run_rules(context, None, r);
+    let mut diagnostics: Vec<_> = results.into_iter().flatten().collect();
     // Suppression is a display-level filter: it must not affect what facts the
     // rules see (whole-program soundness), only what leaves the report.
     r.phase("suppress", |r| {

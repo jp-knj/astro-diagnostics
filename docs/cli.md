@@ -45,8 +45,10 @@ Both operations return a complete workspace report. A page edit can also
 affect incoming fragment links, sibling titles and component usage.
 The session rechecks those dependencies and reuses unaffected findings.
 Changes to the inventory, import resolution or check options trigger a full
-diagnostic pass. Each request reloads `astro-diagnostics.toml`. Selected
-route and rendered-link rules always read current inputs.
+diagnostic pass. Each request reloads `astro-diagnostics.toml`. Route
+eligibility is checked against the current Astro config and rendered-link
+checks read current build output. The session reuses JSON for unchanged
+findings and still sends the full report in every reply.
 The flags `--rule`, `--include`, `--exclude` and `--fail-on` work as in `check`.
 
 The reply includes `report` (the same JSON object as `check --json -`),
@@ -114,6 +116,9 @@ Rule times include waiting for shared indexes. The cache rows count each
 build once, even if several rules needed the result. In the JSON profile
 of a directory diff, inspect `head_check` for each rule’s `reused` flag
 and `scoped_pages` count. A reused rule can still have findings in the report.
+On a repeated session check, `context.counts.plan_reused` shows whether
+the filters and file selection were reused. `sort.counts.incoming` shows
+how many findings the runner merged into the previous results.
 
 The profile file contains workspace-relative filenames and timings. It
 omits source text and diagnostic messages. Choose a separate path from

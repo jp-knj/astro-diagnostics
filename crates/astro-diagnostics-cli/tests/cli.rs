@@ -87,6 +87,29 @@ fn session_rechecks_changed_targets_and_matches_fresh_reports() {
 }
 
 #[test]
+fn session_serializes_reused_entries_and_new_positions_in_the_same_reply() {
+    let repo = AstroRepo::new("session-json");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file("src/pages/a.md", "[link](./日本語.md)");
+    repo.file("src/pages/z.md", "[link](./other.md)");
+    let mut session = Session::start(&repo, &["--rule", "broken-relative-link"]);
+    let first = session.send(r#"{"op":"refresh"}"#);
+    assert_eq!(first["report"]["diagnostics"].as_array().unwrap().len(), 2);
+    repo.file("src/pages/z.md", "\n\n[link](./other.md)");
+    let next = session.send(r#"{"op":"update","paths":["src/pages/z.md"]}"#);
+    let old = &first["report"]["diagnostics"];
+    let new = &next["report"]["diagnostics"];
+    assert_eq!(old[0], new[0]);
+    assert_eq!(old[1]["fingerprint"], new[1]["fingerprint"]);
+    assert_eq!(old[1]["line"], 1);
+    assert_eq!(new[1]["line"], 3);
+    assert_eq!(next["exit_code"], 1);
+    let again = session.send(r#"{"op":"update","paths":[]}"#);
+    assert_eq!(next["report"], again["report"]);
+    session.finish();
+}
+
+#[test]
 fn session_recovers_from_invalid_requests_and_reloads_configuration() {
     let repo = AstroRepo::new("session-retry");
     repo.file("astro.config.mjs", "export default {};");

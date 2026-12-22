@@ -14,7 +14,7 @@ use crate::{
     pipeline::check_facts,
     profile::{self, FileClock, FileTiming, Profiled, Recorder},
     repo::{load_workspace, Workspace, WorkspaceFileKind},
-    CheckOptions, CheckReport, Error,
+    CheckOptions, CheckReport, Error, SharedDiagnostic,
 };
 use rayon::prelude::*;
 use std::{
@@ -88,16 +88,51 @@ impl WorkspaceSession {
         profile::record("session_check", |r| self.check_with(options, r))
     }
 
+    /// Return a snapshot that shares unchanged diagnostics with the session.
+    /// Holding the report does not prevent subsequent updates.
+    pub fn check_shared(
+        &self,
+        options: &CheckOptions,
+    ) -> Result<CheckReport<SharedDiagnostic>, Error> {
+        self.report_with(options, &mut Recorder::default(), SharedDiagnostic::clone)
+    }
+
+    /// Measure a check that shares its diagnostic data.
+    pub fn check_shared_profiled(
+        &self,
+        options: &CheckOptions,
+    ) -> Result<Profiled<CheckReport<SharedDiagnostic>>, Error> {
+        profile::record("session_check", |r| {
+            self.report_with(options, r, SharedDiagnostic::clone)
+        })
+    }
+
     pub(crate) fn check_with(
         &self,
         options: &CheckOptions,
         r: &mut Recorder<'_>,
     ) -> Result<CheckReport, Error> {
+        self.report_with(options, r, |d| (**d).clone())
+    }
+
+    fn report_with<T>(
+        &self,
+        options: &CheckOptions,
+        r: &mut Recorder<'_>,
+        project: fn(&SharedDiagnostic) -> T,
+    ) -> Result<CheckReport<T>, Error> {
         // Do not hold a lock while Rayon is executing rules. Concurrent
         // checks may start cold, and only publish complete results. Updates
         // require exclusive access to the session.
         let mut cache = std::mem::take(&mut *self.diagnostics.lock().unwrap());
-        let report = check_facts(&self.workspace, &self.store, options, Some(&mut cache), r);
+        let report = check_facts(
+            &self.workspace,
+            &self.store,
+            options,
+            &mut cache,
+            r,
+            project,
+        );
         *self.diagnostics.lock().unwrap() = cache;
         report
     }

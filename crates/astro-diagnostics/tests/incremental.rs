@@ -1019,7 +1019,7 @@ fn concurrent_profiles_attribute_shared_builds_once_without_mixing_rules() {
     // Either selection can finish last. Now the full selection is guaranteed warm.
     let cached = session.check_profiled(&options).unwrap();
     let reused = phase(phase(&cached.profile.root, "analysis"), "rules");
-    assert_eq!(reused.rules.iter().filter(|r| r.reused).count(), 14);
+    assert_eq!(reused.rules.iter().filter(|r| r.reused).count(), 15);
     assert!(reused
         .caches
         .values()
@@ -1274,4 +1274,141 @@ fn cached_sibling_findings_follow_inline_suppression_without_a_title_change() {
         assert_eq!(checked.value.diagnostics.len(), count);
         assert_eq!(app.verify_rules(&session, &options).len(), count);
     }
+}
+
+#[test]
+fn shared_reports_keep_old_snapshots_and_only_merge_affected_entries() {
+    let app = App::new();
+    let text = "# Start\n\n### Skipped";
+    for path in ["src/a.md", "src/b.mdx", "src/c.md"] {
+        app.write(path, text);
+    }
+    let options = CheckOptions {
+        rules: RuleFilter::Only(vec!["heading-level-skipped".into(); 2]),
+        include: vec!["src/*.md*".into()],
+        ..CheckOptions::default()
+    };
+    let mut session = WorkspaceSession::open(&app.0).unwrap();
+    let first = session.check_shared(&options).unwrap();
+    assert_eq!(first.diagnostics.len(), 6);
+    let original = render_json(&first);
+    let retained = first.diagnostics[0].compact_json().unwrap();
+    let moved = &first.diagnostics[2];
+    assert_eq!(moved.line.unwrap().get(), 3);
+    let old_json = moved.compact_json().unwrap().get().to_owned();
+
+    app.write("src/b.mdx", &format!("\n\n{text}"));
+    session.update(["src/b.mdx"]).unwrap();
+    let next = session.check_shared_profiled(&options).unwrap();
+    let analysis = phase(&next.profile.root, "analysis");
+    let context = phase(analysis, "context");
+    assert_eq!(context.counts["plan_reused"], 1);
+    assert_eq!(context.counts["selected_pages"], 3);
+    assert_eq!(phase(analysis, "rules").counts["retained"], 4);
+    assert_eq!(phase(analysis, "suppress").counts["checked"], 2);
+    assert_eq!(phase(analysis, "sort").counts["incoming"], 2);
+    let report = next.value;
+    let fresh = check(&CheckRequest {
+        root: app.0.clone(),
+        options: options.clone(),
+    })
+    .unwrap();
+    assert_eq!(render_json(&report), render_json(&fresh));
+    assert_eq!(
+        serde_json::to_vec(&report).unwrap(),
+        serde_json::to_vec(&fresh).unwrap()
+    );
+    assert!(std::ptr::eq(
+        retained,
+        report.diagnostics[0].compact_json().unwrap()
+    ));
+    assert_eq!(report.diagnostics[2].fingerprint, moved.fingerprint);
+    assert_eq!(report.diagnostics[2].line.unwrap().get(), 5);
+    assert_ne!(
+        report.diagnostics[2].compact_json().unwrap().get(),
+        old_json
+    );
+    for (cached, owned) in report.diagnostics.iter().zip(&fresh.diagnostics) {
+        assert_eq!(
+            cached.compact_json().unwrap().get(),
+            serde_json::to_string(owned).unwrap()
+        );
+    }
+    app.write("src/b.mdx", "# Fixed");
+    session.refresh().unwrap();
+    assert_eq!(app.verify_rules(&session, &options).len(), 4);
+    drop(session);
+    assert_eq!(render_json(&first), original);
+    assert_eq!(moved.compact_json().unwrap().get(), old_json);
+}
+
+#[test]
+fn absolute_links_follow_each_apps_config_and_dirty_sources_independently() {
+    let app = App::new();
+    for prefix in ["", "nested/"] {
+        fs::create_dir_all(app.0.join(format!("{prefix}src/pages"))).unwrap();
+        app.write(&format!("{prefix}astro.config.mjs"), "export default {};");
+        app.write(&format!("{prefix}src/pages/index.md"), "[link](/missing)");
+        app.write(&format!("{prefix}src/pages/ok.astro"), "<main />");
+    }
+    let mut session = WorkspaceSession::open(&app.0).unwrap();
+    let options = CheckOptions {
+        rules: RuleFilter::Only(vec!["broken-absolute-link".into()]),
+        ..CheckOptions::default()
+    };
+    let verify = |session: &WorkspaceSession, reused: usize, pages: usize, findings: usize| {
+        let result = session.check_profiled(&options).unwrap();
+        let analysis = phase(&result.profile.root, "analysis");
+        assert_eq!(phase(analysis, "context").counts["plan_reused"], reused);
+        let rule = &phase(analysis, "rules").rules[0];
+        assert_eq!(rule.scoped_pages, Some(pages));
+        assert_eq!(rule.reused, pages == 0);
+        assert_eq!(rule.findings, findings);
+        let fresh = check(&CheckRequest {
+            root: app.0.clone(),
+            options: options.clone(),
+        })
+        .unwrap();
+        assert_eq!(render_json(&result.value), render_json(&fresh));
+    };
+    assert_eq!(app.verify_rules(&session, &options).len(), 2);
+    verify(&session, 1, 0, 2);
+    app.write(
+        "nested/astro.config.mjs",
+        "export default { integrations: [] };",
+    );
+    verify(&session, 1, 1, 1);
+    app.write("nested/src/pages/index.md", "[changed](/still-missing)");
+    session.update(["nested/src/pages/index.md"]).unwrap();
+    verify(&session, 1, 0, 1);
+    app.write("src/pages/index.md", "[fixed](/ok)");
+    app.write("nested/astro.config.mjs", "export default {};");
+    session.update(["src/pages/index.md"]).unwrap();
+    verify(&session, 1, 2, 1);
+    app.write("nested/src/pages/still-missing.astro", "<main />");
+    assert!(session.refresh().unwrap().rebuilt);
+    let selected = app.check().workspace.file_count;
+    verify(&session, 0, selected, 0);
+    verify(&session, 1, 0, 0);
+}
+
+#[test]
+fn a_diff_reuses_ids_but_reads_the_head_route_config_and_app_roots() {
+    let base = App::new();
+    let head = App::new();
+    for app in [&base, &head] {
+        fs::create_dir_all(app.0.join("src/pages")).unwrap();
+        app.write("src/pages/page.md", "[link](/missing)");
+    }
+    base.write("astro.config.mjs", "export default { i18n: {} };");
+    let profile = verify_profiled_diff(&base, &head, 4);
+    let analysis = phase(phase(&profile, "head_check"), "analysis");
+    assert_eq!(phase(analysis, "context").counts["plan_reused"], 1);
+    let routes = phase(analysis, "rules")
+        .rules
+        .iter()
+        .find(|r| r.id == "broken-absolute-link")
+        .unwrap();
+    assert_eq!(routes.scoped_pages, Some(1));
+    assert_eq!(routes.findings, 1);
 }

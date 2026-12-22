@@ -169,12 +169,15 @@ fn finish_check(
     Ok(ExitCode::from(check_code(report, threshold)))
 }
 
-pub(crate) fn check_code(report: &CheckReport, threshold: Severity) -> u8 {
+pub(crate) fn check_code<D: std::borrow::Borrow<astro_diagnostics::Diagnostic>>(
+    report: &CheckReport<D>,
+    threshold: Severity,
+) -> u8 {
     u8::from(
         report
             .diagnostics
             .iter()
-            .any(|d| d.severity.is_at_least(threshold)),
+            .any(|d| d.borrow().severity.is_at_least(threshold)),
     )
 }
 

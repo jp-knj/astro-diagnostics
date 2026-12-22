@@ -94,7 +94,7 @@ pub(crate) fn render_html(report: &CheckReport) -> String {
     html
 }
 
-pub(crate) fn render_json(report: &CheckReport) -> String {
+pub(crate) fn render_json<D: serde::Serialize>(report: &CheckReport<D>) -> String {
     serde_json::to_string_pretty(report).expect("check report should serialize")
 }
 
