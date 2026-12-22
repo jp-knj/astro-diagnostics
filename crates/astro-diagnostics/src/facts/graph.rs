@@ -557,3 +557,73 @@ impl<'a> Linker<'a> {
         found.ok_or(UnknownReason::Unresolved)
     }
 }
+
+#[test]
+fn matches_lean_inventory_owners() {
+    fn populate(index: &mut FileIndex, mask: usize) {
+        for (bit, path) in ["a.mdx", "banner.svg", "b.mdx"].into_iter().enumerate() {
+            if mask & (1 << bit) != 0 {
+                index.register(Path::new(path));
+            }
+        }
+    }
+
+    let mut cases = 0;
+    for line in include_str!("incremental.txt")
+        .lines()
+        .filter_map(|l| l.strip_prefix("index "))
+    {
+        let mut fields = line.split_whitespace();
+        let mut ws = WorkspaceAnalysis::from_files(
+            ["b.ts", "a.ts"]
+                .map(|name| extract::empty(Path::new(name), ""))
+                .into(),
+        );
+        populate(&mut ws.index, fields.next().unwrap().parse().unwrap());
+        let mut next = FileIndex::from_modules(&ws.files);
+        populate(&mut next, fields.next().unwrap().parse().unwrap());
+        let owners: Vec<_> = fields
+            .map(|field| match field {
+                "-" => None,
+                id => Some(FileId(id.parse().unwrap())),
+            })
+            .collect();
+        assert_eq!(next.paths.len(), owners.len());
+
+        // Tag each import with its old owner's slot so a move to the
+        // wrong page is observable even when the targets are identical.
+        ws.mdx_imports
+            .resize_with(ws.index.paths.len(), Box::default);
+        for (path, id) in &ws.index.paths {
+            if path.extension().is_some_and(|ext| ext == "mdx") {
+                ws.mdx_imports[id.0] = Box::new([Some(Ok((FileId(1), Span::empty(id.0))))]);
+            }
+        }
+        for (path, id) in &next.paths {
+            assert_eq!(ws.index.id(path), owners[id.0], "{line} {path:?}");
+        }
+        ws.replace_page_index(next);
+        assert_eq!(ws.index.module(Path::new("a.ts")), Some(0));
+        assert_eq!(ws.index.module(Path::new("b.ts")), Some(1));
+        assert_eq!(ws.mdx_imports.len(), owners.len());
+        for (path, id) in &ws.index.paths {
+            let links = &ws.mdx_imports[id.0];
+            if id.0 >= 2 {
+                assert_eq!(ws.index.module(path), None);
+            }
+            if let Some(old) =
+                owners[id.0].filter(|_| path.extension().is_some_and(|ext| ext == "mdx"))
+            {
+                assert_eq!(
+                    &**links,
+                    &[Some(Ok((FileId(1), Span::empty(old.0))))],
+                    "{line}"
+                );
+            } else {
+                assert!(links.is_empty(), "{line} {path:?}");
+            }
+        }
+        cases += 1;
+    }
+    assert_eq!(cases, 64);
+}

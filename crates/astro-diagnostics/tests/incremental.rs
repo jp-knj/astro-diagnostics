@@ -1144,6 +1144,122 @@ fn concurrent_profiles_attribute_shared_builds_once_without_mixing_rules() {
 }
 
 #[test]
+fn matches_lean_source_decisions_after_rediscovery() {
+    fn put(app: &App, path: &str, input: &str) {
+        match input {
+            "new" => {}
+            "bad" => fs::write(app.0.join(path), [0xff]).unwrap(),
+            "empty" => app.write(path, ""),
+            "a" => app.write(path, "# Title\n\n### A"),
+            "b" => app.write(path, "# Title\n\n##  B"),
+            _ => panic!("unexpected Lean input {input}"),
+        }
+    }
+
+    let mut cases = 0;
+    for line in include_str!("../src/facts/incremental.txt")
+        .lines()
+        .filter_map(|l| l.strip_prefix("source "))
+    {
+        let [previous, notified, input, decision]: [&str; 4] = line
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        for path in ["src/extra.mdx", "src/extra.astro"] {
+            let app = App::new();
+            put(&app, path, previous);
+            let mut session = WorkspaceSession::open(&app.0).unwrap();
+            app.verify(&session);
+            put(&app, path, input);
+            // A configuration event forces discovery, even for existing files.
+            let mut paths = vec!["astro.config.mjs"];
+            if notified.parse::<bool>().unwrap() {
+                paths.push(path);
+            }
+            let result = session.update_profiled(paths).unwrap();
+            let sources = phase(&result.profile.root, "sources");
+            let actual = match sources.files.as_slice() {
+                [] => "skip",
+                [f] if f.path == path && f.status == "reused" => "reuse",
+                [f] if f.path == path && matches!(f.status, "parsed" | "unreadable") => "parse",
+                files => panic!("unexpected source reads: {files:?}"),
+            };
+            assert_eq!(actual, decision, "{path} {line}");
+            app.verify(&session);
+            cases += 1;
+        }
+    }
+    assert_eq!(cases, 52);
+}
+
+#[test]
+fn matches_lean_fragment_scopes_after_retargeting() {
+    const OWNER: &str = "src/index.md";
+    const TARGETS: [&str; 2] = ["src/a.md", "src/b.md"];
+    fn links(mask: usize) -> String {
+        ["[a](./a.md#hello)\n", "[b](./b.md#hello)\n"]
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, link)| (mask & (1 << i) != 0).then_some(link))
+            .collect()
+    }
+
+    let options = CheckOptions {
+        include: vec![OWNER.into()],
+        rules: RuleFilter::Only(vec!["broken-link-fragment".into()]),
+        ..CheckOptions::default()
+    };
+    let mut cases = 0;
+    for line in include_str!("../src/facts/incremental.txt")
+        .lines()
+        .filter_map(|l| l.strip_prefix("fragment "))
+    {
+        let mut fields = line.split_whitespace();
+        let app = App::new();
+        app.write(OWNER, &links(fields.next().unwrap().parse().unwrap()));
+        for target in TARGETS {
+            app.write(target, "# Hello");
+        }
+        let mut session = WorkspaceSession::open(&app.0).unwrap();
+        app.verify_rules(&session, &options);
+        app.write(OWNER, &links(fields.next().unwrap().parse().unwrap()));
+        session.update([OWNER]).unwrap();
+        app.verify_rules(&session, &options);
+
+        let mut missing = 0;
+        for (mask, rerun) in fields.enumerate() {
+            missing ^= mask;
+            let mut changed = Vec::new();
+            for (i, target) in TARGETS.into_iter().enumerate() {
+                if mask & (1 << i) != 0 {
+                    changed.push(target);
+                    app.write(
+                        target,
+                        if missing & (1 << i) == 0 {
+                            "# Hello"
+                        } else {
+                            "# Other"
+                        },
+                    );
+                }
+            }
+            session.update(changed).unwrap();
+            let result = session.check_profiled(&options).unwrap();
+            let rule = &phase(phase(&result.profile.root, "analysis"), "rules").rules[0];
+            assert_eq!(
+                rule.reused,
+                !rerun.parse::<bool>().unwrap(),
+                "{line} {mask}"
+            );
+            app.verify_rules(&session, &options);
+            cases += 1;
+        }
+    }
+    assert_eq!(cases, 64);
+}
+
+#[test]
 fn profiled_edits_measure_reuse_reevaluation_and_rediscovery() {
     let app = App::new();
     let mut session = WorkspaceSession::open(&app.0).unwrap();

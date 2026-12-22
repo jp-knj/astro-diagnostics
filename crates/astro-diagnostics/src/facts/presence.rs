@@ -60,16 +60,17 @@ mod tests {
         }
     }
 
-    #[test]
-    fn matches_lean_decisions() {
-        let states = [
-            Presence::Absent,
-            Presence::Present,
-            Presence::Unknown(UnknownReason::Dynamic),
-        ];
+    fn decisions(left: UnknownReason, right: UnknownReason) -> String {
+        let states = |reason| {
+            [
+                Presence::Absent,
+                Presence::Present,
+                Presence::Unknown(reason),
+            ]
+        };
         let mut table = String::new();
-        for a in states {
-            for b in states {
+        for a in states(left) {
+            for b in states(right) {
                 writeln!(
                     table,
                     "merge {} {} {}",
@@ -95,6 +96,27 @@ mod tests {
         for n in [0, 1, 2] {
             writeln!(table, "unique {n} {}", unique_target(n)).unwrap();
         }
-        assert_eq!(table, include_str!("decisions.txt"));
+        table
+    }
+
+    #[test]
+    fn matches_lean_decisions() {
+        // The Lean model erases the reason, including when the two
+        // operands are unknown for different reasons.
+        let reasons = [
+            UnknownReason::Dynamic,
+            UnknownReason::Unresolved,
+            UnknownReason::Ambiguous,
+            UnknownReason::Cycle,
+            UnknownReason::MutatedOrEscaped,
+            UnknownReason::Syntax,
+            UnknownReason::Unreadable,
+            UnknownReason::Limit,
+        ];
+        for left in reasons {
+            for right in reasons {
+                assert_eq!(decisions(left, right), include_str!("decisions.txt"));
+            }
+        }
     }
 }
