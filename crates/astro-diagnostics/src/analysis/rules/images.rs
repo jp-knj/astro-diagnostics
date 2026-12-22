@@ -7,15 +7,14 @@ pub(crate) fn image_missing_dimensions(
 ) {
     for entry in context.analyzed_files() {
         for image in &entry.facts.images {
-            if image.has_width && image.has_height {
-                continue;
-            }
-
-            let missing = match (image.has_width, image.has_height) {
-                (false, false) => "width and height",
-                (false, true) => "width",
-                (true, false) => "height",
-                (true, true) => unreachable!(),
+            let missing = match (
+                image.width.report_missing(true),
+                image.height.report_missing(true),
+            ) {
+                (true, true) => "width and height",
+                (true, false) => "width",
+                (false, true) => "height",
+                (false, false) => continue,
             };
 
             diagnostics.push(entry.diagnostic(

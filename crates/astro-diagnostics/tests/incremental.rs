@@ -667,6 +667,45 @@ fn diff_resolves_relative_imports_against_each_checkout() {
 }
 
 #[test]
+fn mdx_mixed_headings_and_image_spreads_survive_edits() {
+    let base = App::new();
+    let head = App::new();
+    let path = "src/guide.mdx";
+    let original = "## Build\r\n<h3>Flags</h3>\r\n#### Output\r\n<img {...props} />";
+    for app in [&base, &head] {
+        app.write(path, original);
+        app.write("src/view.md", "[flags](./guide.mdx#flags)");
+    }
+    let options = CheckOptions {
+        include: vec![path.into(), "src/view.md".into()],
+        ..CheckOptions::default()
+    };
+    let mut session = WorkspaceSession::open(&head.0).unwrap();
+    assert_eq!(head.verify_rules(&session, &options), Vec::<String>::new());
+
+    head.write(path, "## Build\r\n<h4>Other</h4>\r\n#### Output\r\n<img />");
+    session.update([path]).unwrap();
+    assert_eq!(
+        head.verify_rules(&session, &options),
+        [
+            "heading-level-skipped",
+            "image-missing-alt-text",
+            "image-missing-dimensions",
+            "broken-link-fragment"
+        ]
+    );
+    let report = session.check(&options).unwrap();
+    assert_eq!(report.diagnostics[0].line.unwrap().get(), 2);
+    assert_eq!(report.diagnostics[1].line.unwrap().get(), 4);
+    app_verify_diff(&base, &head, &session);
+
+    head.write(path, "## Build\n<h3><Title /></h3>\n#### Output");
+    session.refresh().unwrap();
+    assert_eq!(head.verify_rules(&session, &options), Vec::<String>::new());
+    app_verify_diff(&base, &head, &session);
+}
+
+#[test]
 fn mdx_updates_recheck_incoming_links_and_diff_matches_separate_reports() {
     let base = App::new();
     let head = App::new();

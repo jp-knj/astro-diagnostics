@@ -51,8 +51,10 @@ pub(crate) fn project(app: &App, file: &WorkspaceFile, source: &str, f: &FileFac
         .headings
         .iter()
         .map(|h| HeadingFact {
+            start: f.elements[h.element].opening.start,
             level: h.level,
             text: h.text.as_deref().unwrap_or_default().into(),
+            dynamic: h.text.is_none(),
             line: f.line(f.elements[h.element].opening.start),
         })
         .collect();
@@ -146,9 +148,6 @@ fn images(
         let el = &f.elements[id];
         let span = el.opening;
         let line = f.line(span.start);
-        let has = |name| !el.presence(name).report_missing(true);
-        let has_width = has("width");
-        let has_height = has("height");
         if el.name == "img" {
             let nonempty_alt = match el.value("alt") {
                 Some(StaticValue::String(s)) => Presence::known(!s.trim().is_empty()),
@@ -157,13 +156,14 @@ fn images(
                 _ => el.presence("alt"),
             };
             images.push(ImageTagFact {
-                has_width,
-                has_height,
+                width: el.presence("width"),
+                height: el.presence("height"),
                 nonempty_alt,
                 line,
                 span,
             });
         } else {
+            let has = |name| !el.presence(name).report_missing(true);
             let src = match el.value("src") {
                 Some(StaticValue::String(s)) => ComponentImageSrc::Literal(s.as_str().into()),
                 None => ComponentImageSrc::Missing,
@@ -171,8 +171,8 @@ fn images(
             };
             component_images.push(ComponentImageFact {
                 component: el.name.as_str().into(),
-                has_width,
-                has_height,
+                has_width: has("width"),
+                has_height: has("height"),
                 has_alt: has("alt"),
                 has_infer_size: has("inferSize"),
                 has_spread: el.uncertainty.is_some(),

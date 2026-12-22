@@ -33,7 +33,7 @@ pub(crate) use props::PropDeclarations;
 pub(crate) use warning::ParseWarning;
 
 use frontmatter::parse_markdown_like;
-use headings::extract_html_headings;
+use headings::MdxHeadings;
 use images::extract_image_tags;
 use links::extract_markdown_links;
 use masking::{scan_markdown, splice_masked_body, MarkdownBody};
@@ -83,35 +83,31 @@ pub(crate) struct MdxCall {
     pub(crate) spread: bool,
 }
 
-#[derive(Default)]
-struct MdxTags {
-    islands: Vec<islands::IslandUse>,
-    component_images: Vec<images::ComponentImageFact>,
-    calls: Vec<MdxCall>,
-}
-
-fn scan_mdx(
-    masked: &str,
-    imports: &[imports::ImportFact],
-    links: &mut Vec<LinkFact>,
-    warnings: &mut Vec<ParseWarning>,
-) -> MdxTags {
-    let mut tags = MdxTags::default();
+fn scan_mdx(source: &str, masked: &str, facts: &mut Facts) {
     let mut cursor = LineCursor::new(masked);
+    let mut headings = MdxHeadings::new(source, std::mem::take(&mut facts.headings));
     // The same local name may occur in several imports in malformed MDX.
     // Keep image detection independent of which import resolves after linking.
     let mut locals = BTreeMap::new();
-    for import in imports {
+    for import in &facts.imports {
         for name in &import.local_names {
             *locals.entry(name.as_ref()).or_insert(false) |=
                 import.source.as_ref() == "astro:assets";
         }
     }
-    template::scan_template(masked, warnings, |tag| {
-        tags.islands.extend(islands::island(tag, &mut cursor));
+    template::scan_markup(masked, &mut facts.parse_warnings, |span, event| {
+        headings.visit(span, event, &mut cursor);
+        let template::Markup::Open(tag) = event else {
+            return;
+        };
+        if tag.name == "img" {
+            facts.images.push(images::mdx_image_fact(tag, &mut cursor));
+        }
+        facts.islands.extend(islands::island(tag, &mut cursor));
         if let Some(&asset) = locals.get(tag.name) {
             if asset {
-                tags.component_images
+                facts
+                    .component_images
                     .push(images::component_image_fact(tag, &mut cursor));
             }
             let mut call = MdxCall {
@@ -127,16 +123,16 @@ fn scan_mdx(
                     template::AttributeOrSpread::Spread(_) => call.spread = true,
                 }
             }
-            tags.calls.push(call);
+            facts.mdx_calls.push(call);
         }
         links::collect_link_attributes(
             tag,
             &mut cursor,
-            links,
+            &mut facts.links,
             links::is_source_link_attribute_name,
         );
     });
-    tags
+    facts.headings = headings.finish();
 }
 
 /// Placeholder facts for a page file that could not be read (missing, IO
@@ -176,6 +172,7 @@ fn parse_markdown_file(
     source: &str,
     timer: &mut FileClock<'_>,
 ) -> Facts {
+    let mdx = file.kind == crate::repo::WorkspaceFileKind::Mdx;
     let parsed = parse_markdown_like(source);
     let MarkdownBody {
         masked,
@@ -183,10 +180,10 @@ fn parse_markdown_file(
         imports,
     } = timer.time(
         |t| &mut t.mask_ns,
-        || scan_markdown(source, parsed.body, false),
+        || scan_markdown(source, parsed.body, mdx),
     );
 
-    Facts {
+    let mut facts = Facts {
         frontmatter: parsed.frontmatter,
         frontmatter_non_empty_lines: parsed.frontmatter_non_empty_lines,
         imports,
@@ -195,57 +192,23 @@ fn parse_markdown_file(
         headings,
         islands: Vec::new(),
         links: extract_markdown_links(&masked, 0),
-        images: extract_image_tags(&masked, 0),
+        images: Vec::new(),
         component_images: Vec::new(),
         mdx_calls: Vec::new(),
         prop_declarations: PropDeclarations::default(),
         slug: derive_slug(app, file),
         parse_warnings: parsed.parse_warnings,
         suppressions: extract_suppressions(&masked),
+    };
+    if mdx {
+        timer.time(
+            |t| &mut t.template_ns,
+            || scan_mdx(source, &masked, &mut facts),
+        );
+    } else {
+        facts.images = extract_image_tags(&masked, 0);
     }
-}
-
-fn parse_mdx_file(
-    app: &App,
-    file: &WorkspaceFile,
-    source: &str,
-    timer: &mut FileClock<'_>,
-) -> Facts {
-    let parsed = parse_markdown_like(source);
-    let MarkdownBody {
-        masked,
-        mut headings,
-        imports,
-    } = timer.time(
-        |t| &mut t.mask_ns,
-        || scan_markdown(source, parsed.body, true),
-    );
-    headings.extend(extract_html_headings(&masked, source));
-
-    let mut parse_warnings = parsed.parse_warnings;
-    let mut links = extract_markdown_links(&masked, 0);
-    let tags = timer.time(
-        |t| &mut t.template_ns,
-        || scan_mdx(&masked, &imports, &mut links, &mut parse_warnings),
-    );
-
-    Facts {
-        frontmatter: parsed.frontmatter,
-        frontmatter_non_empty_lines: parsed.frontmatter_non_empty_lines,
-        imports,
-        unused_imports: std::sync::OnceLock::new(),
-        anchors: std::sync::OnceLock::new(),
-        headings,
-        islands: tags.islands,
-        links,
-        images: extract_image_tags(&masked, 0),
-        component_images: tags.component_images,
-        mdx_calls: tags.calls,
-        prop_declarations: PropDeclarations::default(),
-        slug: derive_slug(app, file),
-        parse_warnings,
-        suppressions: extract_suppressions(&masked),
-    }
+    facts
 }
 
 #[cfg(test)]
@@ -268,6 +231,11 @@ mod tests {
             kind,
         };
         (app, file)
+    }
+
+    pub(super) fn mdx(source: &str) -> Facts {
+        let (app, file) = stub_app_and_file(WorkspaceFileKind::Mdx);
+        parse_markdown_file(&app, &file, source, &mut FileClock::default())
     }
 
     #[test]
@@ -340,7 +308,6 @@ mod tests {
 
     #[test]
     fn mdx_collects_original_heading_text_and_import_spans_in_one_pass() {
-        let (app, file) = stub_app_and_file(WorkspaceFileKind::Mdx);
         let source = concat!(
             "\r\n---\r\ntitle: 日本語\r\n---\r\n",
             "~~~mdx\r\n# Hidden\r\nimport Hidden from './hidden';\r\n~~~\r\n",
@@ -349,7 +316,7 @@ mod tests {
             "import './theme.css';\r\n",
             "<B /><C />",
         );
-        let facts = parse_mdx_file(&app, &file, source, &mut FileClock::default());
+        let facts = mdx(source);
         assert_eq!(facts.headings.len(), 1);
         let heading = &facts.headings[0];
         assert_eq!(heading.line.unwrap().get(), 9);
@@ -385,14 +352,13 @@ mod tests {
 
     #[test]
     fn mdx_calls_only_retain_imported_tags_and_their_props_in_source_order() {
-        let (app, file) = stub_app_and_file(WorkspaceFileKind::Mdx);
         let source = concat!(
             "import Card from './Card.astro';\r\n",
             "import Badge from './Badge.astro';\n",
             "日<Card {title} {...rest}><div><Badge label='Hi' /></div>",
             "<!-- <Badge/> -->{\"<Card/>\"}<Other hidden/></Card><Card/>",
         );
-        let facts = parse_mdx_file(&app, &file, source, &mut FileClock::default());
+        let facts = mdx(source);
         let calls = &facts.mdx_calls;
         assert_eq!(calls.len(), 3);
         assert_eq!(calls[0].opening.slice(source), "<Card {title} {...rest}>");
@@ -425,15 +391,101 @@ mod tests {
     }
 
     #[test]
+    fn mdx_interleaves_headings_by_opening_position_and_keeps_original_text() {
+        let source = concat!(
+            "---\r\ntitle: 案内\r\n---\r\n",
+            "## Build\r\n",
+            "<h3 title='a > b'>設定 <em title='>'>概要</em>\r\n `code`</h3><h4>Next</h4>\r\n",
+            "#### Output\r\n",
+            "<h2>End</h2>",
+        );
+        let facts = mdx(source);
+        let starts = facts.headings.iter().map(|h| h.start).collect::<Vec<_>>();
+        assert_eq!(
+            starts,
+            ["## Build", "<h3 ", "<h4>", "#### Output", "<h2>"].map(|s| source.find(s).unwrap())
+        );
+        let headings: Vec<_> = facts
+            .headings
+            .iter()
+            .map(|h| (h.level, h.text.as_ref(), h.line.unwrap().get()))
+            .collect();
+        assert_eq!(
+            headings,
+            [
+                (2, "Build", 4),
+                (3, "設定 概要 `code`", 5),
+                (4, "Next", 6),
+                (4, "Output", 7),
+                (2, "End", 8),
+            ]
+        );
+    }
+
+    #[test]
+    fn mdx_ignores_examples_and_opaque_markup_for_headings_and_images() {
+        let source = concat!(
+            "<!-- <h3>Note</h3><img/>\n# Hidden\n-->\n",
+            "<script>const example = '<h2>Hi</h2><img/>';\n# Hidden\n</script>\n",
+            "<style>div::after { content: '<img/>' }</style>\n",
+            "{/* <h1>String</h1><img/>\n# Hidden\n*/}\n",
+            "<Card example='<h4>Example</h4><img/>\n# Hidden' />\n",
+            "`<img/><h3>Inline</h3>`\n~~~mdx\n<img/><h1>Fence</h1>\n~~~\n",
+            "<h2>Unclosed<img alt='a > b' width={w} height='20'/>",
+        );
+        let facts = mdx(source);
+        assert!(facts.headings.is_empty(), "{:?}", facts.headings);
+        assert_eq!(facts.images.len(), 1);
+        assert_eq!(
+            facts.images[0].span.slice(source),
+            "<img alt='a > b' width={w} height='20'/>"
+        );
+        assert!(
+            matches!(&facts.parse_warnings[..], [ParseWarning::UnclosedElement { name }] if name.as_ref() == "h2")
+        );
+    }
+
+    #[test]
+    fn mdx_dynamic_headings_keep_levels_without_proving_fragments_missing() {
+        for markup in [
+            "<h2>{title}</h2>",
+            "<h2><Title /></h2>",
+            "<h2>See {link}</h2>",
+            "<h2 id={slug}>Options</h2>",
+            "<h2 {...attrs}>Options</h2>",
+        ] {
+            let source = format!("# Start\n{markup}\n### End");
+            let facts = mdx(&source);
+            assert_eq!(facts.headings.len(), 3);
+            assert_eq!(facts.headings[1].level, 2);
+            let set = AnchorSet::build(&facts.headings, &source);
+            assert_eq!(set.verdict("end"), AnchorVerdict::Found);
+            assert_eq!(set.verdict("runtime"), AnchorVerdict::Unverifiable);
+        }
+    }
+
+    #[test]
+    fn mdx_nested_headings_keep_opening_order_after_stray_close() {
+        let source = "<h2>Outer</h4><h3>Inner</h3></h2>\n## After";
+        let facts = mdx(source);
+        assert_eq!(
+            facts.headings.iter().map(|h| h.level).collect::<Vec<_>>(),
+            [2, 3, 2]
+        );
+        assert!(
+            matches!(&facts.parse_warnings[..], [ParseWarning::StrayCloseTag { name }] if name.as_ref() == "h4")
+        );
+    }
+
+    #[test]
     fn mdx_rejects_tag_prefixes_and_keeps_offsets_after_inline_code() {
-        let (app, file) = stub_app_and_file(WorkspaceFileKind::Mdx);
         let source = concat!(
             "<header><h2x>skip</h2x></header>\n",
             "`<h1>skip</h1>`<h2>使い方 `code`</h2>\r\n",
             "<img-icon />`<img />`<img alt='例'/>[次](./next)\n",
             "<img",
         );
-        let facts = parse_mdx_file(&app, &file, source, &mut FileClock::default());
+        let facts = mdx(source);
         assert_eq!(facts.headings.len(), 1);
         assert_eq!(facts.headings[0].text.as_ref(), "使い方 `code`");
         assert_eq!(facts.headings[0].line.unwrap().get(), 2);
@@ -446,7 +498,6 @@ mod tests {
 
     #[test]
     fn nested_mdx_elements_keep_source_lines_across_siblings_and_attributes() {
-        let (app, file) = stub_app_and_file(WorkspaceFileKind::Mdx);
         let source = concat!(
             "import { Image } from 'astro:assets';\n",
             "<Outer\n  href='/a'>\n",
@@ -455,7 +506,7 @@ mod tests {
             "</Outer>\n",
             "<Next href='/c' />\n<Image src='/three.png' />",
         );
-        let facts = parse_mdx_file(&app, &file, source, &mut FileClock::default());
+        let facts = mdx(source);
         assert_eq!(
             facts
                 .islands
@@ -485,18 +536,16 @@ mod tests {
 
     #[test]
     fn mdx_extracts_islands_without_requiring_an_import() {
-        let (app, file) = stub_app_and_file(WorkspaceFileKind::Mdx);
         let source = "---\ntitle: Hi\n---\n\n# Heading\n\n<Counter client:load />";
-        let facts = parse_mdx_file(&app, &file, source, &mut FileClock::default());
+        let facts = mdx(source);
         assert!(facts.mdx_calls.is_empty());
         assert_eq!(facts.islands[0].component_name.as_ref(), "Counter");
     }
 
     #[test]
-    fn parse_mdx_file_extracts_string_href_like_props_as_link_facts() {
-        let (app, file) = stub_app_and_file(WorkspaceFileKind::Mdx);
+    fn mdx_extracts_string_href_like_props_as_link_facts() {
         let source = "---\ntitle: Hi\n---\n\n<LinkCard href=\"/guides/install/\" />\n<Card link=\"./intro/\" />";
-        let facts = parse_mdx_file(&app, &file, source, &mut FileClock::default());
+        let facts = mdx(source);
         let targets = facts
             .links
             .iter()
@@ -507,10 +556,9 @@ mod tests {
     }
 
     #[test]
-    fn parse_mdx_file_ignores_expression_href_props_for_v1() {
-        let (app, file) = stub_app_and_file(WorkspaceFileKind::Mdx);
+    fn mdx_ignores_expression_href_props_for_v1() {
         let source = "---\ntitle: Hi\n---\n\n<LinkCard href={route} />";
-        let facts = parse_mdx_file(&app, &file, source, &mut FileClock::default());
+        let facts = mdx(source);
 
         assert!(facts.links.is_empty());
     }
@@ -526,9 +574,8 @@ mod tests {
 
     #[test]
     fn mask_inline_code_image_inline_span_no_longer_reaches_extractor() {
-        let (app, file) = stub_app_and_file(WorkspaceFileKind::Mdx);
         let source = "---\ntitle: x\n---\n\nUse `<img />` for raw HTML.\n";
-        let facts = parse_mdx_file(&app, &file, source, &mut FileClock::default());
+        let facts = mdx(source);
         assert!(
             facts.images.is_empty(),
             "<img> inside an inline-code span must not reach the image extractor; got: {:?}",
