@@ -204,8 +204,11 @@ One inventory maps workspace-relative paths to snapshot-local `FileId`s.
 Native modules occupy a sorted prefix so module resolution can never
 mistake a Markdown page or a public asset for a module. The same IDs index
 source records, module links, MDX imports, component evidence and fragment
-dependencies. Reindexing assigns fresh IDs and discards old diagnostic
-dependencies. API callers still use workspace-relative paths.
+dependencies. Initial analysis consumes source results in workspace
+order as it assigns IDs. This avoids a second path lookup for each page.
+Public assets get an ID without consuming a source result. Reindexing
+assigns fresh IDs and discards old diagnostic dependencies. API callers
+still use workspace-relative paths.
 
 Each link pass caches module lookups by importing directory and specifier.
 In a single app, all directories share non-relative lookups. The cache
@@ -225,7 +228,23 @@ The indexes belong to one immutable snapshot. Calls return elements in
 source order, and references exclude the definition itself. A CLI check
 does not allocate either reverse index.
 
-Rayon workers extract per-file facts. Recursive evaluation visits recipes
+Source reads and parsing share the current Rayon pool. In a large batch,
+filesystem contention can increase read latency before parsing has enough
+workers. On Apple Silicon macOS with more than four workers and at least
+128 sources, refresh uses at most half the pool rounded up, with a minimum
+of four readers. Fresh analysis uses one fewer reader to leave more
+capacity for parsing. Other batches use the full pool by default. Both
+the library and CLI honor [the reader limit](cli.md#profile-a-run).
+
+When the limit is below the available parallelism, each reader takes up to
+32 consecutive inputs at a time. It compares retained source bytes before
+queuing any parsing and waits for the batch of parses before taking more
+inputs. Files larger than 256 KiB are parsed inline to bound the queued
+source buffers. Each source owns its output and timing slots, preserving
+inventory order across task completion orders. With no reduction in
+parallelism, each worker reads and parses a file directly.
+
+Recursive evaluation visits recipes
 in source order to keep cycle and depth-limit decisions deterministic.
 Once values are fixed, workers can assemble attributes, headings and
 links independently for each changed file. Rules share immutable inputs.
@@ -332,13 +351,16 @@ format is independent of the diagnostic and baseline schemas.
   coordination and work between instrumented steps.
 - `prepare`, `sources` and `rules` also have `work_ns`, the sum of item durations.
   The two branches of `prepare` can overlap and appear in a fixed order.
-  All times use monotonic elapsed nanoseconds, including waits. Never add
+  All times use monotonic elapsed nanoseconds. Never add
   work to the parent time or interpret it as CPU time.
 - `files` gives each relative path, kind, byte count and status
   (`parsed`, `reused`, `unreadable`). Read, byte comparison, UTF-8
   validation, Oxc parsing and semantics, Markdown scanning (`mask_ns`),
   MDX tag scanning (including visits) and remaining extraction time partition the file
-  duration. The scan also collects headings and imports. Reused sources
+  duration. The `sources` phase includes queue waits between reading and
+  parsing. Individual files record time spent in the stages themselves.
+  `sources.counts.readers` gives the batch's read concurrency limit.
+  The scan also collects headings and imports. Reused sources
   only have read and comparison time. Public assets have no source read.
 - `rules` preserves repeated IDs and counts findings before suppression.
   `reused` means the rule was skipped entirely. `scoped_pages` counts the

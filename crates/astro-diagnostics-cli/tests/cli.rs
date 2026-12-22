@@ -2556,3 +2556,86 @@ fn diff_profile_reports_each_checkout_and_preserves_stdout() {
     assert_eq!(sources["counts"]["reused"], 1);
     assert_eq!(phases.last().unwrap()["name"], "compare");
 }
+
+#[test]
+fn bounded_readers_keep_diff_order_and_profile_each_input_once() {
+    fn child<'a>(node: &'a Value, name: &str) -> &'a Value {
+        node["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap()
+    }
+
+    let base = AstroRepo::new("reader-base");
+    let head = AstroRepo::new("reader-head");
+    for repo in [&base, &head] {
+        repo.file("astro.config.mjs", "export default {};");
+        for i in 0..133 {
+            repo.file(&format!("src/pages/{i}.mdx"), &format!("# Heading {i}\n"));
+        }
+        repo.file("src/pages/large.md", &"a".repeat(300_000));
+        repo.file("src/pages/index.astro", "<p>Ready</p>");
+        repo.file("public/skipped.md", "# Asset");
+    }
+    head.file(
+        "src/pages/large.md",
+        &format!("{}\n[link](./missing.md)", "b".repeat(300_000)),
+    );
+    head.file("src/pages/88.mdx", "[other](./missing.md)");
+    head.file_bytes("src/pages/index.astro", &[0xff]);
+
+    let path = head.path().join("timings.json");
+    let diff = |limit: &str, profile: bool| {
+        let mut cli = AstroDiagnosticsCli::new()
+            .arg("diff")
+            .arg("--base")
+            .arg(base.path())
+            .arg("--head")
+            .arg(head.path())
+            .arg("--json")
+            .arg("-");
+        cli.command
+            .env("RAYON_NUM_THREADS", "4")
+            .env("ASTRO_DIAGNOSTICS_MAX_READERS", limit);
+        if profile {
+            cli = cli.arg("--profile-json").arg(&path);
+        }
+        cli.run()
+    };
+    let reference = diff("4", false);
+    assert_exit(&reference, 1);
+    assert_eq!(diff("1", false).stdout, reference.stdout);
+    for (limit, readers) in [("1", 1), ("2", 2), ("9", 4), ("invalid", 4)] {
+        let measured = diff(limit, true);
+        assert_eq!(measured.status, reference.status);
+        assert_eq!(measured.stdout, reference.stdout);
+        let data: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(data["threads"], 4);
+        let root = child(&data["root"], "diff");
+        let base_open = child(child(root, "prepare"), "base_open");
+        let initial = child(child(base_open, "facts"), "sources");
+        let refresh = child(child(root, "head_refresh"), "sources");
+        for batch in [initial, refresh] {
+            assert_eq!(batch["counts"]["readers"], readers);
+            assert_eq!(batch["counts"]["read"], 135);
+            let files = batch["files"].as_array().unwrap();
+            assert_eq!(files.len(), 135);
+            assert!(files
+                .windows(2)
+                .all(|pair| pair[0]["path"].as_str() < pair[1]["path"].as_str()));
+            assert_eq!(
+                batch["work_ns"],
+                files
+                    .iter()
+                    .map(|file| file["wall_ns"].as_u64().unwrap())
+                    .sum::<u64>()
+            );
+        }
+        assert_eq!(initial["counts"]["parsed"], 135);
+        assert_eq!(refresh["counts"]["parsed"], 2);
+        assert_eq!(refresh["counts"]["reused"], 132);
+        assert_eq!(refresh["counts"]["unreadable"], 1);
+    }
+}

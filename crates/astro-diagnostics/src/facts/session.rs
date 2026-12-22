@@ -10,11 +10,10 @@ use crate::{
         FactsStore,
     },
     pipeline::check_facts,
-    profile::{self, FileClock, FileTiming, Profiled, Recorder},
+    profile::{self, Profiled, Recorder},
     repo::{load_workspace, Workspace, WorkspaceFileKind},
     CheckOptions, CheckReport, Error, SharedDiagnostic,
 };
-use rayon::prelude::*;
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -302,23 +301,19 @@ impl WorkspaceSession {
             }
         }
         let mut analysis = WorkspaceAnalysis::from_files(snapshots);
-        let mut records = inventory(next, &mut analysis.index);
-        for record in &mut records {
-            let (a, i) = record.position;
-            let file = &next.apps[a].files[i];
+        self.store.records = inventory(next, &mut analysis.index, |file, record| {
             let Some(old) = current.index.id(&file.relative_path) else {
-                continue;
+                return;
             };
             let previous = &mut self.store.records[old.0];
             let (app, slot) = previous.position;
-            if self.workspace.apps[app].relative_root == next.apps[a].relative_root
+            if self.workspace.apps[app].relative_root == next.apps[record.position.0].relative_root
                 && self.workspace.apps[app].files[slot].kind == file.kind
             {
                 record.source = previous.source.take();
                 record.page = previous.page.take();
             }
-        }
-        self.store.records = records;
+        });
         *current = analysis;
     }
 
@@ -334,39 +329,21 @@ impl WorkspaceSession {
     }
 
     fn read_changes(&self, positions: &[FileId], r: &mut Recorder<'_>) -> Vec<(FileId, Extracted)> {
-        let read = |&id: &FileId, timing: Option<&mut FileTiming>| {
-            let (a, i) = self.store.records[id.0].position;
-            let app = &self.workspace.apps[a];
-            let file = &app.files[i];
-            FileClock::read(file, timing, |input, timer| {
-                let unchanged = timer.time(
-                    |t| &mut t.compare_ns,
-                    || {
-                        input
-                            .as_deref()
-                            .is_ok_and(|bytes| self.can_reuse(id, bytes))
-                    },
-                );
-                if unchanged {
-                    if let Some(t) = &mut timer.0 {
-                        t.status = "reused";
-                    }
-                    return None;
-                }
-                Some((id, extract_file(file, input, timer)))
-            })
-        };
-        r.files(positions.len(), |timings| match timings {
-            Some(slots) => positions
-                .par_iter()
-                .zip(slots)
-                .filter_map(|(pos, t)| read(pos, Some(t)))
-                .collect(),
-            None => positions
-                .par_iter()
-                .filter_map(|pos| read(pos, None))
-                .collect(),
-        })
+        crate::sources::process(
+            positions,
+            r,
+            crate::sources::Batch::Compare(&|id, bytes| self.can_reuse(id, bytes)),
+            |id| {
+                let (a, i) = self.store.records[id.0].position;
+                &self.workspace.apps[a].files[i]
+            },
+            // A refresh normally keeps almost all slots empty.
+            |id, file, input, timer| Box::new((id, extract_file(file, input, timer))),
+        )
+        .into_iter()
+        .flatten()
+        .map(|changed| *changed)
+        .collect()
     }
 
     fn apply(
@@ -414,7 +391,7 @@ impl WorkspaceSession {
                 }
             }
             if let Some(snapshot) = snapshot {
-                modules.push(snapshot);
+                modules.push(*snapshot);
             }
             update.parsed.push(path.clone());
         }

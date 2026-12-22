@@ -20,6 +20,7 @@ pub(crate) mod pipeline;
 pub mod profile;
 pub(crate) mod repo;
 pub(crate) mod report;
+mod sources;
 pub mod span;
 
 pub use config::{Config, Override, Thresholds};

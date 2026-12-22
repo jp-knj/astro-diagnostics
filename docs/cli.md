@@ -104,6 +104,22 @@ astro-diagnostics check . --profile-json timings.json --json -
 astro-diagnostics diff --base ../main-checkout --head . --profile --profile-json diff-times.json
 ```
 
+If source reads dominate, try limiting simultaneous file reads while
+keeping the same number of Rayon workers for parsing and rules.
+
+```sh
+RAYON_NUM_THREADS=8 ASTRO_DIAGNOSTICS_MAX_READERS=3 astro-diagnostics check . --profile
+```
+
+`ASTRO_DIAGNOSTICS_MAX_READERS` sets a positive integer limit per source
+batch for checks, diffs and sessions. The limit cannot exceed the pool
+size or file count. An unset, zero or invalid value selects the automatic
+setting. For example, on Apple Silicon with eight workers and at least
+128 sources, the default allows three simultaneous reads during initial
+analysis and four during refresh. See `readers` in the `sources` row for
+the effective limit. Directory discovery and reading config files are
+independent of this setting.
+
 The CLI measures from loading configuration through rendering and writing
 the requested reports. It excludes process startup, argument parsing and
 output of the profile itself. A saved baseline adds loading and comparison
