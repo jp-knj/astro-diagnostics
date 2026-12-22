@@ -1,7 +1,7 @@
 //! Collect evidence by resolved declaration, including excluded callers.
 use crate::{
     astro::FactsStore,
-    facts::{FileId, Presence, Resolution, UnknownReason, WorkspaceAnalysis},
+    facts::{FileId, Presence, UnknownReason, WorkspaceAnalysis},
     repo::{Workspace, WorkspaceFileKind},
     Span,
 };
@@ -52,10 +52,7 @@ impl ComponentIndex {
                     continue;
                 };
                 let mut targets = BTreeMap::new();
-                for import in &page.imports {
-                    let Some(target) = ws.mdx_import(id, &import.source) else {
-                        continue;
-                    };
+                for (import, target) in ws.local_mdx_imports(id, &page.imports) {
                     for local in &import.local_names {
                         if let Ok(target) = target {
                             targets.insert(local.as_ref(), target);
@@ -65,7 +62,7 @@ impl ComponentIndex {
                     }
                 }
                 for call in &page.mdx_calls {
-                    if let Some(target) = targets.get(call.name.as_ref()) {
+                    if let Some(&target) = targets.get(call.name.as_ref()) {
                         index.record(
                             ws,
                             id,
@@ -91,7 +88,7 @@ impl ComponentIndex {
                     .iter()
                     .filter(|b| !b.type_only && b.exported != "*")
                 {
-                    match ws.resolve(path, b.span) {
+                    match ws.resolve_id(id, b.span) {
                         Ok(target) if b.escapes || !complete => {
                             let reason = if complete {
                                 UnknownReason::Dynamic
@@ -114,7 +111,7 @@ impl ComponentIndex {
                 }
             }
             for el in &f.elements {
-                if let Ok(target) = ws.resolve(path, el.name_span) {
+                if let Ok(target) = ws.resolve_id(id, el.name_span) {
                     if !complete {
                         index
                             .passed
@@ -127,10 +124,12 @@ impl ComponentIndex {
                             .uncertain = Some(UnknownReason::Syntax);
                         continue;
                     }
+                    let definition = &target.definition;
+                    let target_id = ws.index.id(&definition.path).expect("resolved target");
                     index.record(
                         ws,
                         id,
-                        target,
+                        (target_id, definition.span),
                         el.opening,
                         el.properties().keys().cloned(),
                         el.uncertainty,
@@ -154,17 +153,13 @@ impl ComponentIndex {
         &mut self,
         ws: &WorkspaceAnalysis,
         from: FileId,
-        target: &Resolution,
+        (id, definition): (FileId, Span),
         span: Span,
         names: impl Iterator<Item = String>,
         uncertain: Option<UnknownReason>,
     ) {
-        let definition = &target.definition;
-        let Some(id) = ws.index.id(&definition.path) else {
-            return;
-        };
         let file = &ws.files[id.0];
-        if file.astro.is_some() && definition.span == Span::empty(0) {
+        if file.astro.is_some() && definition == Span::empty(0) {
             let usage = self.passed.entry(id).or_default();
             usage.call_sites += 1;
             usage.names.extend(names);
@@ -173,7 +168,7 @@ impl ComponentIndex {
             .component
             .interactions
             .iter()
-            .any(|i| i.declaration == definition.span)
+            .any(|i| i.declaration == definition)
         {
             self.interactive.entry(from).or_default().insert(span);
         }

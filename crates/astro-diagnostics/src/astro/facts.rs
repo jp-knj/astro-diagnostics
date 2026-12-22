@@ -9,7 +9,7 @@ use std::{
 use super::view::PageView;
 use crate::facts::FileId;
 use crate::profile::{FileClock, Recorder};
-use crate::repo::{App, Workspace, WorkspaceFile, WorkspaceFileKind};
+use crate::repo::{Workspace, WorkspaceFile, WorkspaceFileKind};
 
 use super::{
     headings::HeadingFact,
@@ -17,7 +17,6 @@ use super::{
     imports::ImportFact,
     islands::IslandUse,
     links::LinkFact,
-    slug::Slug,
     suppress::Suppression,
     warning::ParseWarning,
 };
@@ -73,7 +72,6 @@ pub(crate) struct Facts {
     pub(crate) images: Vec<ImageTagFact>,
     pub(crate) component_images: Vec<ComponentImageFact>,
     pub(crate) mdx_calls: Vec<super::MdxCall>,
-    pub(crate) slug: Slug,
     pub(crate) parse_warnings: Vec<ParseWarning>,
     pub(crate) suppressions: Vec<Suppression>,
 }
@@ -112,7 +110,6 @@ fn decode_source(bytes: Vec<u8>) -> Result<String, std::string::FromUtf8Error> {
 }
 
 pub(crate) fn extract_file(
-    app: &App,
     file: &WorkspaceFile,
     input: std::io::Result<Vec<u8>>,
     timer: &mut FileClock<'_>,
@@ -137,7 +134,7 @@ pub(crate) fn extract_file(
             });
             let page = match file.kind {
                 WorkspaceFileKind::Markdown | WorkspaceFileKind::Mdx => Some(Page::Markdown(
-                    Box::new(super::parse_markdown_file(app, file, &source, timer)),
+                    Box::new(super::parse_markdown_file(file, &source, timer)),
                 )),
                 WorkspaceFileKind::Astro => Some(Page::Astro(super::native::metadata(
                     &source,
@@ -168,7 +165,7 @@ pub(crate) fn extract_file(
                     ..Default::default()
                 })),
                 WorkspaceFileKind::Markdown | WorkspaceFileKind::Mdx => Some(Page::Markdown(
-                    Box::new(super::unreadable_file_facts(app, file, &message)),
+                    Box::new(super::unreadable_file_facts(&message)),
                 )),
                 _ => None,
             };
@@ -184,17 +181,16 @@ fn collect(workspace: &Workspace, mode: Mode, r: &mut Recorder<'_>) -> FactsStor
     let files = workspace
         .apps
         .iter()
-        .flat_map(|app| app.files.iter().map(move |f| (app, f)))
-        .filter(|(_, file)| match file.kind {
+        .flat_map(|app| &app.files)
+        .filter(|file| match file.kind {
             WorkspaceFileKind::PublicAsset => false,
             WorkspaceFileKind::Markdown | WorkspaceFileKind::Mdx => include_pages,
             WorkspaceFileKind::Astro | WorkspaceFileKind::Component => true,
         })
         .collect::<Vec<_>>();
-    let extract = |&(app, file): &(&App, &WorkspaceFile),
-                   timing: Option<&mut crate::profile::FileTiming>| {
+    let extract = |&file: &&WorkspaceFile, timing: Option<&mut crate::profile::FileTiming>| {
         FileClock::read(file, timing, |input, timer| {
-            let (snapshot, page, source) = extract_file(app, file, input, timer);
+            let (snapshot, page, source) = extract_file(file, input, timer);
             match mode {
                 Mode::Sources => (snapshot, None, Box::default()),
                 Mode::Check if file.kind == WorkspaceFileKind::Component => {
@@ -215,7 +211,7 @@ fn collect(workspace: &Workspace, mode: Mode, r: &mut Recorder<'_>) -> FactsStor
     let mut store = r.phase("index", |r| {
         let mut snapshots = Vec::new();
         let mut pages = Vec::new();
-        for ((_, file), (snapshot, page, source)) in files.into_iter().zip(extracted) {
+        for (file, (snapshot, page, source)) in files.into_iter().zip(extracted) {
             if let Some(snapshot) = snapshot {
                 snapshots.push(snapshot);
             }
@@ -239,7 +235,7 @@ fn collect(workspace: &Workspace, mode: Mode, r: &mut Recorder<'_>) -> FactsStor
         }
         store
     });
-    let mdx = mdx_sources(
+    let mdx = mdx_pages(
         workspace,
         &store.records,
         (0..store.records.len()).map(FileId),
@@ -251,25 +247,23 @@ fn collect(workspace: &Workspace, mode: Mode, r: &mut Recorder<'_>) -> FactsStor
     store
 }
 
-/// Resolve MDX edges from the current page, keeping only IDs in the
-/// reverse index. Paths and specifiers are borrowed for the link pass.
-pub(crate) fn mdx_sources<'a>(
+/// Include empty import lists so removing the last import clears its links.
+pub(crate) fn mdx_pages<'a>(
     workspace: &'a Workspace,
     records: &'a [FileRecord],
     ids: impl IntoIterator<Item = FileId> + 'a,
-) -> impl Iterator<Item = (FileId, &'a Path, &'a str)> {
-    ids.into_iter()
-        .filter_map(move |id| {
-            let record = &records[id.0];
-            let page = record.page.as_ref()?.markdown()?;
-            let (a, i) = record.position;
-            Some((id, workspace.apps[a].files[i].relative_path.as_path(), page))
-        })
-        .flat_map(|(id, path, page)| {
-            page.imports
-                .iter()
-                .map(move |i| (id, path, i.source.as_ref()))
-        })
+) -> impl Iterator<Item = (FileId, &'a Path, &'a [ImportFact])> {
+    ids.into_iter().filter_map(move |id| {
+        let record = &records[id.0];
+        let page = record.page.as_ref()?.markdown()?;
+        let (a, i) = record.position;
+        let file = &workspace.apps[a].files[i];
+        (file.kind == WorkspaceFileKind::Mdx).then_some((
+            id,
+            file.relative_path.as_path(),
+            page.imports.as_slice(),
+        ))
+    })
 }
 
 pub(crate) fn inventory(
@@ -331,8 +325,9 @@ impl FactsStore {
     pub(crate) fn release(self) {
         use rayon::prelude::*;
 
-        if self.records.len() >= 128 && rayon::current_num_threads() > 1 {
+        if crate::facts::parallel_batch(self.records.len()) {
             self.records.into_par_iter().for_each(drop);
+            self.analysis.release();
         }
     }
 
@@ -424,9 +419,12 @@ mod tests {
         for (path, app, file, id, page) in pages {
             let view = store.view(FileId(id));
             lines.push(format!("FILE {}", unix_path(path)));
+            lines.push(format!(
+                "  slug: {}",
+                crate::astro::slug::derive_slug(app, file)
+            ));
             match page {
                 Page::Markdown(facts) => {
-                    lines.push(format!("  slug: {}", facts.slug.as_str()));
                     lines.push(format!("  frontmatter: {}", render_frontmatter(facts)));
                     lines.push(format!("  imports: {}", render_imports(facts)));
                     lines.push(format!("  headings: {}", render_headings(facts)));
@@ -454,10 +452,6 @@ mod tests {
                         .iter()
                         .map(|h| format!("h{}:{}", h.level, h.text.as_deref().unwrap_or_default()))
                         .collect::<Vec<_>>();
-                    lines.push(format!(
-                        "  slug: {}",
-                        crate::astro::derive_slug(app, file).as_str()
-                    ));
                     lines.push("  frontmatter: []".into());
                     lines.push(format!("  imports: [{}]", imports.join(", ")));
                     lines.push(format!("  headings: [{}]", headings.join(", ")));

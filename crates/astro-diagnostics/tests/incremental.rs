@@ -461,6 +461,88 @@ fn parallel_discovery_keeps_nested_owners_and_sorted_paths() {
 }
 
 #[test]
+fn mdx_import_positions_follow_reordering_and_removal() {
+    let app = App::new();
+    let page = "src/view.mdx";
+    let external = "import Library from 'library';";
+    let missing = "import Missing from './missing';";
+    let local = "import Widget from './Card.astro';";
+    let duplicate = "import Extra from './Card.astro';";
+    let markup = "<Widget title='OK' />";
+    app.write(
+        page,
+        &format!("{external}\n{local}\n{missing}\n{duplicate}\n\n{markup}"),
+    );
+    let mut session = WorkspaceSession::open(&app.0).unwrap();
+    let options = CheckOptions {
+        rules: RuleFilter::Only(vec![
+            "unused-local-import".into(),
+            "unused-component-prop".into(),
+        ]),
+        ..CheckOptions::default()
+    };
+    let check = |session: &WorkspaceSession, expected: &[&str]| {
+        assert_eq!(app.verify_rules(session, &options), expected);
+    };
+    check(&session, &["unused-local-import", "unused-local-import"]);
+    for imports in [
+        format!("{missing}\n{external}\n{local}"),
+        format!("{local}\n{missing}\n{external}"),
+    ] {
+        app.write(page, &format!("{imports}\n\n{markup}"));
+        session.update([page]).unwrap();
+        check(&session, &["unused-local-import"]);
+        let report = session.check(&options).unwrap();
+        assert!(report.diagnostics[0].message.contains("Missing"));
+    }
+    app.write(page, "# No imports");
+    session.update([page]).unwrap();
+    check(&session, &["unused-component-prop"]);
+    app.write(page, &format!("{local}\n\n{markup}"));
+    session.update([page]).unwrap();
+    check(&session, &[]);
+}
+
+#[test]
+fn parallel_assembly_preserves_values_and_directory_scoped_imports() {
+    let app = App::new();
+    for group in ["one", "two"] {
+        fs::create_dir(app.0.join("src").join(group)).unwrap();
+        app.write(
+            &format!("src/{group}/data.ts"),
+            &format!("export const label = '{group}'; export const props = {{alt: label}};"),
+        );
+        for i in 0..64 {
+            app.write(
+                &format!("src/{group}/{i}.astro"),
+                "---\nimport {label,props} from './data';\n---\n<h1>{label}</h1><img {...props}/>",
+            );
+        }
+    }
+    let run = |threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(|| {
+                let ws = analyze_workspace(&app.0).unwrap();
+                for group in ["one", "two"] {
+                    let file = ws.file(Path::new(&format!("src/{group}/0.astro"))).unwrap();
+                    assert_eq!(
+                        file.astro.as_ref().unwrap().headings[0].text.as_deref(),
+                        Some(group)
+                    );
+                }
+                (
+                    ws.files().cloned().collect::<Vec<_>>(),
+                    render_json(&app.check()),
+                )
+            })
+    };
+    assert_eq!(run(1), run(4));
+}
+
+#[test]
 fn identical_relative_mdx_imports_resolve_from_their_own_directories() {
     let app = App::new();
     fs::create_dir(app.0.join("src/sub")).unwrap();

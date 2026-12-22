@@ -5,7 +5,7 @@ pub(crate) mod facts;
 mod frontmatter;
 mod headings;
 mod images;
-mod imports;
+pub(crate) mod imports;
 mod islands;
 mod lexer;
 mod links;
@@ -13,6 +13,7 @@ mod masking;
 pub(crate) mod native;
 mod offset;
 pub(crate) mod props;
+#[cfg(test)]
 mod slug;
 mod suppress;
 mod template;
@@ -22,7 +23,7 @@ mod warning;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::profile::FileClock;
-use crate::repo::{App, WorkspaceFile};
+use crate::repo::WorkspaceFile;
 
 pub(crate) use anchors::{percent_decode, AnchorSet, AnchorVerdict};
 pub(crate) use facts::{collect_facts, collect_source_facts, Facts, FactsStore};
@@ -36,7 +37,6 @@ use images::extract_image_tags;
 use links::extract_markdown_links;
 use masking::{scan_markdown, splice_masked_body, MarkdownBody};
 use offset::LineCursor;
-use slug::derive_slug;
 use suppress::extract_suppressions;
 
 pub(crate) struct RenderedHtmlFacts {
@@ -136,7 +136,7 @@ fn scan_mdx(source: &str, masked: &str, facts: &mut Facts) {
 /// Placeholder facts for a page file that could not be read (missing, IO
 /// error, non-UTF-8). Every collection is empty so no content rule can fire;
 /// the single `UnreadableSource` warning is what surfaces the problem.
-fn unreadable_file_facts(app: &App, file: &WorkspaceFile, message: &str) -> Facts {
+fn unreadable_file_facts(message: &str) -> Facts {
     Facts {
         frontmatter: BTreeMap::new(),
         frontmatter_non_empty_lines: 0,
@@ -149,7 +149,6 @@ fn unreadable_file_facts(app: &App, file: &WorkspaceFile, message: &str) -> Fact
         images: Vec::new(),
         component_images: Vec::new(),
         mdx_calls: Vec::new(),
-        slug: derive_slug(app, file),
         parse_warnings: vec![ParseWarning::UnreadableSource {
             message: message.into(),
         }],
@@ -157,12 +156,7 @@ fn unreadable_file_facts(app: &App, file: &WorkspaceFile, message: &str) -> Fact
     }
 }
 
-fn parse_markdown_file(
-    app: &App,
-    file: &WorkspaceFile,
-    source: &str,
-    timer: &mut FileClock<'_>,
-) -> Facts {
+fn parse_markdown_file(file: &WorkspaceFile, source: &str, timer: &mut FileClock<'_>) -> Facts {
     let mdx = file.kind == crate::repo::WorkspaceFileKind::Mdx;
     let parsed = parse_markdown_like(source);
     let MarkdownBody {
@@ -186,7 +180,6 @@ fn parse_markdown_file(
         images: Vec::new(),
         component_images: Vec::new(),
         mdx_calls: Vec::new(),
-        slug: derive_slug(app, file),
         parse_warnings: parsed.parse_warnings,
         suppressions: extract_suppressions(&masked),
     };
@@ -209,23 +202,17 @@ mod tests {
 
     use super::*;
 
-    fn stub_app_and_file(kind: WorkspaceFileKind) -> (App, WorkspaceFile) {
-        let app = App {
-            root: PathBuf::from("/tmp/astro-diagnostics-test"),
-            relative_root: PathBuf::from("."),
-            files: Vec::new(),
-        };
-        let file = WorkspaceFile {
+    fn stub_file(kind: WorkspaceFileKind) -> WorkspaceFile {
+        WorkspaceFile {
             absolute_path: PathBuf::from("/tmp/astro-diagnostics-test/src/pages/index.astro"),
             relative_path: PathBuf::from("src/pages/index.astro"),
             kind,
-        };
-        (app, file)
+        }
     }
 
     pub(super) fn mdx(source: &str) -> Facts {
-        let (app, file) = stub_app_and_file(WorkspaceFileKind::Mdx);
-        parse_markdown_file(&app, &file, source, &mut FileClock::default())
+        let file = stub_file(WorkspaceFileKind::Mdx);
+        parse_markdown_file(&file, source, &mut FileClock::default())
     }
 
     #[test]
@@ -298,9 +285,9 @@ mod tests {
 
     #[test]
     fn markdown_skips_template_facts() {
-        let (app, file) = stub_app_and_file(WorkspaceFileKind::Markdown);
+        let file = stub_file(WorkspaceFileKind::Markdown);
         let source = "---\ntitle: Hi\n---\n\n# Heading\n\n[link](./elsewhere)";
-        let facts = parse_markdown_file(&app, &file, source, &mut FileClock::default());
+        let facts = parse_markdown_file(&file, source, &mut FileClock::default());
         assert!(facts.mdx_calls.is_empty());
         assert!(facts.islands.is_empty());
         assert!(!facts.links.is_empty(), "links must still be extracted");
@@ -337,10 +324,10 @@ mod tests {
 
     #[test]
     fn markdown_skips_imports_and_preserves_fenced_and_inline_code_boundaries() {
-        let (app, file) = stub_app_and_file(WorkspaceFileKind::Markdown);
+        let file = stub_file(WorkspaceFileKind::Markdown);
         let source =
             "import X from './x';\n```\n# Hidden\n```\n\n  # リンク `<img />`\n[次](./next)";
-        let facts = parse_markdown_file(&app, &file, source, &mut FileClock::default());
+        let facts = parse_markdown_file(&file, source, &mut FileClock::default());
         assert!(facts.imports.is_empty());
         assert!(facts.images.is_empty());
         assert_eq!(facts.headings.len(), 1);
@@ -565,9 +552,9 @@ mod tests {
 
     #[test]
     fn parse_markdown_file_records_frontmatter_non_empty_line_count() {
-        let (app, file) = stub_app_and_file(WorkspaceFileKind::Markdown);
+        let file = stub_file(WorkspaceFileKind::Markdown);
         let source = "---\ntitle: Hi\n\n# comment\nsidebar:\n---\n\nBody";
-        let facts = parse_markdown_file(&app, &file, source, &mut FileClock::default());
+        let facts = parse_markdown_file(&file, source, &mut FileClock::default());
 
         assert_eq!(facts.frontmatter_non_empty_lines, 3);
     }

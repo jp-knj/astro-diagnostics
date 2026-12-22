@@ -187,11 +187,9 @@ impl FragmentEdges {
                     continue;
                 }
                 // Track the edge even if parsing or slugging currently fails.
-                if let Some((path, _)) = fragment_target(cx, &cx.page(source), link) {
-                    if let Some(target) = cx.facts.id(&path) {
-                        self.outgoing.entry(source).or_default().insert(target);
-                        self.incoming.entry(target).or_default().insert(source);
-                    }
+                if let Some((target, _)) = fragment_target(cx, &cx.page(source), link) {
+                    self.outgoing.entry(source).or_default().insert(target);
+                    self.incoming.entry(target).or_default().insert(source);
                 }
             }
         }

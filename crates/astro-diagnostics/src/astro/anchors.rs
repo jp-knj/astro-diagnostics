@@ -3,7 +3,8 @@
 //! `{#custom-id}` heading suffixes, and `id`/`name` attributes in raw HTML.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    borrow::Cow,
+    collections::{btree_map::Entry, BTreeMap, BTreeSet},
     sync::OnceLock,
 };
 
@@ -21,14 +22,11 @@ pub(crate) enum AnchorVerdict {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AnchorSet {
-    /// Anchor ids exactly as the site serves them: slugged headings (with
-    /// `-1`, `-2` duplicate counters) and explicit ids.
-    exact: BTreeSet<String>,
-    /// `exact` lowercased, to tell a case-only mismatch from a missing anchor.
+    /// All exact IDs. A base ID counts its automatic occurrences (zero
+    /// for explicit IDs). A generated suffix alone is not itself a base.
+    ids: BTreeMap<String, Option<usize>>,
+    /// Lowercased IDs distinguish a case-only mismatch from a missing anchor.
     lower: OnceLock<BTreeSet<String>>,
-    /// Base ids and how often each has been auto-generated. Explicit ids
-    /// also count as bases but do not advance the duplicate counter.
-    base: BTreeMap<String, usize>,
     /// True when any heading contained syntax whose rendered text we can't
     /// reconstruct (links, HTML/JSX, expressions, entities).
     fuzzy: bool,
@@ -36,8 +34,7 @@ pub(crate) struct AnchorSet {
 
 impl AnchorSet {
     pub(crate) fn build(headings: &[HeadingFact], source: &str) -> Self {
-        let mut exact = BTreeSet::new();
-        let mut base = BTreeMap::<String, usize>::new();
+        let mut ids = BTreeMap::new();
         let mut fuzzy = false;
 
         for heading in headings {
@@ -49,8 +46,7 @@ impl AnchorSet {
             // rehypeHeadingIds respects an existing id, so a custom id replaces
             // the auto slug entirely.
             if let Some(id) = custom_id {
-                base.entry(id.to_owned()).or_default();
-                exact.insert(id.to_owned());
+                ids.entry(id.to_owned()).or_insert(None).get_or_insert(0);
                 continue;
             }
 
@@ -61,31 +57,35 @@ impl AnchorSet {
             if slug.is_empty() {
                 continue;
             }
-            let seen = base.entry(slug.clone()).or_default();
-            let unique = if *seen == 0 {
-                slug
-            } else {
-                format!("{slug}-{seen}")
-            };
-            *seen += 1;
-            exact.insert(unique);
+            match ids.entry(slug) {
+                Entry::Vacant(entry) => {
+                    entry.insert(Some(1));
+                }
+                Entry::Occupied(mut entry) => {
+                    let seen = entry.get_mut().get_or_insert(0);
+                    let previous = *seen;
+                    *seen += 1;
+                    if previous > 0 {
+                        let unique = format!("{}-{previous}", entry.key());
+                        ids.entry(unique).or_insert(None);
+                    }
+                }
+            }
         }
 
         for id in explicit_html_ids(source) {
-            base.entry(id.clone()).or_default();
-            exact.insert(id);
+            ids.entry(id).or_insert(None).get_or_insert(0);
         }
 
         Self {
-            exact,
+            ids,
             lower: OnceLock::new(),
-            base,
             fuzzy,
         }
     }
 
     pub(crate) fn verdict(&self, fragment: &str) -> AnchorVerdict {
-        if self.exact.contains(fragment) {
+        if self.ids.contains_key(fragment) {
             return AnchorVerdict::Found;
         }
         if self.fuzzy {
@@ -93,7 +93,7 @@ impl AnchorSet {
         }
         let lower = self
             .lower
-            .get_or_init(|| self.exact.iter().map(|id| id.to_lowercase()).collect());
+            .get_or_init(|| self.ids.keys().map(|id| id.to_lowercase()).collect());
         if lower.contains(&fragment.to_lowercase()) {
             return AnchorVerdict::Unverifiable;
         }
@@ -103,7 +103,7 @@ impl AnchorSet {
             if !stem.is_empty()
                 && !counter.is_empty()
                 && counter.bytes().all(|b| b.is_ascii_digit())
-                && self.base.contains_key(stem)
+                && matches!(self.ids.get(stem), Some(Some(_)))
             {
                 return AnchorVerdict::Unverifiable;
             }
@@ -216,9 +216,9 @@ fn explicit_html_ids(source: &str) -> Vec<String> {
 
 /// Percent-decodes a URL fragment; `None` when the escape sequences are
 /// malformed or decode to invalid UTF-8.
-pub(crate) fn percent_decode(input: &str) -> Option<String> {
+pub(crate) fn percent_decode(input: &str) -> Option<Cow<'_, str>> {
     if !input.contains('%') {
-        return Some(input.to_owned());
+        return Some(Cow::Borrowed(input));
     }
     let bytes = input.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -235,7 +235,7 @@ pub(crate) fn percent_decode(input: &str) -> Option<String> {
             i += 1;
         }
     }
-    String::from_utf8(decoded).ok()
+    String::from_utf8(decoded).ok().map(Cow::Owned)
 }
 
 #[cfg(test)]
@@ -277,6 +277,19 @@ mod tests {
         assert_eq!(set.verdict("steps-2"), AnchorVerdict::Found);
         // Counter beyond what we saw: ambiguous, not missing.
         assert_eq!(set.verdict("steps-3"), AnchorVerdict::Unverifiable);
+    }
+
+    #[test]
+    fn a_generated_suffix_becomes_a_base_only_when_declared() {
+        let mut headings = vec![heading("Steps"), heading("Steps")];
+        let generated = AnchorSet::build(&headings, "");
+        assert_eq!(generated.verdict("steps-1-2"), AnchorVerdict::Missing);
+        let explicit = AnchorSet::build(&headings, "<a name='steps-1'>");
+        assert_eq!(explicit.verdict("steps-1-2"), AnchorVerdict::Unverifiable);
+        headings.extend([heading("Steps-1"), heading("Steps-1")]);
+        let repeated = AnchorSet::build(&headings, "");
+        assert_eq!(repeated.verdict("steps-1-1"), AnchorVerdict::Found);
+        assert_eq!(repeated.verdict("steps-1-2"), AnchorVerdict::Unverifiable);
     }
 
     #[test]

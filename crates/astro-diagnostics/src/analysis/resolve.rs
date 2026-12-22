@@ -1,15 +1,21 @@
 //! Resolution of imports and doc links to workspace files: relative paths,
 //! tsconfig path aliases, and the extension/index candidate fallback.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
-use crate::{astro::LinkTarget, facts::UnknownReason, repo::Workspace};
+use crate::{
+    astro::LinkTarget,
+    facts::{FileId, FileIndex, UnknownReason},
+    repo::Workspace,
+};
 
 use super::{
     context::AnalysisContext,
     paths::{
-        file_is_in_app, link_resolution_candidates, normalize_relative_path, points_to_asset,
-        sanitize_relative_link_target,
+        file_is_in_app, normalize_relative_path, points_to_asset, sanitize_relative_link_target,
     },
 };
 
@@ -55,10 +61,19 @@ impl crate::WorkspaceAnalysis {
 impl AnalysisContext<'_> {
     /// The first existing workspace file among a joined path's resolution
     /// candidates (verbatim, with a doc extension added, or as `index.*`).
-    fn find_existing_candidate(&self, joined: &Path) -> Option<PathBuf> {
-        link_resolution_candidates(joined)
+    fn find_existing_candidate(&self, joined: &Path) -> Option<FileId> {
+        let exact = self.facts.id(joined);
+        if exact.is_some() || joined.extension().is_some() {
+            return exact;
+        }
+        ["md", "mdx", "astro"]
             .into_iter()
-            .find(|candidate| self.file_exists(candidate))
+            .find_map(|ext| self.facts.id(&joined.with_extension(ext)))
+            .or_else(|| {
+                ["index.md", "index.mdx", "index.astro"]
+                    .into_iter()
+                    .find_map(|index| self.facts.id(&joined.join(index)))
+            })
     }
 
     pub(crate) fn resolve_doc_link(&self, source_path: &Path, target: &LinkTarget) -> bool {
@@ -73,7 +88,7 @@ impl AnalysisContext<'_> {
                 let Some(clean_target) = sanitize_relative_link_target(target) else {
                     return true;
                 };
-                self.resolve_relative_doc_path(source_path, clean_target)
+                self.resolve_relative_doc(source_path, clean_target)
                     .is_some()
             }
             // Root-absolute links (`/…`) resolve through Astro's build-time
@@ -86,46 +101,74 @@ impl AnalysisContext<'_> {
 
     /// Resolves a sanitized relative link target to an existing workspace
     /// file, trying the source file's directory first.
-    pub(crate) fn resolve_relative_doc_path(
+    pub(crate) fn resolve_relative_doc(
         &self,
         source_path: &Path,
         clean_target: &str,
-    ) -> Option<PathBuf> {
-        let parent_base = source_path
-            .parent()
-            .unwrap_or_else(|| Path::new(""))
-            .to_path_buf();
-        let mut bases = vec![parent_base];
+    ) -> Option<FileId> {
+        let resolve = |base: &Path| {
+            let joined = normalize_relative_path(&base.join(clean_target));
+            self.find_existing_candidate(&joined)
+        };
+        let parent = source_path.parent().unwrap_or_else(|| Path::new(""));
         // With directory-format URLs the page itself is a path segment
         // (`plugin/shell.mdx` serves `/plugin/shell/`), so `../opener/` names
         // the sibling page `plugin/opener.mdx`. The trailing-slash convention
         // is invisible to static analysis, so accept either interpretation
         // (sound-first). An `index.*` file's URL is its parent directory,
         // which the first base already covers.
-        if source_path.file_stem().is_some_and(|stem| stem != "index") {
-            bases.push(source_path.with_extension(""));
-        }
-
-        bases.iter().find_map(|base| {
-            let joined = normalize_relative_path(&base.join(clean_target));
-            self.find_existing_candidate(&joined)
+        resolve(parent).or_else(|| {
+            if source_path.file_stem()? == "index" {
+                return None;
+            }
+            resolve(&source_path.with_extension(""))
         })
     }
 }
 
+type ModuleTarget = Result<FileId, UnknownReason>;
+
+/// One cache per resolution pass. The inventory and alias configuration
+/// are fixed for its lifetime, including missing and ambiguous modules.
 pub(crate) struct ModuleResolver<'a> {
-    pub(crate) workspace: &'a Workspace,
-    pub(crate) import_aliases: &'a [ImportAlias],
-    pub(crate) paths: &'a crate::facts::FileIndex,
+    workspace: &'a Workspace,
+    import_aliases: &'a [ImportAlias],
+    pub(crate) paths: &'a FileIndex,
+    modules: HashMap<(Option<&'a Path>, &'a str), ModuleTarget>,
 }
 
-impl ModuleResolver<'_> {
+impl<'a> ModuleResolver<'a> {
+    pub(crate) fn new(
+        workspace: &'a Workspace,
+        import_aliases: &'a [ImportAlias],
+        paths: &'a FileIndex,
+    ) -> Self {
+        Self {
+            workspace,
+            import_aliases,
+            paths,
+            modules: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn resolve_module(&mut self, from: &'a Path, specifier: &'a str) -> ModuleTarget {
+        // Only a single app can share aliases across importing directories.
+        let scope = if self.workspace.apps.len() == 1 && !specifier.starts_with('.') {
+            None
+        } else {
+            from.parent()
+        };
+        let key = (scope, specifier);
+        if let Some(&target) = self.modules.get(&key) {
+            return target;
+        }
+        let target = self.lookup(from, specifier);
+        self.modules.insert(key, target);
+        target
+    }
+
     /// Resolve only to indexed source files. Never probe arbitrary import paths.
-    pub(crate) fn resolve_module(
-        &self,
-        from: &Path,
-        specifier: &str,
-    ) -> Result<PathBuf, UnknownReason> {
+    fn lookup(&self, from: &Path, specifier: &str) -> ModuleTarget {
         // A Vite query may completely change a module's exports (e.g. ?raw).
         if specifier.contains('?') {
             return Err(UnknownReason::Unresolved);
@@ -152,7 +195,7 @@ impl ModuleResolver<'_> {
         Err(UnknownReason::Unresolved)
     }
 
-    fn module_candidate(&self, path: &Path) -> Result<PathBuf, UnknownReason> {
+    fn module_candidate(&self, path: &Path) -> ModuleTarget {
         const EXTENSIONS: [&str; 6] = ["astro", "tsx", "jsx", "ts", "js", "mjs"];
         let mut clean = PathBuf::new();
         for part in path.components() {
@@ -176,8 +219,7 @@ impl ModuleResolver<'_> {
             return self
                 .paths
                 .module(relative)
-                .is_some()
-                .then(|| relative.to_owned())
+                .map(FileId)
                 .ok_or(UnknownReason::Unresolved);
         }
         for base in [relative.to_owned(), relative.join("index")] {
@@ -185,8 +227,7 @@ impl ModuleResolver<'_> {
                 let mut candidate = base.as_os_str().to_os_string();
                 candidate.push(".");
                 candidate.push(ext);
-                let path = PathBuf::from(candidate);
-                self.paths.module(&path).is_some().then_some(path)
+                self.paths.module(Path::new(&candidate)).map(FileId)
             });
             if let Some(first) = candidates.next() {
                 return crate::facts::presence::unique_target(1 + candidates.count())

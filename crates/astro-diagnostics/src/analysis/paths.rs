@@ -46,21 +46,6 @@ pub(super) fn sanitize_relative_link_target(target: &LinkTarget) -> Option<&str>
     sanitize_link_path(target.as_relative_path()?)
 }
 
-pub(super) fn link_resolution_candidates(path: &Path) -> Vec<PathBuf> {
-    let mut candidates = vec![path.to_path_buf()];
-
-    if path.extension().is_none() {
-        candidates.push(path.with_extension("md"));
-        candidates.push(path.with_extension("mdx"));
-        candidates.push(path.with_extension("astro"));
-        candidates.push(path.join("index.md"));
-        candidates.push(path.join("index.mdx"));
-        candidates.push(path.join("index.astro"));
-    }
-
-    candidates
-}
-
 pub(super) fn normalize_relative_path(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
 

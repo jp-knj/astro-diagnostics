@@ -5,7 +5,7 @@ use std::{num::NonZeroU32, path::Path, sync::Arc};
 use glob::Pattern;
 
 use crate::{
-    astro::{Facts, FactsStore},
+    astro::FactsStore,
     built_site::BuiltSiteCheck,
     config::Thresholds,
     facts::FileId,
@@ -266,16 +266,6 @@ impl AnalysisContext<'_> {
             facts: self.facts.view(id),
             source: self.facts.source(id).expect("every page has a source"),
         }
-    }
-
-    pub(crate) fn file_exists(&self, relative_path: &Path) -> bool {
-        self.facts.id(relative_path).is_some()
-    }
-
-    /// Markdown target and retained source, including excluded pages.
-    pub(crate) fn file_facts(&self, relative_path: &Path) -> Option<(&Facts, &str)> {
-        let id = self.facts.id(relative_path)?;
-        Some((self.facts.markdown(id)?, self.facts.source(id)?))
     }
 
     pub(crate) fn thresholds(&self) -> &Thresholds {

@@ -2,21 +2,7 @@
 
 use crate::repo::{App, WorkspaceFile};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Slug(Box<str>);
-
-impl Slug {
-    pub(crate) fn new(value: impl Into<Box<str>>) -> Self {
-        Self(value.into())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-pub(super) fn derive_slug(app: &App, file: &WorkspaceFile) -> Slug {
+pub(super) fn derive_slug(app: &App, file: &WorkspaceFile) -> String {
     let app_relative = file
         .absolute_path
         .strip_prefix(&app.root)
@@ -48,13 +34,11 @@ pub(super) fn derive_slug(app: &App, file: &WorkspaceFile) -> Slug {
         segments.pop();
     }
 
-    let slug = if segments.is_empty() {
+    if segments.is_empty() {
         "index".to_owned()
     } else {
         segments.join("/")
-    };
-
-    Slug::new(slug)
+    }
 }
 
 fn strip_known_extension(file_name: &str) -> Option<&str> {
