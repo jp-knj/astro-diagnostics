@@ -1,18 +1,11 @@
-//! Astro template AST node types (data model only; parser in [`super::parser`]).
-//!
-//! `TagKind` is purely syntactic — import resolution and framework detection
-//! happen in the analysis layer. Every node carries an absolute-byte [`Span`].
-
+//! Borrowed opening tags. Only the facts selected by the visitor outlive the scan.
 use crate::span::Span;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Element {
-    pub(crate) name: Box<str>,
+pub(crate) struct Element<'a> {
+    pub(crate) name: &'a str,
     pub(crate) kind: TagKind,
-    pub(crate) attributes: Vec<AttributeOrSpread>,
-    pub(crate) children: Vec<Node>,
-    /// Open tag through close tag (inclusive); for self-closing/void, just the tag.
-    pub(crate) span: Span,
+    pub(crate) attributes: Vec<AttributeOrSpread<'a>>,
     /// Opening tag only, even for paired elements.
     pub(crate) open_tag_span: Span,
     /// The tag-name token only.
@@ -21,52 +14,31 @@ pub(crate) struct Element {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Node {
-    Element(Element),
-    Text(TextNode),
-    Expression(ExpressionSlot),
-    Comment(CommentNode),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TextNode {
-    pub(crate) content: Box<str>,
+pub(crate) struct ExpressionSlot<'a> {
+    pub(crate) raw: &'a str,
     pub(crate) span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CommentNode {
-    /// Text between the `<!--` and `-->` delimiters.
-    pub(crate) content: Box<str>,
-    pub(crate) span: Span,
+pub(crate) enum AttributeOrSpread<'a> {
+    Attribute(Attribute<'a>),
+    Shorthand(ExpressionSlot<'a>),
+    Spread(ExpressionSlot<'a>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ExpressionSlot {
-    pub(crate) raw: Box<str>,
-    pub(crate) span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum AttributeOrSpread {
-    Attribute(Attribute),
-    Shorthand(ExpressionSlot),
-    Spread(ExpressionSlot),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Attribute {
-    pub(crate) name: Box<str>,
+pub(crate) struct Attribute<'a> {
+    pub(crate) name: &'a str,
     pub(crate) name_span: Span,
-    pub(crate) value: AttrValue,
+    pub(crate) value: AttrValue<'a>,
     pub(crate) span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum AttrValue {
+pub(crate) enum AttrValue<'a> {
     None,
-    StringLit { content: Box<str>, span: Span },
-    Expression(ExpressionSlot),
+    StringLit { content: &'a str, span: Span },
+    Expression(ExpressionSlot<'a>),
 }
 
 /// Syntactic classification by tag name only; component vs island is decided in analysis.
@@ -227,11 +199,9 @@ mod tests {
         let span = Span::new(0, 23);
         let name_span = Span::new(1, 8);
         let element = Element {
-            name: "Counter".into(),
+            name: "Counter",
             kind: TagKind::ComponentCandidate,
             attributes: Vec::new(),
-            children: Vec::new(),
-            span,
             open_tag_span: span,
             name_span,
             self_closing: true,
@@ -248,14 +218,8 @@ mod tests {
     fn attribute_value_variants_are_distinct() {
         let span = Span::new(5, 9);
         let presence = AttrValue::None;
-        let string_lit = AttrValue::StringLit {
-            content: "x".into(),
-            span,
-        };
-        let expr = AttrValue::Expression(ExpressionSlot {
-            raw: "value".into(),
-            span,
-        });
+        let string_lit = AttrValue::StringLit { content: "x", span };
+        let expr = AttrValue::Expression(ExpressionSlot { raw: "value", span });
         assert_ne!(presence, string_lit);
         assert_ne!(string_lit, expr);
         assert_ne!(presence, expr);
@@ -265,50 +229,14 @@ mod tests {
     fn attribute_or_spread_distinguishes_three_shapes() {
         let span = Span::new(0, 4);
         let attribute = AttributeOrSpread::Attribute(Attribute {
-            name: "id".into(),
+            name: "id",
             name_span: span,
             value: AttrValue::None,
             span,
         });
-        let shorthand = AttributeOrSpread::Shorthand(ExpressionSlot {
-            raw: "title".into(),
-            span,
-        });
-        let spread = AttributeOrSpread::Spread(ExpressionSlot {
-            raw: "rest".into(),
-            span,
-        });
+        let shorthand = AttributeOrSpread::Shorthand(ExpressionSlot { raw: "title", span });
+        let spread = AttributeOrSpread::Spread(ExpressionSlot { raw: "rest", span });
         assert_ne!(attribute, shorthand);
         assert_ne!(shorthand, spread);
-    }
-
-    #[test]
-    fn node_variants_carry_distinct_spans() {
-        let element = Element {
-            name: "div".into(),
-            kind: TagKind::Html(HtmlElementShape::Normal),
-            attributes: Vec::new(),
-            children: Vec::new(),
-            span: Span::new(0, 11),
-            open_tag_span: Span::new(0, 5),
-            name_span: Span::new(1, 4),
-            self_closing: false,
-        };
-        let nodes = [
-            Node::Element(element),
-            Node::Text(TextNode {
-                content: "hello".into(),
-                span: Span::new(11, 16),
-            }),
-            Node::Expression(ExpressionSlot {
-                raw: "value".into(),
-                span: Span::new(16, 23),
-            }),
-            Node::Comment(CommentNode {
-                content: " note ".into(),
-                span: Span::new(23, 35),
-            }),
-        ];
-        assert_eq!(nodes.len(), 4);
     }
 }

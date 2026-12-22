@@ -18,6 +18,8 @@ pub(crate) struct Cli {
 pub(crate) enum Command {
     Check(CheckCommand),
     Diff(DiffCommand),
+    /// Keep a workspace open and check one JSON request per line on stdin.
+    Session(SessionCommand),
 }
 
 #[derive(Debug, Args)]
@@ -50,6 +52,14 @@ pub(crate) struct DiffCommand {
     pub(crate) options: CommonOptions,
 }
 
+#[derive(Debug, Args)]
+pub(crate) struct SessionCommand {
+    pub(crate) path: PathBuf,
+
+    #[command(flatten)]
+    pub(crate) options: AnalysisOptions,
+}
+
 #[derive(Debug, Clone, Args)]
 pub(crate) struct CommonOptions {
     #[arg(long)]
@@ -58,6 +68,15 @@ pub(crate) struct CommonOptions {
     #[arg(long)]
     pub(crate) json: Option<JsonOutputTarget>,
 
+    #[command(flatten)]
+    pub(crate) analysis: AnalysisOptions,
+
+    #[arg(long)]
+    pub(crate) verbose: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub(crate) struct AnalysisOptions {
     #[arg(long = "rule")]
     pub(crate) rules: Vec<RuleId>,
 
@@ -79,9 +98,6 @@ pub(crate) struct CommonOptions {
     /// Write the full performance profile to a separate JSON file.
     #[arg(long, value_name = "FILE")]
     pub(crate) profile_json: Option<PathBuf>,
-
-    #[arg(long)]
-    pub(crate) verbose: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

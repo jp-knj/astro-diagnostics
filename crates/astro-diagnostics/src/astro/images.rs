@@ -1,14 +1,13 @@
 //! `<img>` tag extraction with attribute presence / value probing, plus
-//! tree-based extraction of `astro:assets` `<Image>`/`<Picture>` usages.
+//! extraction of `astro:assets` `<Image>`/`<Picture>` usages.
 
-use std::{collections::BTreeSet, num::NonZeroU32};
+use std::num::NonZeroU32;
 
 use crate::{facts::Presence, span::Span};
 
 use super::{
-    imports::ImportFact,
     offset::LineCursor,
-    tree::{AttrValue, AttributeOrSpread, Node},
+    template::{AttrValue, AttributeOrSpread},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,51 +46,12 @@ pub(crate) enum ComponentImageSrc {
     Expression,
 }
 
-/// Collects usages of components imported from `astro:assets`. Rename-safe:
-/// whatever local name the import binds is matched (only `Image`/`Picture`
-/// are components in that module, so element usage implies an image).
-pub(super) fn extract_component_images(
-    nodes: &[Node],
-    imports: &[ImportFact],
-    source: &str,
-) -> Vec<ComponentImageFact> {
-    let locals = imports
-        .iter()
-        .filter(|import| import.source.as_ref() == "astro:assets")
-        .flat_map(|import| import.local_names.iter().map(Box::as_ref))
-        .collect::<BTreeSet<_>>();
-    if locals.is_empty() {
-        return Vec::new();
-    }
-
-    let mut facts = Vec::new();
-    collect_component_images(nodes, &locals, &mut LineCursor::new(source), &mut facts);
-    facts
-}
-
-fn collect_component_images(
-    nodes: &[Node],
-    locals: &BTreeSet<&str>,
-    lines: &mut LineCursor<'_>,
-    facts: &mut Vec<ComponentImageFact>,
-) {
-    for node in nodes {
-        let Node::Element(element) = node else {
-            continue;
-        };
-        if locals.contains(element.name.as_ref()) {
-            facts.push(component_image_fact(element, lines));
-        }
-        collect_component_images(&element.children, locals, lines, facts);
-    }
-}
-
-fn component_image_fact(
-    element: &super::tree::Element,
+pub(super) fn component_image_fact(
+    element: &super::template::Element<'_>,
     lines: &mut LineCursor<'_>,
 ) -> ComponentImageFact {
     let mut fact = ComponentImageFact {
-        component: element.name.clone(),
+        component: element.name.into(),
         has_width: false,
         has_height: false,
         has_alt: false,
@@ -109,7 +69,7 @@ fn component_image_fact(
                 mark_image_attribute(&mut fact, slot.raw.trim(), None);
             }
             AttributeOrSpread::Attribute(attr) => {
-                mark_image_attribute(&mut fact, attr.name.as_ref(), Some(&attr.value));
+                mark_image_attribute(&mut fact, attr.name, Some(&attr.value));
             }
         }
     }
@@ -117,7 +77,7 @@ fn component_image_fact(
     fact
 }
 
-fn mark_image_attribute(fact: &mut ComponentImageFact, name: &str, value: Option<&AttrValue>) {
+fn mark_image_attribute(fact: &mut ComponentImageFact, name: &str, value: Option<&AttrValue<'_>>) {
     match name {
         "alt" => fact.has_alt = true,
         "width" => fact.has_width = true,
@@ -126,7 +86,7 @@ fn mark_image_attribute(fact: &mut ComponentImageFact, name: &str, value: Option
         "src" => {
             fact.src = match value {
                 Some(AttrValue::StringLit { content, .. }) => {
-                    ComponentImageSrc::Literal(content.clone())
+                    ComponentImageSrc::Literal((*content).into())
                 }
                 _ => ComponentImageSrc::Expression,
             };
@@ -343,20 +303,20 @@ mod tests {
         assert_eq!(images[0].span.end, 100 + body.len());
     }
 
-    fn astro_assets_import(locals: &[&str]) -> Vec<ImportFact> {
-        vec![ImportFact {
+    fn images(source: &str, locals: &[&str]) -> Vec<ComponentImageFact> {
+        let imports = [super::super::imports::ImportFact {
             source: "astro:assets".into(),
-            local_names: locals.iter().map(|name| Box::from(*name)).collect(),
+            local_names: locals.iter().copied().map(Box::from).collect(),
+            span: Span::empty(0),
             line: None,
-            span: Span::new(0, 0),
-        }]
+        }];
+        super::super::scan_mdx(source, &imports, &mut vec![], &mut vec![]).component_images
     }
 
     #[test]
     fn component_image_extraction_matches_renamed_imports_and_reads_attributes() {
         let source = "<Img src=\"/x.png\" {width} height={h} alt=\"a\" />";
-        let (nodes, _) = super::super::tree::parse_template(source);
-        let facts = extract_component_images(&nodes, &astro_assets_import(&["Img"]), source);
+        let facts = images(source, &["Img"]);
 
         assert_eq!(facts.len(), 1);
         let fact = &facts[0];
@@ -370,8 +330,7 @@ mod tests {
     #[test]
     fn component_image_extraction_marks_spread_and_expression_src() {
         let source = "<Image {...props} /><Image src={hero} />";
-        let (nodes, _) = super::super::tree::parse_template(source);
-        let facts = extract_component_images(&nodes, &astro_assets_import(&["Image"]), source);
+        let facts = images(source, &["Image"]);
 
         assert_eq!(facts.len(), 2);
         assert!(facts[0].has_spread);
@@ -381,10 +340,9 @@ mod tests {
     #[test]
     fn component_image_extraction_ignores_components_not_from_astro_assets() {
         let source = "<Card src=\"/x.png\" /><Image src=\"/y.png\" />";
-        let (nodes, _) = super::super::tree::parse_template(source);
 
-        assert!(extract_component_images(&nodes, &[], source).is_empty());
-        let facts = extract_component_images(&nodes, &astro_assets_import(&["Image"]), source);
+        assert!(images(source, &[]).is_empty());
+        let facts = images(source, &["Image"]);
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].component.as_ref(), "Image");
     }

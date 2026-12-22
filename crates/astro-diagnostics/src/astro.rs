@@ -15,7 +15,7 @@ mod offset;
 pub(crate) mod props;
 mod slug;
 mod suppress;
-pub(crate) mod tree;
+mod template;
 mod warning;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,11 +34,10 @@ pub(crate) use warning::ParseWarning;
 
 use frontmatter::parse_markdown_like;
 use headings::extract_html_headings;
-use images::{extract_component_images, extract_image_tags};
-use islands::extract_islands_from_tree;
-use links::{extract_attribute_links, extract_markdown_links, extract_rendered_attribute_links};
+use images::extract_image_tags;
+use links::extract_markdown_links;
 use masking::{scan_markdown, splice_masked_body, MarkdownBody};
-
+use offset::LineCursor;
 use slug::derive_slug;
 use suppress::extract_suppressions;
 
@@ -47,38 +46,97 @@ pub(crate) struct RenderedHtmlFacts {
     pub(crate) ids: BTreeSet<Box<str>>,
 }
 
-/// Parses final HTML emitted by Astro. This deliberately uses the same
-/// recovery-capable tree as source analysis, but collects only facts that are
-/// meaningful after rendering: concrete URL attributes and element IDs.
+/// Consume the same opening tags as MDX, including resource URLs that
+/// only become concrete in the final HTML.
 pub(crate) fn parse_rendered_html(source: &str) -> RenderedHtmlFacts {
-    let (tree, _) = tree::parse_template(source);
-    let links = extract_rendered_attribute_links(&tree, source);
+    let mut links = Vec::new();
     let mut ids = BTreeSet::new();
-    collect_rendered_ids(&tree, &mut ids);
+    let mut cursor = LineCursor::new(source);
+    template::scan_template(source, &mut vec![], |tag| {
+        links::collect_link_attributes(
+            tag,
+            &mut cursor,
+            &mut links,
+            links::is_rendered_link_attribute_name,
+        );
+        for attr in &tag.attributes {
+            let template::AttributeOrSpread::Attribute(attr) = attr else {
+                continue;
+            };
+            if let template::AttrValue::StringLit { content, .. } = attr.value {
+                if attr.name.eq_ignore_ascii_case("id") && !content.is_empty() {
+                    ids.insert(content.into());
+                }
+            }
+        }
+    });
     RenderedHtmlFacts { links, ids }
 }
 
-fn collect_rendered_ids(nodes: &[tree::Node], ids: &mut BTreeSet<Box<str>>) {
-    for node in nodes {
-        let tree::Node::Element(element) = node else {
-            continue;
-        };
-        for attribute in &element.attributes {
-            let tree::AttributeOrSpread::Attribute(attribute) = attribute else {
-                continue;
-            };
-            if !attribute.name.eq_ignore_ascii_case("id") {
-                continue;
-            }
-            let tree::AttrValue::StringLit { content, .. } = &attribute.value else {
-                continue;
-            };
-            if !content.is_empty() {
-                ids.insert(content.clone());
-            }
+/// Import targets are resolved after all pages are scanned. Keep only
+/// the call-site evidence needed by the component index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MdxCall {
+    pub(crate) name: Box<str>,
+    pub(crate) opening: crate::Span,
+    pub(crate) props: Vec<Box<str>>,
+    pub(crate) spread: bool,
+}
+
+#[derive(Default)]
+struct MdxTags {
+    islands: Vec<islands::IslandUse>,
+    component_images: Vec<images::ComponentImageFact>,
+    calls: Vec<MdxCall>,
+}
+
+fn scan_mdx(
+    masked: &str,
+    imports: &[imports::ImportFact],
+    links: &mut Vec<LinkFact>,
+    warnings: &mut Vec<ParseWarning>,
+) -> MdxTags {
+    let mut tags = MdxTags::default();
+    let mut cursor = LineCursor::new(masked);
+    // The same local name may occur in several imports in malformed MDX.
+    // Keep image detection independent of which import resolves after linking.
+    let mut locals = BTreeMap::new();
+    for import in imports {
+        for name in &import.local_names {
+            *locals.entry(name.as_ref()).or_insert(false) |=
+                import.source.as_ref() == "astro:assets";
         }
-        collect_rendered_ids(&element.children, ids);
     }
+    template::scan_template(masked, warnings, |tag| {
+        tags.islands.extend(islands::island(tag, &mut cursor));
+        if let Some(&asset) = locals.get(tag.name) {
+            if asset {
+                tags.component_images
+                    .push(images::component_image_fact(tag, &mut cursor));
+            }
+            let mut call = MdxCall {
+                name: tag.name.into(),
+                opening: tag.open_tag_span,
+                props: Vec::with_capacity(tag.attributes.len()),
+                spread: false,
+            };
+            for attr in &tag.attributes {
+                match attr {
+                    template::AttributeOrSpread::Attribute(a) => call.props.push(a.name.into()),
+                    template::AttributeOrSpread::Shorthand(s) => call.props.push(s.raw.into()),
+                    template::AttributeOrSpread::Spread(_) => call.spread = true,
+                }
+            }
+            tags.calls.push(call);
+        }
+        links::collect_link_attributes(
+            tag,
+            &mut cursor,
+            links,
+            links::is_source_link_attribute_name,
+        );
+    });
+    tags
 }
 
 /// Placeholder facts for a page file that could not be read (missing, IO
@@ -96,7 +154,7 @@ fn unreadable_file_facts(app: &App, file: &WorkspaceFile, message: &str) -> Fact
         links: Vec::new(),
         images: Vec::new(),
         component_images: Vec::new(),
-        tree: Vec::new(),
+        mdx_calls: Vec::new(),
         prop_declarations: PropDeclarations::default(),
         slug: derive_slug(app, file),
         parse_warnings: vec![ParseWarning::UnreadableSource {
@@ -139,7 +197,7 @@ fn parse_markdown_file(
         links: extract_markdown_links(&masked, 0),
         images: extract_image_tags(&masked, 0),
         component_images: Vec::new(),
-        tree: Vec::new(),
+        mdx_calls: Vec::new(),
         prop_declarations: PropDeclarations::default(),
         slug: derive_slug(app, file),
         parse_warnings: parsed.parse_warnings,
@@ -165,13 +223,11 @@ fn parse_mdx_file(
     headings.extend(extract_html_headings(&masked, source));
 
     let mut parse_warnings = parsed.parse_warnings;
-    let (tree, tree_warnings) =
-        timer.time(|t| &mut t.template_ns, || tree::parse_template(&masked));
-    parse_warnings.extend(tree_warnings);
-
     let mut links = extract_markdown_links(&masked, 0);
-    links.extend(extract_attribute_links(&tree, source));
-    let component_images = extract_component_images(&tree, &imports, source);
+    let tags = timer.time(
+        |t| &mut t.template_ns,
+        || scan_mdx(&masked, &imports, &mut links, &mut parse_warnings),
+    );
 
     Facts {
         frontmatter: parsed.frontmatter,
@@ -180,11 +236,11 @@ fn parse_mdx_file(
         unused_imports: std::sync::OnceLock::new(),
         anchors: std::sync::OnceLock::new(),
         headings,
-        islands: extract_islands_from_tree(&tree, source),
+        islands: tags.islands,
         links,
         images: extract_image_tags(&masked, 0),
-        component_images,
-        tree,
+        component_images: tags.component_images,
+        mdx_calls: tags.calls,
         prop_declarations: PropDeclarations::default(),
         slug: derive_slug(app, file),
         parse_warnings,
@@ -273,14 +329,12 @@ mod tests {
     }
 
     #[test]
-    fn parse_markdown_file_leaves_tree_empty() {
+    fn markdown_skips_template_facts() {
         let (app, file) = stub_app_and_file(WorkspaceFileKind::Markdown);
         let source = "---\ntitle: Hi\n---\n\n# Heading\n\n[link](./elsewhere)";
         let facts = parse_markdown_file(&app, &file, source, &mut FileClock::default());
-        assert!(
-            facts.tree.is_empty(),
-            "markdown files skip the tree parser in v1"
-        );
+        assert!(facts.mdx_calls.is_empty());
+        assert!(facts.islands.is_empty());
         assert!(!facts.links.is_empty(), "links must still be extracted");
     }
 
@@ -327,6 +381,47 @@ mod tests {
         assert_eq!(facts.headings[0].text.as_ref(), "リンク `<img />`");
         assert_eq!(facts.links[0].line.unwrap().get(), 7);
         assert_eq!(facts.links[0].span.slice(source), "[次](./next)");
+    }
+
+    #[test]
+    fn mdx_calls_only_retain_imported_tags_and_their_props_in_source_order() {
+        let (app, file) = stub_app_and_file(WorkspaceFileKind::Mdx);
+        let source = concat!(
+            "import Card from './Card.astro';\r\n",
+            "import Badge from './Badge.astro';\n",
+            "日<Card {title} {...rest}><div><Badge label='Hi' /></div>",
+            "<!-- <Badge/> -->{\"<Card/>\"}<Other hidden/></Card><Card/>",
+        );
+        let facts = parse_mdx_file(&app, &file, source, &mut FileClock::default());
+        let calls = &facts.mdx_calls;
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].opening.slice(source), "<Card {title} {...rest}>");
+        assert_eq!(calls[0].props, [Box::from("title")]);
+        assert!(calls[0].spread);
+        assert_eq!(calls[1].name.as_ref(), "Badge");
+        assert_eq!(calls[1].props, [Box::from("label")]);
+        assert!(!calls[1].spread);
+        assert_eq!(calls[2].opening.slice(source), "<Card/>");
+        assert!(calls[2].props.is_empty());
+        assert_eq!(facts.islands.len(), 4);
+    }
+
+    #[test]
+    fn rendered_ids_and_links_ignore_raw_text_comments_and_expressions() {
+        let html = concat!(
+            "<script>const s = '<a id=hidden href=bad>';</script>",
+            "<!-- <a href='skip'> -->{foo('<img src=bad>')}",
+            "<section ID='first'>\r\n<a HREF='/ok'><img id='second' src='/pic'/></a></section>",
+        );
+        let facts = parse_rendered_html(html);
+        assert_eq!(
+            facts.ids,
+            BTreeSet::from([Box::from("first"), Box::from("second")])
+        );
+        assert_eq!(facts.links.len(), 2);
+        assert_eq!(facts.links[0].span.slice(html), "HREF='/ok'");
+        assert_eq!(facts.links[1].span.slice(html), "src='/pic'");
+        assert_eq!(facts.links[1].line.unwrap().get(), 2);
     }
 
     #[test]
@@ -389,14 +484,12 @@ mod tests {
     }
 
     #[test]
-    fn parse_mdx_file_populates_tree() {
+    fn mdx_extracts_islands_without_requiring_an_import() {
         let (app, file) = stub_app_and_file(WorkspaceFileKind::Mdx);
         let source = "---\ntitle: Hi\n---\n\n# Heading\n\n<Counter client:load />";
         let facts = parse_mdx_file(&app, &file, source, &mut FileClock::default());
-        assert!(
-            !facts.tree.is_empty(),
-            "mdx body should be tree-parsed in v1"
-        );
+        assert!(facts.mdx_calls.is_empty());
+        assert_eq!(facts.islands[0].component_name.as_ref(), "Counter");
     }
 
     #[test]

@@ -17,6 +17,48 @@ to omit findings on files under `dist/`. By default, a fresh Astro build in `dis
 enables checks for rendered links, assets, and fragments. A missing build
 leaves source checks available. A stale build produces an informational finding.
 
+## Repeated checks
+
+An editor or file watcher can run `astro-diagnostics session .` once and
+keep the process open. It reads one JSON object per line from stdin and
+flushes one compact JSON reply per line on stdout. For example, run
+`astro-diagnostics session .`, enter the first line, save the page and
+then enter the second line.
+
+```jsonl
+{"op":"refresh"}
+{"op":"update","paths":["src/pages/index.astro"]}
+```
+
+The first valid request opens and checks the whole workspace. Subsequent
+requests reuse parsed sources and indexes in memory. The session has no
+background watcher and writes no cache to disk.
+
+- **`update`** takes the complete list of changed workspace-relative paths
+  since the previous successful reply. Include both paths of a rename.
+  Unknown paths, removals and config files trigger rediscovery. An empty
+  list means no sources changed. Omitted edits can leave stale facts.
+- **`refresh`** rediscovers files and compares their contents. Use it when
+  events may have been missed or an external tsconfig dependency changes.
+
+Both operations run the selected rules over the whole workspace, including
+checks that depend on other files. Each request reloads `astro-diagnostics.toml`.
+The flags `--rule`, `--include`, `--exclude` and `--fail-on` work as in `check`.
+
+The reply includes `report` (the same JSON object as `check --json -`),
+`exit_code` (0 or 1 using the configured severity) and `update`. An initial
+open returns `"update":null`. Subsequent replies include counts for
+`reparsed` and `evaluated`, and a `rebuilt` flag for inventory changes.
+Invalid requests and failed checks return `exit_code` 2 and an `error`
+string. The next valid request starts from disk so a missed edit cannot
+survive a failed request. Closing stdin ends the process with status 0.
+Read each reply's `exit_code` to decide whether a check passed.
+
+Use `--profile` for a summary per request on stderr. With
+`--profile-json FILE`, each successful request replaces the previous
+profile. Timing includes report serialization and excludes time waiting
+for input or writing the reply.
+
 ## Compare changes
 
 Compare two checkouts directly, or save the main branch report and pass it

@@ -1,10 +1,10 @@
-//! Link target classification and extraction from markdown and trees.
+//! Link target classification and extraction from Markdown and tag attributes.
 
 use std::{fmt, num::NonZeroU32};
 
 use crate::span::Span;
 
-use super::{offset::LineCursor, tree};
+use super::{offset::LineCursor, template};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LinkFact {
@@ -200,77 +200,41 @@ fn expect_optional_title_then_paren(rest: &str, mut i: usize) -> Option<usize> {
     }
 }
 
-pub(super) fn extract_attribute_links(nodes: &[tree::Node], source: &str) -> Vec<LinkFact> {
-    let mut links = Vec::new();
-    collect_link_attributes(
-        nodes,
-        &mut LineCursor::new(source),
-        &mut links,
-        is_source_link_attribute_name,
-    );
-    links
-}
-
-/// Extracts concrete URL-bearing attributes from rendered HTML. Unlike source
-/// extraction this includes resource URLs (`src`, `poster`) and form actions:
-/// once Astro has rendered the page these are all plain internal links whose
-/// targets can be checked against the build output.
-pub(super) fn extract_rendered_attribute_links(
-    nodes: &[tree::Node],
-    source: &str,
-) -> Vec<LinkFact> {
-    let mut links = Vec::new();
-    collect_link_attributes(
-        nodes,
-        &mut LineCursor::new(source),
-        &mut links,
-        is_rendered_link_attribute_name,
-    );
-    links
-}
-
-fn collect_link_attributes(
-    nodes: &[tree::Node],
+pub(super) fn collect_link_attributes(
+    element: &template::Element<'_>,
     line_cursor: &mut LineCursor<'_>,
     links: &mut Vec<LinkFact>,
     is_link_attribute: fn(&str) -> bool,
 ) {
-    for node in nodes {
-        let tree::Node::Element(element) = node else {
+    for attr in &element.attributes {
+        let template::AttributeOrSpread::Attribute(attr) = attr else {
             continue;
         };
-
-        for attr in &element.attributes {
-            let tree::AttributeOrSpread::Attribute(attr) = attr else {
-                continue;
-            };
-            if !is_link_attribute(attr.name.as_ref()) {
-                continue;
-            }
-            let tree::AttrValue::StringLit { content, .. } = &attr.value else {
-                continue;
-            };
-            let target = content.trim();
-            if target.is_empty() {
-                continue;
-            }
-
-            links.push(LinkFact {
-                target: LinkTarget::classify(target),
-                line: line_cursor.at(attr.span.start),
-                span: attr.span,
-            });
+        if !is_link_attribute(attr.name) {
+            continue;
+        }
+        let template::AttrValue::StringLit { content, .. } = &attr.value else {
+            continue;
+        };
+        let target = content.trim();
+        if target.is_empty() {
+            continue;
         }
 
-        collect_link_attributes(&element.children, line_cursor, links, is_link_attribute);
+        links.push(LinkFact {
+            target: LinkTarget::classify(target),
+            line: line_cursor.at(attr.span.start),
+            span: attr.span,
+        });
     }
 }
 
-fn is_source_link_attribute_name(name: &str) -> bool {
+pub(super) fn is_source_link_attribute_name(name: &str) -> bool {
     matches!(name, "href" | "link")
 }
 
-fn is_rendered_link_attribute_name(name: &str) -> bool {
+/// Rendered HTML also includes concrete resource URLs and form actions.
+pub(super) fn is_rendered_link_attribute_name(name: &str) -> bool {
     ["href", "src", "poster", "action", "formaction"]
         .iter()
         .any(|candidate| name.eq_ignore_ascii_case(candidate))

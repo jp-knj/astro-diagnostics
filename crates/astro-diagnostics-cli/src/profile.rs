@@ -13,7 +13,7 @@ use astro_diagnostics::{
     Error,
 };
 
-use crate::cli::{CommonOptions, JsonOutputTarget};
+use crate::cli::{AnalysisOptions, CommonOptions, JsonOutputTarget};
 
 pub(crate) struct CommandTimer {
     start: Option<Instant>,
@@ -22,20 +22,27 @@ pub(crate) struct CommandTimer {
 }
 
 impl CommandTimer {
-    pub(crate) fn new(options: &CommonOptions, baselines: &[Option<&Path>]) -> Result<Self, Error> {
+    pub(crate) fn for_reports(
+        options: &CommonOptions,
+        baselines: &[Option<&Path>],
+    ) -> Result<Self, Error> {
+        let json = match &options.json {
+            Some(JsonOutputTarget::File(p)) => Some(p.as_path()),
+            _ => None,
+        };
+        let outputs = [json, options.html.as_deref()]
+            .into_iter()
+            .chain(baselines.iter().copied())
+            .flatten();
+        Self::new(&options.analysis, outputs)
+    }
+
+    pub(crate) fn new<'a>(
+        options: &AnalysisOptions,
+        outputs: impl IntoIterator<Item = &'a Path>,
+    ) -> Result<Self, Error> {
         if let Some(path) = &options.profile_json {
-            let json = match &options.json {
-                Some(JsonOutputTarget::File(p)) => Some(p.as_path()),
-                _ => None,
-            };
-            let others = [json, options.html.as_deref()];
-            if path == Path::new("-")
-                || others
-                    .iter()
-                    .chain(baselines)
-                    .flatten()
-                    .any(|p| same_path(path, p))
-            {
+            if path == Path::new("-") || outputs.into_iter().any(|p| same_path(path, p)) {
                 return Err(Error::Analysis(
                     "--profile-json requires a separate file from reports and baselines".into(),
                 ));
@@ -62,21 +69,22 @@ impl CommandTimer {
         value
     }
 
-    pub(crate) fn analyze<T>(
+    pub(crate) fn analyze<S, T>(
         &mut self,
-        plain: impl FnOnce() -> Result<T, Error>,
-        measured: impl FnOnce() -> Result<Profiled<T>, Error>,
+        state: S,
+        plain: impl FnOnce(S) -> Result<T, Error>,
+        measured: impl FnOnce(S) -> Result<Profiled<T>, Error>,
     ) -> Result<T, Error> {
         if self.start.is_none() {
-            return plain();
+            return plain(state);
         }
-        let Profiled { value, mut profile } = measured()?;
+        let Profiled { value, mut profile } = measured(state)?;
         self.phases.push(std::mem::take(&mut profile.root));
         self.library = Some(profile);
         Ok(value)
     }
 
-    pub(crate) fn finish(self, options: &CommonOptions, name: &'static str) -> Result<(), Error> {
+    pub(crate) fn finish(self, options: &AnalysisOptions, name: &'static str) -> Result<(), Error> {
         let (Some(start), Some(mut profile)) = (self.start, self.library) else {
             return Ok(());
         };
