@@ -229,6 +229,15 @@ TypeScript alias during one link pass. Relative imports always resolve from
 the importing page. If a consumer starts or stops mutating an imported
 object, its producer and other consumers also need new values.
 
+The evaluator counts references that can mutate an object or pass it to
+unknown code, keyed by the defining file ID and span. Before replacing
+or relinking a module, the session subtracts the old contributions from
+a pending batch. It adds the new contributions after resolution and
+applies the net change once. The first such reference makes the object
+unsafe to evaluate. Removing the last one restores static evaluation.
+Moving the same use between two consumers keeps the count unchanged.
+A full relink rebuilds the counts.
+
 The session compiles filters, overrides and rule selection into a check
 plan. The plan retains selected file IDs, per-app counts and relative
 routes. Each check binds the IDs to current facts, sources and app roots.
@@ -322,7 +331,9 @@ format is independent of the diagnostic and baseline schemas.
   and the number of modules evaluated. Updates record `reparsed` and
   `evaluated` from the matching `WorkspaceUpdate`, including attempts
   on unreadable files, plus `rebuilt` (0 or 1) for inventory changes.
-  Empty maps and lists are omitted.
+  During a native update, `recompute/escapes` counts the modules whose
+  resolved references were inspected after linking. Empty maps and lists
+  are omitted.
 
 ### Measuring workspace performance
 

@@ -63,6 +63,7 @@ pub struct WorkspaceAnalysis {
     // Lowered expressions are working state, separate from the public facts.
     // Sessions keep them for relinking namespace members and reevaluation.
     pub(super) recipes: Vec<BTreeMap<Span, evaluate::Expr>>,
+    pub(super) escapes: evaluate::EscapeIndex,
     pub(crate) index: FileIndex,
     pub(super) links: Vec<FileLinks>,
     pub(super) mdx_imports: HashMap<FileId, HashMap<String, Target>>,
@@ -94,8 +95,9 @@ impl WorkspaceAnalysis {
             ..Self::default()
         }
     }
-    pub(crate) fn discard_recipes(&mut self) {
+    pub(crate) fn discard_update_state(&mut self) {
         self.recipes = Vec::new();
+        self.escapes = evaluate::EscapeIndex::default();
     }
     pub fn files(&self) -> impl Iterator<Item = &FileFacts> {
         self.files.iter()

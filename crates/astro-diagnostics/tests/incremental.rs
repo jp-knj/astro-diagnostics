@@ -1412,3 +1412,94 @@ fn a_diff_reuses_ids_but_reads_the_head_route_config_and_app_roots() {
     assert_eq!(routes.scoped_pages, Some(1));
     assert_eq!(routes.findings, 1);
 }
+
+#[test]
+fn shared_escape_counts_survive_multiple_writers_and_batched_moves() {
+    let app = App::new();
+    let a = "src/other.astro";
+    let b = "src/second.astro";
+    let writer = "---\nimport {attrs} from './data';\nattrs.height = 10;\n---\n";
+    app.write(a, writer);
+    app.write(b, "<aside/>");
+    let mut session = WorkspaceSession::open(&app.0).unwrap();
+    let verify = |session: &WorkspaceSession, expected| {
+        app.verify(session);
+        let page = session
+            .analysis()
+            .file(Path::new("src/page.astro"))
+            .unwrap();
+        assert_eq!(page.elements[1].presence("height"), expected);
+    };
+    let escaped = Presence::Unknown(UnknownReason::MutatedOrEscaped);
+    verify(&session, escaped);
+    app.write(b, writer);
+    let change = session.update_profiled([b]).unwrap();
+    assert_eq!(change.value.evaluated, [Path::new(b)]);
+    let recompute = phase(&change.profile.root, "recompute");
+    assert_eq!(phase(recompute, "escapes").counts["modules"], 1);
+    verify(&session, escaped);
+
+    app.write(a, "<aside/>");
+    assert_eq!(session.update([a]).unwrap().evaluated, [Path::new(a)]);
+    verify(&session, escaped);
+    app.write(a, writer);
+    app.write(b, "<aside/>");
+    assert_eq!(session.update([a, b]).unwrap().evaluated.len(), 2);
+    verify(&session, escaped);
+
+    app.write(a, "<aside/>");
+    let change = session.update([a]).unwrap();
+    assert!(change.evaluated.contains(&PathBuf::from("src/page.astro")));
+    verify(&session, Presence::Absent);
+}
+
+#[test]
+fn retargeting_a_reexport_moves_an_unchanged_writers_escape() {
+    let app = App::new();
+    let alias = "src/alias.ts";
+    let writer = "src/write.ts";
+    let mutate = "import {attrs} from './alias'; attrs.height = 10;";
+    app.write("src/alternate.ts", "export const attrs = {width: 55};");
+    app.write(alias, "export {attrs} from './data';");
+    app.write(writer, mutate);
+    app.write(
+        "src/alt.astro",
+        "---\nimport {attrs} from './alternate';\n---\n<img {...attrs}/>",
+    );
+    let mut session = WorkspaceSession::open(&app.0).unwrap();
+    let verify = |session: &WorkspaceSession, original, alternate| {
+        app.verify(session);
+        let ws = session.analysis();
+        assert_eq!(
+            ws.file(Path::new("src/page.astro")).unwrap().elements[1].presence("height"),
+            original
+        );
+        assert_eq!(
+            ws.file(Path::new("src/alt.astro")).unwrap().elements[0].presence("height"),
+            alternate
+        );
+    };
+    let escaped = Presence::Unknown(UnknownReason::MutatedOrEscaped);
+    verify(&session, escaped, Presence::Absent);
+    app.write(alias, "export {attrs} from './alternate';");
+    let change = session.update([alias]).unwrap();
+    assert_eq!(change.parsed, [Path::new(alias)]);
+    assert!(change.evaluated.contains(&PathBuf::from(writer)));
+    verify(&session, Presence::Absent, escaped);
+
+    // The writer is both edited and relinked, so its old edge must be removed once.
+    app.write(alias, "export {attrs} from './data';");
+    app.write(writer, &format!("\n{mutate}"));
+    session.update([writer, alias]).unwrap();
+    verify(&session, escaped, Presence::Absent);
+    app.write(
+        "src/data.ts",
+        "\nexport const attrs = {width: 30, alt: 'Hello'};",
+    );
+    session.update(["src/data.ts"]).unwrap();
+    verify(&session, escaped, Presence::Absent);
+
+    fs::remove_file(app.0.join(writer)).unwrap();
+    assert!(session.refresh().unwrap().rebuilt);
+    verify(&session, Presence::Absent, Presence::Absent);
+}
