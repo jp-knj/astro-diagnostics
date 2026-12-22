@@ -7,10 +7,10 @@
 //! enumerable, all of its call sites are enumerable, and none of them could be
 //! hiding the prop. Any uncertainty bails the whole component.
 
-use crate::{analysis::AnalysisContext, repo::WorkspaceFileKind, span::Span, Diagnostic, Severity};
+use crate::{analysis::RuleContext, repo::WorkspaceFileKind, span::Span, Diagnostic, Severity};
 
 pub(crate) fn unused_component_prop(
-    context: &AnalysisContext<'_>,
+    context: &RuleContext<'_>,
     rule_id: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -18,17 +18,20 @@ pub(crate) fn unused_component_prop(
         if entry.file.kind != WorkspaceFileKind::Astro {
             continue;
         }
-        let decls = &entry.facts.prop_declarations;
-        if decls.bail || decls.props.is_empty() {
+        let Some(file) = entry.facts.native() else {
+            continue;
+        };
+        let decls = &file.component;
+        if decls.incomplete_props || !file.server_complete() || decls.props.is_empty() {
             continue;
         }
-        let Some(usage) = context
-            .components()
-            .passed_props(entry.app_root, &entry.file.relative_path)
+        let Some(usage) =
+            context
+                .components()
+                .passed_props(entry.app_root, &entry.file.relative_path, entry.id)
         else {
             continue;
         };
-        let file = context.facts.analysis.file(&entry.file.relative_path);
         for prop in &decls.props {
             if !usage.unused(&prop.name) {
                 continue;
@@ -36,7 +39,7 @@ pub(crate) fn unused_component_prop(
             diagnostics.push(entry.diagnostic(
                 rule_id,
                 Severity::Warning,
-                file.and_then(|f| f.line(prop.span.start)),
+                file.line(prop.span.start),
                 Span::empty(0),
                 format!(
                     "Prop `{}` is declared but never passed by any of its {} call site(s) (dead prop).",

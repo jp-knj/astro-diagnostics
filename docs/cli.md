@@ -31,7 +31,7 @@ then enter the second line.
 ```
 
 The first valid request opens and checks the whole workspace. Subsequent
-requests reuse parsed sources and indexes in memory. The session has no
+requests reuse parsed sources, indexes and diagnostic results in memory. The session has no
 background watcher and writes no cache to disk.
 
 - **`update`** takes the complete list of changed workspace-relative paths
@@ -41,8 +41,12 @@ background watcher and writes no cache to disk.
 - **`refresh`** rediscovers files and compares their contents. Use it when
   events may have been missed or an external tsconfig dependency changes.
 
-Both operations run the selected rules over the whole workspace, including
-checks that depend on other files. Each request reloads `astro-diagnostics.toml`.
+Both operations return a complete workspace report. A page edit can also
+affect incoming fragment links, sibling titles and component usage.
+The session rechecks those dependencies and reuses unaffected findings.
+Changes to the inventory, import resolution or check options trigger a full
+diagnostic pass. Each request reloads `astro-diagnostics.toml`. Selected
+route and rendered-link rules always read current inputs.
 The flags `--rule`, `--include`, `--exclude` and `--fail-on` work as in `check`.
 
 The reply includes `report` (the same JSON object as `check --json -`),
@@ -107,7 +111,9 @@ Read the parent time to see how long a phase took. **Work** adds durations
 of tasks that can run concurrently, so it can exceed that time. For
 example, two rules that each run for 5 ms can finish together in 5 ms.
 Rule times include waiting for shared indexes. The cache rows count each
-build once, even if several rules needed the result.
+build once, even if several rules needed the result. In the JSON profile
+of a directory diff, inspect `head_check` for each rule’s `reused` flag
+and `scoped_pages` count. A reused rule can still have findings in the report.
 
 The profile file contains workspace-relative filenames and timings. It
 omits source text and diagnostic messages. Choose a separate path from

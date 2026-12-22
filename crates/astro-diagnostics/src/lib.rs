@@ -98,7 +98,7 @@ pub struct DiffRequest {
     pub options: CheckOptions,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckOptions {
     pub rules: RuleFilter,
     pub include: Vec<GlobPattern>,
@@ -124,7 +124,7 @@ impl Default for CheckOptions {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RuleFilter {
     All,
     Only(Vec<RuleId>),

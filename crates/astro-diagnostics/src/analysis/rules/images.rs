@@ -1,12 +1,12 @@
-use crate::{analysis::AnalysisContext, astro::ComponentImageSrc, Diagnostic, Severity};
+use crate::{analysis::RuleContext, Diagnostic, Severity};
 
 pub(crate) fn image_missing_dimensions(
-    context: &AnalysisContext<'_>,
+    context: &RuleContext<'_>,
     rule_id: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     for entry in context.analyzed_files() {
-        for image in &entry.facts.images {
+        for image in entry.facts.images() {
             let missing = match (
                 image.width.report_missing(true),
                 image.height.report_missing(true),
@@ -32,14 +32,14 @@ pub(crate) fn image_missing_dimensions(
             ));
         }
 
-        for image in &entry.facts.component_images {
+        for image in entry.facts.component_images() {
             // Only a string-literal `src` (public path / remote URL) lacks
             // intrinsic dimensions; imported assets infer them, spreads and
             // `inferSize` make the attributes unknowable — skip all those.
-            if image.has_spread || image.has_infer_size || (image.has_width && image.has_height) {
+            if image.has_dimensions {
                 continue;
             }
-            let ComponentImageSrc::Literal(src) = &image.src else {
+            let Some(src) = image.literal_src else {
                 continue;
             };
 
@@ -62,12 +62,12 @@ pub(crate) fn image_missing_dimensions(
 }
 
 pub(crate) fn image_missing_alt_text(
-    context: &AnalysisContext<'_>,
+    context: &RuleContext<'_>,
     rule_id: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     for entry in context.analyzed_files() {
-        for image in &entry.facts.images {
+        for image in entry.facts.images() {
             if !image.nonempty_alt.report_missing(true) {
                 continue;
             }
@@ -83,10 +83,10 @@ pub(crate) fn image_missing_alt_text(
             ));
         }
 
-        for image in &entry.facts.component_images {
+        for image in entry.facts.component_images() {
             // `alt=""` is a valid decorative marker for astro:assets, so
             // only a fully absent `alt` is flagged; spreads may carry it.
-            if image.has_spread || image.has_alt {
+            if image.has_alt {
                 continue;
             }
 

@@ -1,21 +1,16 @@
 use std::num::NonZeroU32;
 
-use crate::{
-    analysis::AnalysisContext, astro::ClientDirective, facts::Presence, span::Span, Diagnostic,
-    Severity,
-};
+use crate::{analysis::RuleContext, facts::Presence, span::Span, Diagnostic, Severity};
 
 pub(crate) fn island_without_client_directive(
-    context: &AnalysisContext<'_>,
+    context: &RuleContext<'_>,
     rule_id: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     for entry in context.analyzed_files() {
-        for island in &entry.facts.islands {
-            let interactive = context
-                .components()
-                .interactive(&entry.file.relative_path, island.span);
-            if !Presence::known(island.client_directive.is_some()).report_missing(interactive) {
+        for island in entry.facts.islands() {
+            let interactive = context.components().interactive(entry.id, island.span);
+            if !Presence::known(island.directive.is_some()).report_missing(interactive) {
                 continue;
             }
 
@@ -35,7 +30,7 @@ pub(crate) fn island_without_client_directive(
 }
 
 pub(crate) fn too_many_hydrated_islands(
-    context: &AnalysisContext<'_>,
+    context: &RuleContext<'_>,
     rule_id: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -45,9 +40,8 @@ pub(crate) fn too_many_hydrated_islands(
     for entry in context.analyzed_files() {
         let hydrated = entry
             .facts
-            .islands
-            .iter()
-            .filter(|island| island.client_directive.is_some())
+            .islands()
+            .filter(|island| island.directive.is_some())
             .count();
 
         let (severity, threshold) = if hydrated > error_above {
@@ -75,7 +69,7 @@ pub(crate) fn too_many_hydrated_islands(
 }
 
 pub(crate) fn client_load_overuse(
-    context: &AnalysisContext<'_>,
+    context: &RuleContext<'_>,
     rule_id: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -85,14 +79,8 @@ pub(crate) fn client_load_overuse(
     for entry in context.analyzed_files() {
         let count = entry
             .facts
-            .islands
-            .iter()
-            .filter(|island| {
-                island
-                    .client_directive
-                    .as_ref()
-                    .is_some_and(ClientDirective::is_load)
-            })
+            .islands()
+            .filter(|island| island.directive == Some("load"))
             .count();
 
         let (severity, threshold) = if count > error_above {

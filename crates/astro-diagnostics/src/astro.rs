@@ -16,6 +16,7 @@ pub(crate) mod props;
 mod slug;
 mod suppress;
 mod template;
+pub(crate) mod view;
 mod warning;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,11 +26,8 @@ use crate::repo::{App, WorkspaceFile};
 
 pub(crate) use anchors::{percent_decode, AnchorSet, AnchorVerdict};
 pub(crate) use facts::{collect_facts, collect_source_facts, Facts, FactsStore};
-pub(crate) use headings::HeadingFact;
-pub(crate) use images::ComponentImageSrc;
 pub(crate) use islands::ClientDirective;
 pub(crate) use links::{LinkFact, LinkTarget};
-pub(crate) use props::PropDeclarations;
 pub(crate) use warning::ParseWarning;
 
 use frontmatter::parse_markdown_like;
@@ -151,19 +149,12 @@ fn unreadable_file_facts(app: &App, file: &WorkspaceFile, message: &str) -> Fact
         images: Vec::new(),
         component_images: Vec::new(),
         mdx_calls: Vec::new(),
-        prop_declarations: PropDeclarations::default(),
         slug: derive_slug(app, file),
         parse_warnings: vec![ParseWarning::UnreadableSource {
             message: message.into(),
         }],
         suppressions: Vec::new(),
     }
-}
-
-#[cfg(test)]
-fn parse_astro_file(app: &App, file: &WorkspaceFile, source: &str) -> Facts {
-    let snapshot = crate::analyze_file(&file.relative_path, source).unwrap();
-    native::project(app, file, source, &snapshot)
 }
 
 fn parse_markdown_file(
@@ -195,7 +186,6 @@ fn parse_markdown_file(
         images: Vec::new(),
         component_images: Vec::new(),
         mdx_calls: Vec::new(),
-        prop_declarations: PropDeclarations::default(),
         slug: derive_slug(app, file),
         parse_warnings: parsed.parse_warnings,
         suppressions: extract_suppressions(&masked),
@@ -240,28 +230,35 @@ mod tests {
 
     #[test]
     fn astro_without_frontmatter_visits_nested_tags_and_real_comments_only() {
-        let (app, file) = stub_app_and_file(WorkspaceFileKind::Astro);
         let source = r"<script>const fake = '<img><!-- astro-diagnostics-ignore-file -->'</script>
 <!-- astro-diagnostics-ignore image-missing-alt-text -->
 {rows.map(x => <><img src={x} {alt} /><img {...attrs} /><h2>Title</h2><a href={'/docs'} /></>)}";
-        let facts = parse_astro_file(&app, &file, source);
-        assert_eq!(facts.suppressions.len(), 1);
-        assert_eq!(facts.images.len(), 2);
+        let file = crate::analyze_file(Path::new("index.astro"), source).unwrap();
+        let meta = native::metadata(source, &file);
+        let facts = view::PageView::Astro(&file, &meta);
+        assert_eq!(meta.suppressions.len(), 1);
+        assert_eq!(facts.images().count(), 2);
         assert!(facts
-            .images
-            .iter()
+            .images()
             .all(|img| matches!(img.nonempty_alt, crate::facts::Presence::Unknown(_))));
-        assert_eq!(facts.links.len(), 1);
-        assert_eq!(facts.headings[0].text.as_ref(), "Title");
+        let astro = file.astro.as_ref().unwrap();
+        assert_eq!(astro.links.len(), 1);
+        assert_eq!(
+            file.elements[astro.links[0]].value("href"),
+            Some(&crate::facts::StaticValue::String("/docs".into()))
+        );
+        assert_eq!(astro.headings[0].text.as_deref(), Some("Title"));
     }
 
     #[test]
     fn syntax_recovery_keeps_useful_markup_and_the_original_line() {
-        let (app, file) = stub_app_and_file(WorkspaceFileKind::Astro);
-        let result = parse_astro_file(&app, &file, "---\nconst x = ;\n---\n<img />");
-        assert_eq!(result.images.len(), 1);
+        let source = "---\nconst x = ;\n---\n<img />";
+        let file = crate::analyze_file(Path::new("index.astro"), source).unwrap();
+        let meta = native::metadata(source, &file);
+        let result = view::PageView::Astro(&file, &meta);
+        assert_eq!(result.images().count(), 1);
         assert!(
-            matches!(&result.parse_warnings[..],[ParseWarning::AstroSyntax{line:Some(n)}] if n.get()==2)
+            matches!(result.warnings(),[ParseWarning::AstroSyntax{line:Some(n)}] if n.get()==2)
         );
     }
 
@@ -276,22 +273,25 @@ mod tests {
 
     #[test]
     fn parse_astro_file_island_span_covers_paired_component_opening_tag_only() {
-        let (app, file) = stub_app_and_file(WorkspaceFileKind::Astro);
         let source = "---\nimport Counter from '../components/Counter.tsx';\n---\n<Counter><span>child</span></Counter>";
-        let facts = parse_astro_file(&app, &file, source);
+        let file = crate::analyze_file(Path::new("index.astro"), source).unwrap();
+        let meta = native::metadata(source, &file);
+        let facts = view::PageView::Astro(&file, &meta);
 
-        assert_eq!(facts.islands.len(), 1);
-        assert_eq!(facts.islands[0].component_name.as_ref(), "Counter");
-        assert_eq!(facts.islands[0].span.slice(source), "<Counter>");
+        let islands = facts.islands().collect::<Vec<_>>();
+        assert_eq!(islands.len(), 1);
+        assert_eq!(islands[0].component_name, "Counter");
+        assert_eq!(islands[0].span.slice(source), "<Counter>");
     }
 
     #[test]
     fn parse_astro_file_tree_warnings_merge_with_frontmatter_warnings() {
-        let (app, file) = stub_app_and_file(WorkspaceFileKind::Astro);
         let source = "---\nconst x = 1;\n---\n<section>unclosed";
-        let facts = parse_astro_file(&app, &file, source);
+        let file = crate::analyze_file(Path::new("index.astro"), source).unwrap();
+        let meta = native::metadata(source, &file);
+        let facts = view::PageView::Astro(&file, &meta);
         assert!(facts
-            .parse_warnings
+            .warnings()
             .iter()
             .any(|w| w.to_string().contains("Unclosed `<section>`")));
     }

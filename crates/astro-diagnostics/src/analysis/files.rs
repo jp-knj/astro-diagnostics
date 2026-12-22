@@ -1,79 +1,74 @@
 //! Source selection, path lookup and summary counts for one workspace check.
 
-use std::{collections::HashSet, path::Path};
+use std::path::Path;
 
 use glob::Pattern;
 
 use crate::{
-    astro::{Facts, FactsStore},
+    astro::{view::PageView, FactsStore},
+    facts::FileId,
     repo::{App, Workspace, WorkspaceFile, WorkspaceFileKind},
 };
 
 use super::paths::posix_path;
 
 pub(super) struct AnalysisFiles<'a> {
+    /// In ascending `FileId` order, including gaps for filters and non-pages.
     pub(super) pages: Vec<AnalyzedFile<'a>>,
-    pub(super) paths: HashSet<&'a Path>,
     pub(super) app_counts: Vec<(&'a App, usize)>,
 }
 
-/// A borrowed view of a page, including its eligibility for reporting.
+/// A borrowed view of a page, selected for reporting.
 #[derive(Clone, Copy)]
 pub(crate) struct AnalyzedFile<'a> {
     pub(super) app_root: &'a Path,
     pub file: &'a WorkspaceFile,
-    pub facts: &'a Facts,
+    pub id: FileId,
+    pub facts: PageView<'a>,
     pub source: &'a str,
-    pub(super) included: bool,
 }
 
 impl<'a> AnalysisFiles<'a> {
+    pub(super) fn page(&self, id: FileId) -> Option<AnalyzedFile<'a>> {
+        let index = self
+            .pages
+            .binary_search_by_key(&id, |entry| entry.id)
+            .ok()?;
+        Some(self.pages[index])
+    }
+
     pub(super) fn new(
         workspace: &'a Workspace,
         facts: &'a FactsStore,
         include: &[Pattern],
         exclude: &[Pattern],
     ) -> Self {
-        let mut pages = Vec::new();
-        let mut paths = HashSet::with_capacity(workspace.file_count());
-        let mut app_counts = Vec::new();
-
-        for app in &workspace.apps {
-            let mut file_count = 0;
-            for file in &app.files {
-                let path = file.relative_path.as_path();
-                // Resolution must still find excluded files and JSX/TSX components.
-                paths.insert(path);
-                if file.kind == WorkspaceFileKind::Component {
-                    continue;
-                }
-
-                let included = matches_filters(path, include, exclude);
-                file_count += usize::from(included);
-                // Public assets count towards the summary but have no page facts.
-                if file.kind == WorkspaceFileKind::PublicAsset {
-                    continue;
-                }
-
+        let mut pages = Vec::with_capacity(facts.records.len());
+        let mut app_counts: Vec<_> = workspace.apps.iter().map(|app| (app, 0)).collect();
+        for (n, record) in facts.records.iter().enumerate() {
+            let (a, i) = record.position;
+            let app = &workspace.apps[a];
+            let file = &app.files[i];
+            if file.kind == WorkspaceFileKind::Component
+                || !matches_filters(&file.relative_path, include, exclude)
+            {
+                continue;
+            }
+            app_counts[a].1 += 1;
+            // Public assets count towards the summary but have no page facts.
+            if file.kind != WorkspaceFileKind::PublicAsset {
+                let id = FileId(n);
                 pages.push(AnalyzedFile {
                     app_root: &app.relative_root,
                     file,
-                    included,
-                    facts: facts.get(path).expect("every page has facts"),
-                    source: facts.source(path).expect("every page has a source"),
+                    id,
+                    facts: facts.view(id),
+                    source: facts.source(id).expect("every page has a source"),
                 });
             }
-
-            if file_count > 0 {
-                app_counts.push((app, file_count));
-            }
         }
-
-        Self {
-            pages,
-            paths,
-            app_counts,
-        }
+        app_counts.retain(|(_, count)| *count > 0);
+        Self { pages, app_counts }
     }
 }
 

@@ -24,9 +24,9 @@ astro-diagnostics-cli (clap, exit codes, astro-diagnostics.toml merge)
        repo:      app-root discovery (astro.config.*), monorepo-aware,
                   file classification (Astro/Markdown/Mdx/Component/PublicAsset)
        facts:     owned FileFacts, workspace resolution and static evaluation
-       astro:     Markdown and MDX extraction, projection into shared rule inputs
+       astro:     Markdown and MDX extraction, borrowed page views
        analysis:  AnalysisContext (path/alias resolution, thresholds,
-                  route index, suppression, component index) and rules
+                  route index, suppression, component index), rule scopes and findings
        diff:      fingerprint-indexed comparison of two CheckReports
        report:    text / JSON (schema v1, stable) / HTML renderers
        config:    astro-diagnostics.toml (fail-on, disabled-rules, thresholds)
@@ -59,6 +59,13 @@ import and re-export sites in order. The CLI uses the same index and includes
 callers outside the report filters. Markdown and MDX retain their own parsers
 and contribute to diagnostics independently of the public file snapshots.
 
+A rule receives a borrowed `PageView`. For Astro, the view reads the
+evaluated `FileFacts` directly. It walks heading and image element IDs and
+uses the current attribute values, even if only an imported constant changed.
+The page record holds recovery warnings, suppressions and lazy import usage.
+Markdown and MDX views borrow the facts from their respective parsers.
+The store keeps the source text once per retained file.
+
 ### Static values and missing evidence
 
 The evaluator reads literals, constant references, object members, additions,
@@ -78,8 +85,8 @@ one caller and a resolved target.
 ### Rule registry
 
 Each entry in `analysis/registry.rs` pairs a stable id and description with
-a check function. Context construction validates the requested ids and
-selects the rules once. The same selection controls whether to discover
+a check function and its dependencies. Context construction validates the
+requested ids and selects the rules once. The same selection controls whether to discover
 build output and which checks append to the shared diagnostics list.
 
 ### Fingerprints and diffing
@@ -184,8 +191,12 @@ Discovery reads directories in parallel, one level at a time. Each directory
 is read once and symlinks are skipped. An Astro config takes ownership of
 its subtree before the next level is queued. Sorting the apps and their
 files by path keeps file numbers independent of worker scheduling.
-Link tables and constant evaluation caches use file numbers and spans
-internally. API callers still use workspace-relative paths.
+One inventory maps workspace-relative paths to snapshot-local `FileId`s.
+Native modules occupy a sorted prefix so module resolution can never
+mistake a Markdown page or a public asset for a module. The same IDs index
+source records, module links, MDX imports, component evidence and fragment
+dependencies. Reindexing assigns fresh IDs and discards old diagnostic
+dependencies. API callers still use workspace-relative paths.
 
 `callers` and `references_to` each build a reverse index on the first query.
 The indexes belong to one immutable snapshot. Calls return elements in
@@ -218,22 +229,32 @@ TypeScript alias during one link pass. Relative imports always resolve from
 the importing page. If a consumer starts or stops mutating an imported
 object, its producer and other consumers also need new values.
 
-Each check reruns the selected rules with the current filters, thresholds
-and suppressions. It can reuse three inputs from earlier checks.
+A session keeps unsuppressed findings in rule selection order, including
+repeated IDs. Each check returns a complete report. Edits accumulate until
+the next check. A change in check options, inventory or import resolution
+starts a full diagnostic pass. Otherwise the registry limits each rule to
+the pages whose inputs may have changed.
 
-- A target page owns its anchor set. Replacing the target drops that set,
-  so links from unchanged sources see new headings and explicit IDs.
-- MDX pages retain unused import names. The rule still determines which
-  imports are local using the current TypeScript aliases.
-- The component index records passed props and interactive calls across
-  the whole workspace, including excluded callers. For an isolated edit
-  the session compares the edited files' contributions before and after
-  the change. It drops the index if those contributions change, bindings
-  or interactions change, or evaluation reaches additional modules.
-  The next rule that needs the index builds it again.
+| Dependency | Pages checked again |
+| --- | --- |
+| Local | Reparsed pages and reevaluated importers |
+| Duplicate titles | Included siblings in directories where a known, trimmed title changed |
+| Link fragments | Edited Markdown or MDX pages and direct sources linking into edited targets, including excluded targets |
+| Components | Edited or reevaluated pages while the component index is valid, all selected pages when shared evidence is invalidated |
+| External | Absolute routes and rendered output are checked on every call because configuration and `dist/` can change independently |
 
-These inputs occupy memory for the lifetime of the corresponding facts.
-Checks still read current build output and route configuration when needed.
+The fragment index stores both directions so retargeting a link removes
+the previous dependency. A target owns its anchor set. Replacing that
+target drops the set. Astro and MDX files compute unused import names on
+demand. The component index covers all callers, including excluded files.
+It is invalidated when an edit changes passed props, bindings or
+interactions, or when evaluation reaches additional modules.
+
+The runner replaces findings for the affected pages, then applies current
+suppressions and sorts the entire report. A check takes the cache out of
+the session before scheduling workers and returns it after the check.
+Concurrent checks can start cold and use different options. Updates
+require exclusive access to the session.
 
 The CLI uses one session for both directories of a `diff`. It reuses parsed
 files and resolves imports against each checkout's root. A standalone `check`
@@ -268,6 +289,9 @@ format is independent of the diagnostic and baseline schemas.
   duration. The scan also collects headings and imports. Reused sources
   only have read and comparison time. Public assets have no source read.
 - `rules` preserves repeated IDs and counts findings before suppression.
+  `reused` means the rule was skipped entirely. `scoped_pages` counts the
+  source pages offered to a rule before its own filters. It is omitted
+  for the two external checks. Findings include retained results.
   The enclosing analysis counts diagnostics after suppression. The cache
   build durations in `caches` are included in rule time and can overlap.
 - Phase-specific `counts` include read attempts, source status totals

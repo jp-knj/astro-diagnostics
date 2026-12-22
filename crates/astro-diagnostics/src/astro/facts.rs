@@ -1,11 +1,13 @@
 //! Per-file fact records and the workspace-wide fact store.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    path::{Path, PathBuf},
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
     sync::OnceLock,
 };
 
+use super::view::PageView;
+use crate::facts::FileId;
 use crate::profile::{FileClock, Recorder};
 use crate::repo::{App, Workspace, WorkspaceFile, WorkspaceFileKind};
 
@@ -15,7 +17,6 @@ use super::{
     imports::ImportFact,
     islands::IslandUse,
     links::LinkFact,
-    props::PropDeclarations,
     slug::Slug,
     suppress::Suppression,
     warning::ParseWarning,
@@ -25,8 +26,37 @@ use super::{
 pub(crate) struct FactsStore {
     pub(crate) analysis: crate::WorkspaceAnalysis,
     pub(crate) components: OnceLock<crate::analysis::ComponentIndex>,
-    pub(crate) by_path: HashMap<PathBuf, Facts>,
-    pub(crate) sources: HashMap<PathBuf, Box<str>>,
+    pub(crate) records: Vec<FileRecord>,
+}
+
+/// One slot per inventory entry. Assets have no source, and JS modules
+/// have no page. A missing source on reindex forces the first read.
+#[derive(Debug, Default)]
+pub(crate) struct FileRecord {
+    pub(crate) position: (usize, usize),
+    pub(crate) source: Option<Box<str>>,
+    pub(crate) page: Option<Page>,
+}
+
+#[derive(Debug)]
+pub(crate) enum Page {
+    Markdown(Box<Facts>),
+    Astro(super::native::Metadata),
+}
+
+impl Page {
+    pub(crate) fn markdown(&self) -> Option<&Facts> {
+        match self {
+            Self::Markdown(page) => Some(page),
+            Self::Astro(_) => None,
+        }
+    }
+    pub(crate) fn suppressions(&self) -> &[Suppression] {
+        match self {
+            Self::Markdown(page) => &page.suppressions,
+            Self::Astro(meta) => &meta.suppressions,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,7 +73,6 @@ pub(crate) struct Facts {
     pub(crate) images: Vec<ImageTagFact>,
     pub(crate) component_images: Vec<ComponentImageFact>,
     pub(crate) mdx_calls: Vec<super::MdxCall>,
-    pub(crate) prop_declarations: PropDeclarations,
     pub(crate) slug: Slug,
     pub(crate) parse_warnings: Vec<ParseWarning>,
     pub(crate) suppressions: Vec<Suppression>,
@@ -68,7 +97,7 @@ enum Mode {
     Session,
 }
 
-pub(crate) type Extracted = (Option<crate::FileFacts>, Option<Facts>, Box<str>);
+pub(crate) type Extracted = (Option<crate::FileFacts>, Option<Page>, Box<str>);
 
 fn decode_source(bytes: Vec<u8>) -> Result<String, std::string::FromUtf8Error> {
     // The SIMD validator borrows its input. Copy only for non-ASCII sources
@@ -107,9 +136,13 @@ pub(crate) fn extract_file(
                 crate::facts::extract::file(path, &source, timer).expect("indexed source extension")
             });
             let page = match file.kind {
-                WorkspaceFileKind::Markdown | WorkspaceFileKind::Mdx => {
-                    Some(super::parse_markdown_file(app, file, &source, timer))
-                }
+                WorkspaceFileKind::Markdown | WorkspaceFileKind::Mdx => Some(Page::Markdown(
+                    Box::new(super::parse_markdown_file(app, file, &source, timer)),
+                )),
+                WorkspaceFileKind::Astro => Some(Page::Astro(super::native::metadata(
+                    &source,
+                    snapshot.as_ref().expect("Astro module"),
+                ))),
                 _ => None,
             };
             (snapshot, page, source.into_boxed_str())
@@ -127,8 +160,18 @@ pub(crate) fn extract_file(
                 });
                 f
             });
-            let page = (file.kind != WorkspaceFileKind::Component)
-                .then(|| super::unreadable_file_facts(app, file, &message));
+            let page = match file.kind {
+                WorkspaceFileKind::Astro => Some(Page::Astro(super::native::Metadata {
+                    warnings: vec![ParseWarning::UnreadableSource {
+                        message: message.into(),
+                    }],
+                    ..Default::default()
+                })),
+                WorkspaceFileKind::Markdown | WorkspaceFileKind::Mdx => Some(Page::Markdown(
+                    Box::new(super::unreadable_file_facts(app, file, &message)),
+                )),
+                _ => None,
+            };
             (snapshot, page, "".into())
         }
     }
@@ -169,65 +212,98 @@ fn collect(workspace: &Workspace, mode: Mode, r: &mut Recorder<'_>) -> FactsStor
             .collect(),
         None => files.par_iter().map(|file| extract(file, None)).collect(),
     });
-    let (mut store, mdx) = r.phase("index", |r| {
-        let mut store = FactsStore::default();
-        if include_pages {
-            let pages = files
-                .iter()
-                .filter(|(_, f)| f.kind != WorkspaceFileKind::Component)
-                .count();
-            store.by_path.reserve(pages);
-            store.sources.reserve(pages);
-        }
-        let mut mdx = vec![];
+    let mut store = r.phase("index", |r| {
         let mut snapshots = Vec::new();
-        for ((_, file), (snapshot, page, source)) in files.iter().zip(extracted) {
-            let path = &file.relative_path;
+        let mut pages = Vec::new();
+        for ((_, file), (snapshot, page, source)) in files.into_iter().zip(extracted) {
             if let Some(snapshot) = snapshot {
                 snapshots.push(snapshot);
             }
-            if let Some(page) = page {
-                mdx.extend(
-                    page.imports
-                        .iter()
-                        .map(|i| (path.clone(), i.source.to_string())),
-                );
-                store.by_path.insert(path.clone(), page);
-            }
-            if mode == Mode::Session || (include_pages && file.kind != WorkspaceFileKind::Component)
-            {
-                store.sources.insert(path.clone(), source);
+            if include_pages {
+                pages.push((file, page, source));
             }
         }
         r.count("modules", snapshots.len());
-        store.analysis = crate::WorkspaceAnalysis::from_files(snapshots);
-        (store, mdx)
+        let mut store = FactsStore {
+            analysis: crate::WorkspaceAnalysis::from_files(snapshots),
+            ..FactsStore::default()
+        };
+        if include_pages {
+            store.records = inventory(workspace, &mut store.analysis.index);
+            for (file, page, source) in pages {
+                let id = store.id(&file.relative_path).expect("indexed source");
+                let record = &mut store.records[id.0];
+                record.page = page;
+                record.source = Some(source);
+            }
+        }
+        store
     });
+    let mdx = mdx_sources(
+        workspace,
+        &store.records,
+        (0..store.records.len()).map(FileId),
+    );
     store.analysis.link(workspace, mdx, r);
     if mode != Mode::Session {
         store.analysis.discard_recipes();
     }
-    if !include_pages {
-        return store;
-    }
-    r.phase("projection", |_| {
-        for (app, file) in files {
-            let path = &file.relative_path;
-            if file.kind == WorkspaceFileKind::Astro && !store.by_path.contains_key(path) {
-                let page = super::native::project(
-                    app,
-                    file,
-                    &store.sources[path],
-                    store.analysis.file(path).expect("indexed Astro file"),
-                );
-                store.by_path.insert(path.clone(), page);
-            }
-        }
-    });
     store
 }
 
+/// Resolve MDX edges from the current page, keeping only IDs in the
+/// reverse index. Paths and specifiers are borrowed for the link pass.
+pub(crate) fn mdx_sources<'a>(
+    workspace: &'a Workspace,
+    records: &'a [FileRecord],
+    ids: impl IntoIterator<Item = FileId> + 'a,
+) -> impl Iterator<Item = (FileId, &'a Path, &'a str)> {
+    ids.into_iter()
+        .filter_map(move |id| {
+            let record = &records[id.0];
+            let page = record.page.as_ref()?.markdown()?;
+            let (a, i) = record.position;
+            Some((id, workspace.apps[a].files[i].relative_path.as_path(), page))
+        })
+        .flat_map(|(id, path, page)| {
+            page.imports
+                .iter()
+                .map(move |i| (id, path, i.source.as_ref()))
+        })
+}
+
+pub(crate) fn inventory(
+    workspace: &Workspace,
+    index: &mut crate::facts::FileIndex,
+) -> Vec<FileRecord> {
+    let count = workspace.file_count();
+    index.reserve(count);
+    let mut records = Vec::with_capacity(count);
+    records.resize_with(count, FileRecord::default);
+    for (a, app) in workspace.apps.iter().enumerate() {
+        for (i, file) in app.files.iter().enumerate() {
+            let id = match file.kind {
+                WorkspaceFileKind::Component | WorkspaceFileKind::Astro => {
+                    index.id(&file.relative_path).expect("indexed module")
+                }
+                _ => index.register(&file.relative_path),
+            };
+            records[id.0].position = (a, i);
+        }
+    }
+    records
+}
+
 impl Facts {
+    /// Only a complete, nonempty title contributes to sibling collisions.
+    pub(crate) fn known_title(&self) -> Option<&str> {
+        if !self.title_known() {
+            return None;
+        }
+        let title = self.frontmatter.get("title")?.trim();
+        (!title.is_empty()).then_some(title)
+    }
+
     pub(crate) fn title_known(&self) -> bool {
         !self.is_unreadable()
             && !self.parse_warnings.iter().any(|w| {
@@ -255,17 +331,44 @@ impl FactsStore {
     pub(crate) fn release(self) {
         use rayon::prelude::*;
 
-        if self.by_path.len() >= 128 && rayon::current_num_threads() > 1 {
-            self.by_path.into_par_iter().for_each(drop);
+        if self.records.len() >= 128 && rayon::current_num_threads() > 1 {
+            self.records.into_par_iter().for_each(drop);
         }
     }
 
-    pub(crate) fn get(&self, path: &Path) -> Option<&Facts> {
-        self.by_path.get(path)
+    pub(crate) fn id(&self, path: &Path) -> Option<FileId> {
+        self.analysis.index.id(path)
     }
 
-    pub(crate) fn source(&self, path: &Path) -> Option<&str> {
-        self.sources.get(path).map(Box::as_ref)
+    pub(crate) fn page(&self, id: FileId) -> Option<&Page> {
+        self.records[id.0].page.as_ref()
+    }
+
+    pub(crate) fn view(&self, id: FileId) -> PageView<'_> {
+        match self.page(id).expect("page facts") {
+            Page::Markdown(f) => PageView::Markdown(f),
+            Page::Astro(meta) => PageView::Astro(&self.analysis.files[id.0], meta),
+        }
+    }
+
+    pub(crate) fn markdown(&self, id: FileId) -> Option<&Facts> {
+        self.page(id)?.markdown()
+    }
+
+    pub(crate) fn source(&self, id: FileId) -> Option<&str> {
+        self.records[id.0].source.as_deref()
+    }
+
+    pub(crate) fn sources(&self, workspace: &Workspace) -> Vec<FileId> {
+        self.records
+            .iter()
+            .enumerate()
+            .filter_map(|(id, record)| {
+                let (a, i) = record.position;
+                (workspace.apps[a].files[i].kind != WorkspaceFileKind::PublicAsset)
+                    .then_some(FileId(id))
+            })
+            .collect()
     }
 }
 
@@ -293,8 +396,8 @@ mod tests {
         let workspace = load_workspace(&fixture_root("facts-app")).expect("workspace should load");
         let facts = collect_facts(&workspace, &mut Recorder::default());
 
-        assert_eq!(facts.by_path.len(), 4);
-        assert_eq!(render_snapshot(&facts), expected_snapshot());
+        assert_eq!(facts.records.iter().filter(|r| r.page.is_some()).count(), 4);
+        assert_eq!(render_snapshot(&workspace, &facts), expected_snapshot());
     }
 
     fn fixture_root(name: &str) -> PathBuf {
@@ -303,20 +406,66 @@ mod tests {
             .join(name)
     }
 
-    fn render_snapshot(store: &FactsStore) -> String {
+    fn render_snapshot(workspace: &Workspace, store: &FactsStore) -> String {
         let mut lines = Vec::new();
 
-        let mut pages = store.by_path.iter().collect::<Vec<_>>();
-        pages.sort_unstable_by_key(|&(path, _)| path);
-        for (path, facts) in pages {
+        let mut pages = store
+            .records
+            .iter()
+            .enumerate()
+            .filter_map(|(id, record)| {
+                let (a, i) = record.position;
+                let app = &workspace.apps[a];
+                let file = &app.files[i];
+                Some((&file.relative_path, app, file, id, record.page.as_ref()?))
+            })
+            .collect::<Vec<_>>();
+        pages.sort_unstable_by_key(|&(path, ..)| path);
+        for (path, app, file, id, page) in pages {
+            let view = store.view(FileId(id));
             lines.push(format!("FILE {}", unix_path(path)));
-            lines.push(format!("  slug: {}", facts.slug.as_str()));
-            lines.push(format!("  frontmatter: {}", render_frontmatter(facts)));
-            lines.push(format!("  imports: {}", render_imports(facts)));
-            lines.push(format!("  headings: {}", render_headings(facts)));
-            lines.push(format!("  islands: {}", render_islands(facts)));
-            lines.push(format!("  links: {}", render_links(facts)));
-            lines.push(format!("  warnings: {}", render_warnings(facts)));
+            match page {
+                Page::Markdown(facts) => {
+                    lines.push(format!("  slug: {}", facts.slug.as_str()));
+                    lines.push(format!("  frontmatter: {}", render_frontmatter(facts)));
+                    lines.push(format!("  imports: {}", render_imports(facts)));
+                    lines.push(format!("  headings: {}", render_headings(facts)));
+                }
+                Page::Astro(_) => {
+                    let f = view.native().unwrap();
+                    let imports = f
+                        .module
+                        .imports
+                        .iter()
+                        .map(|i| {
+                            let names = i
+                                .bindings
+                                .iter()
+                                .map(|b| b.name.as_str())
+                                .collect::<Vec<_>>();
+                            format!("{} <- [{}]", i.source, names.join(", "))
+                        })
+                        .collect::<Vec<_>>();
+                    let headings = f
+                        .astro
+                        .as_ref()
+                        .unwrap()
+                        .headings
+                        .iter()
+                        .map(|h| format!("h{}:{}", h.level, h.text.as_deref().unwrap_or_default()))
+                        .collect::<Vec<_>>();
+                    lines.push(format!(
+                        "  slug: {}",
+                        crate::astro::derive_slug(app, file).as_str()
+                    ));
+                    lines.push("  frontmatter: []".into());
+                    lines.push(format!("  imports: [{}]", imports.join(", ")));
+                    lines.push(format!("  headings: [{}]", headings.join(", ")));
+                }
+            }
+            lines.push(format!("  islands: {}", render_islands(view)));
+            lines.push(format!("  links: {}", render_links(view)));
+            lines.push(format!("  warnings: {}", render_warnings(view)));
         }
 
         lines.join("\n")
@@ -363,36 +512,49 @@ mod tests {
         format!("[{}]", entries.join(", "))
     }
 
-    fn render_islands(facts: &Facts) -> String {
-        let entries = facts
-            .islands
-            .iter()
-            .map(|island| match &island.client_directive {
-                Some(directive) => format!("{}@{}", island.component_name, directive),
+    fn render_islands(view: PageView<'_>) -> String {
+        let entries = view
+            .islands()
+            .map(|island| match island.directive {
+                Some(directive) => format!("{}@client:{}", island.component_name, directive),
                 None => island.component_name.to_string(),
             })
             .collect::<Vec<_>>();
-
         format!("[{}]", entries.join(", "))
     }
 
-    fn render_links(facts: &Facts) -> String {
-        let entries = facts
-            .links
-            .iter()
-            .map(|link| link.target.to_string())
-            .collect::<Vec<_>>();
-
+    fn render_links(view: PageView<'_>) -> String {
+        let entries = match view {
+            PageView::Markdown(f) => f
+                .links
+                .iter()
+                .map(|link| link.target.to_string())
+                .collect::<Vec<_>>(),
+            PageView::Astro(f, _) => f
+                .astro
+                .as_ref()
+                .unwrap()
+                .links
+                .iter()
+                .flat_map(|&id| {
+                    ["href", "link"].into_iter().filter_map(move |key| {
+                        match f.elements[id].value(key) {
+                            Some(crate::facts::StaticValue::String(s)) => Some(s.clone()),
+                            _ => None,
+                        }
+                    })
+                })
+                .collect(),
+        };
         format!("[{}]", entries.join(", "))
     }
 
-    fn render_warnings(facts: &Facts) -> String {
-        let entries = facts
-            .parse_warnings
+    fn render_warnings(view: PageView<'_>) -> String {
+        let entries = view
+            .warnings()
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>();
-
         format!("[{}]", entries.join(", "))
     }
 

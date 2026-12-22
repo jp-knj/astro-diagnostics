@@ -75,7 +75,12 @@ pub struct FileTiming {
 pub struct RuleTiming {
     pub id: &'static str,
     pub wall_ns: u64,
-    /// Findings before report suppression.
+    /// Source pages offered to the rule. Externally sourced rules have no page scope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scoped_pages: Option<usize>,
+    /// True when the rule did not run and its previous findings were reused.
+    pub reused: bool,
+    /// Findings before report suppression, including retained findings.
     pub findings: usize,
 }
 
@@ -195,6 +200,7 @@ impl Recorder<'_> {
             };
             phase.files.resize_with(len, FileTiming::default);
             let result = run(Some(&mut phase.files));
+            phase.files.sort_by(|a, b| a.path.cmp(&b.path));
             phase.work_ns = Some(phase.files.iter().map(|f| f.wall_ns).sum());
             phase.counts.insert("read", len);
             for status in ["parsed", "reused", "unreadable"] {

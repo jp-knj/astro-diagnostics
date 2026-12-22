@@ -6,19 +6,19 @@
 use std::num::NonZeroU32;
 
 use crate::{
-    analysis::AnalysisContext,
+    analysis::RuleContext,
     astro::ParseWarning,
     fingerprint::{DiagnosticFingerprint, SpanHash},
     Diagnostic, RuleId, Severity,
 };
 
 pub(crate) fn parse_recovery_warning(
-    context: &AnalysisContext<'_>,
+    context: &RuleContext<'_>,
     rule_id: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     for entry in context.analyzed_files() {
-        for warning in &entry.facts.parse_warnings {
+        for warning in entry.facts.warnings() {
             diagnostics.push(Diagnostic {
                 rule: rule_id.into(),
                 severity: Severity::Warning,

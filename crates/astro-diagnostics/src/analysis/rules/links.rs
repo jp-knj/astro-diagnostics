@@ -2,26 +2,24 @@ use rayon::prelude::*;
 use std::path::PathBuf;
 
 use crate::{
-    analysis::{
-        has_file_derived_route, routes::build_route_indexes, AnalysisContext, AnalyzedFile,
-    },
+    analysis::{has_file_derived_route, routes::build_route_indexes, AnalyzedFile, RuleContext},
     astro::{percent_decode, AnchorSet, AnchorVerdict, LinkFact, LinkTarget},
     Diagnostic, Severity,
 };
 
 pub(crate) fn broken_relative_link(
-    context: &AnalysisContext<'_>,
+    context: &RuleContext<'_>,
     rule_id: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    for entry in context.analyzed_files() {
+    for entry in context.markdown_files() {
         // Relative links resolve against the file tree, which only mirrors
         // the site's routes for files whose route derives from their path.
         if !has_file_derived_route(entry.file) {
             continue;
         }
 
-        for link in &entry.facts.links {
+        for link in &entry.facts.markdown().expect("markdown").links {
             if !context.resolve_doc_link(&entry.file.relative_path, &link.target) {
                 diagnostics.push(entry.diagnostic(
                     rule_id,
@@ -37,7 +35,7 @@ pub(crate) fn broken_relative_link(
 }
 
 pub(crate) fn broken_absolute_link(
-    context: &AnalysisContext<'_>,
+    context: &RuleContext<'_>,
     rule_id: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -49,7 +47,7 @@ pub(crate) fn broken_absolute_link(
         let Some(index) = routes.get(entry.app_root) else {
             continue;
         };
-        for link in &entry.facts.links {
+        for link in &entry.facts.markdown().expect("markdown").links {
             let LinkTarget::Absolute(target) = &link.target else {
                 continue;
             };
@@ -75,7 +73,7 @@ pub(crate) fn broken_absolute_link(
 }
 
 pub(crate) fn broken_link_fragment(
-    context: &AnalysisContext<'_>,
+    context: &RuleContext<'_>,
     rule_id: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -86,50 +84,56 @@ pub(crate) fn broken_link_fragment(
     let findings: Vec<_> = sources
         .par_iter()
         .flat_map_iter(|entry| {
-            entry.facts.links.iter().filter_map(|link| {
-                let (target_path, raw_fragment) = fragment_target(context, entry, link)?;
-                let fragment = percent_decode(raw_fragment)?;
-                if fragment.is_empty() {
-                    return None;
-                }
-                // Excluded pages are still valid targets. Derive the anchors
-                // once per target revision, shared across workers and checks.
-                let (facts, source) = context.file_facts(&target_path)?;
-                if !facts.parse_warnings.is_empty() {
-                    return None;
-                }
-                let set = crate::profile::cached(
-                    &facts.anchors,
-                    context.caches.as_ref().map(|c| &c.anchors),
-                    || Box::new(AnchorSet::build(&facts.headings, source)),
-                );
-                if set.verdict(&fragment) != AnchorVerdict::Missing {
-                    return None;
-                }
-                Some(entry.diagnostic(
-                    rule_id,
-                    // Warning: slug reconstruction is newer than path
-                    // verification — keep the blast radius small until it
-                    // has real-world mileage.
-                    Severity::Warning,
-                    link.line,
-                    link.span,
-                    format!(
-                        "Link fragment `#{fragment}` does not match any heading or \
+            entry
+                .facts
+                .markdown()
+                .expect("markdown")
+                .links
+                .iter()
+                .filter_map(|link| {
+                    let (target_path, raw_fragment) = fragment_target(context, entry, link)?;
+                    let fragment = percent_decode(raw_fragment)?;
+                    if fragment.is_empty() {
+                        return None;
+                    }
+                    // Excluded pages are still valid targets. Derive the anchors
+                    // once per target revision, shared across workers and checks.
+                    let (facts, source) = context.file_facts(&target_path)?;
+                    if !facts.parse_warnings.is_empty() {
+                        return None;
+                    }
+                    let set = crate::profile::cached(
+                        &facts.anchors,
+                        context.caches.as_ref().map(|c| &c.anchors),
+                        || Box::new(AnchorSet::build(&facts.headings, source)),
+                    );
+                    if set.verdict(&fragment) != AnchorVerdict::Missing {
+                        return None;
+                    }
+                    Some(entry.diagnostic(
+                        rule_id,
+                        // Warning: slug reconstruction is newer than path
+                        // verification — keep the blast radius small until it
+                        // has real-world mileage.
+                        Severity::Warning,
+                        link.line,
+                        link.span,
+                        format!(
+                            "Link fragment `#{fragment}` does not match any heading or \
                          anchor id in `{}`.",
-                        target_path.display()
-                    ),
-                    "Fix the fragment or add the missing heading/id, or silence with \
+                            target_path.display()
+                        ),
+                        "Fix the fragment or add the missing heading/id, or silence with \
                      `<!-- astro-diagnostics-ignore broken-link-fragment -->`.",
-                ))
-            })
+                    ))
+                })
         })
         .collect();
     diagnostics.extend(findings);
 }
 
 pub(crate) fn broken_built_link(
-    context: &AnalysisContext<'_>,
+    context: &RuleContext<'_>,
     rule_id: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -151,8 +155,8 @@ pub(crate) fn broken_built_link(
 /// `None` when the link carries no checkable fragment: no `#`, an unresolvable
 /// or non-markdown target (`.astro` headings get no generated ids), or a path
 /// break that is `broken-relative-link`'s finding, not ours.
-fn fragment_target<'l>(
-    context: &AnalysisContext<'_>,
+pub(in crate::analysis) fn fragment_target<'l>(
+    context: &crate::analysis::AnalysisContext<'_>,
     entry: &AnalyzedFile<'_>,
     link: &'l LinkFact,
 ) -> Option<(PathBuf, &'l str)> {

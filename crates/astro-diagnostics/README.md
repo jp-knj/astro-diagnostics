@@ -95,11 +95,12 @@ fn main() -> Result<(), Error> {
 
 If the list of changes is incomplete, call `session.refresh()?` to discover
 files and compare their contents. Use `session.analysis()` to query the
-updated facts. Each `session.check()` runs rules across the workspace so
-that edits to link targets and component callers affect unchanged pages.
-Subsequent checks reuse anchor sets, import usage and component information
-while their inputs remain valid. You can change the rule selection and file
-filters between checks.
+updated facts. Each `session.check()` returns a full report and reuses
+unaffected findings. Edits can invalidate unchanged pages through imports,
+incoming fragment links, sibling titles and component usage. The session
+checks routes and build output on each call when those rules are selected.
+Changing the check options, inventory or import resolution starts a full
+diagnostic pass.
 
 [API documentation](https://docs.rs/astro-diagnostics/) · [Rules](https://github.com/jp-knj/astro-diagnostics/blob/main/docs/cli.md#rules)
 

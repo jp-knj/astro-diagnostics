@@ -1,20 +1,20 @@
 use std::{collections::HashMap, num::NonZeroU32, path::Path};
 
-use crate::{analysis::AnalysisContext, facts::Presence, span::Span, Diagnostic, Severity};
+use crate::{analysis::RuleContext, facts::Presence, span::Span, Diagnostic, Severity};
 
 pub(crate) fn frontmatter_missing_title(
-    context: &AnalysisContext<'_>,
+    context: &RuleContext<'_>,
     rule_id: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     for entry in context.content_markdown_files() {
-        let has_title = entry
-            .facts
+        let facts = entry.facts.markdown().expect("content markdown");
+        let has_title = facts
             .frontmatter
             .get("title")
             .is_some_and(|value| !value.trim().is_empty());
 
-        if !Presence::known(has_title).report_missing(entry.facts.title_known()) {
+        if !Presence::known(has_title).report_missing(facts.title_known()) {
             continue;
         }
 
@@ -30,7 +30,7 @@ pub(crate) fn frontmatter_missing_title(
 }
 
 pub(crate) fn duplicate_frontmatter_title(
-    context: &AnalysisContext<'_>,
+    context: &RuleContext<'_>,
     rule_id: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -42,22 +42,16 @@ pub(crate) fn duplicate_frontmatter_title(
     let mut by_dir_title: HashMap<(&Path, &str), Vec<_>> = HashMap::new();
 
     for entry in context.content_markdown_files() {
-        if !entry.facts.title_known() {
-            continue;
-        }
-        let Some(title) = entry.facts.frontmatter.get("title") else {
+        let facts = entry.facts.markdown().expect("content markdown");
+        let Some(title) = facts.known_title() else {
             continue;
         };
-        let trimmed = title.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
         let dir = entry
             .file
             .relative_path
             .parent()
             .unwrap_or_else(|| Path::new(""));
-        by_dir_title.entry((dir, trimmed)).or_default().push(entry);
+        by_dir_title.entry((dir, title)).or_default().push(entry);
     }
 
     for ((_dir, title), entries) in by_dir_title {
@@ -79,14 +73,15 @@ pub(crate) fn duplicate_frontmatter_title(
 }
 
 pub(crate) fn oversized_frontmatter(
-    context: &AnalysisContext<'_>,
+    context: &RuleContext<'_>,
     rule_id: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let max_lines = context.thresholds().frontmatter_max_lines;
 
     for entry in context.content_markdown_files() {
-        let count = entry.facts.frontmatter_non_empty_lines;
+        let facts = entry.facts.markdown().expect("content markdown");
+        let count = facts.frontmatter_non_empty_lines;
         if count <= max_lines {
             continue;
         }

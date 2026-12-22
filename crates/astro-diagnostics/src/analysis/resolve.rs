@@ -116,7 +116,7 @@ impl AnalysisContext<'_> {
 pub(crate) struct ModuleResolver<'a> {
     pub(crate) workspace: &'a Workspace,
     pub(crate) import_aliases: &'a [ImportAlias],
-    pub(crate) paths: &'a std::collections::HashMap<PathBuf, usize>,
+    pub(crate) paths: &'a crate::facts::FileIndex,
 }
 
 impl ModuleResolver<'_> {
@@ -175,7 +175,8 @@ impl ModuleResolver<'_> {
         {
             return self
                 .paths
-                .contains_key(relative)
+                .module(relative)
+                .is_some()
                 .then(|| relative.to_owned())
                 .ok_or(UnknownReason::Unresolved);
         }
@@ -185,7 +186,7 @@ impl ModuleResolver<'_> {
                 candidate.push(".");
                 candidate.push(ext);
                 let path = PathBuf::from(candidate);
-                self.paths.contains_key(path.as_path()).then_some(path)
+                self.paths.module(&path).is_some().then_some(path)
             });
             if let Some(first) = candidates.next() {
                 return crate::facts::presence::unique_target(1 + candidates.count())

@@ -1,14 +1,14 @@
 use std::num::NonZeroU32;
 
-use crate::{analysis::AnalysisContext, astro::HeadingFact, span::Span, Diagnostic, Severity};
+use crate::{analysis::RuleContext, span::Span, Diagnostic, Severity};
 
 pub(crate) fn heading_level_skipped(
-    context: &AnalysisContext<'_>,
+    context: &RuleContext<'_>,
     rule_id: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     for entry in context.analyzed_files() {
-        let Some((prev, curr, line)) = first_level_skip(&entry.facts.headings) else {
+        let Some((prev, curr, line)) = first_level_skip(entry.facts.headings()) else {
             continue;
         };
 
@@ -23,8 +23,15 @@ pub(crate) fn heading_level_skipped(
     }
 }
 
-fn first_level_skip(headings: &[HeadingFact]) -> Option<(u8, u8, Option<NonZeroU32>)> {
-    headings.windows(2).find_map(|pair| {
-        (pair[1].level > pair[0].level + 1).then_some((pair[0].level, pair[1].level, pair[1].line))
-    })
+fn first_level_skip(
+    mut headings: impl Iterator<Item = (u8, Option<NonZeroU32>)>,
+) -> Option<(u8, u8, Option<NonZeroU32>)> {
+    let (mut previous, _) = headings.next()?;
+    for (level, line) in headings {
+        if level > previous + 1 {
+            return Some((previous, level, line));
+        }
+        previous = level;
+    }
+    None
 }

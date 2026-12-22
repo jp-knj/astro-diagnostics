@@ -16,6 +16,36 @@ pub fn analyze_workspace(root: &Path) -> Result<WorkspaceAnalysis, Error> {
     Ok(crate::astro::collect_source_facts(&workspace))
 }
 
+/// Snapshot-local index. Native modules occupy the sorted prefix so the
+/// same number indexes source records, module links and evaluated values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct FileId(pub(crate) usize);
+
+#[derive(Debug, Default)]
+pub(crate) struct FileIndex {
+    paths: HashMap<PathBuf, FileId>,
+    modules: usize,
+}
+
+impl FileIndex {
+    pub(crate) fn id(&self, path: &Path) -> Option<FileId> {
+        self.paths.get(path).copied()
+    }
+
+    pub(crate) fn module(&self, path: &Path) -> Option<usize> {
+        self.id(path).map(|id| id.0).filter(|&id| id < self.modules)
+    }
+
+    pub(crate) fn register(&mut self, path: &Path) -> FileId {
+        let next = FileId(self.paths.len());
+        *self.paths.entry(path.into()).or_insert(next)
+    }
+
+    pub(crate) fn reserve(&mut self, count: usize) {
+        self.paths.reserve(count - self.modules);
+    }
+}
+
 type Target = Result<Resolution, UnknownReason>;
 
 #[derive(Debug, Default)]
@@ -29,13 +59,13 @@ pub struct WorkspaceAnalysis {
     pub(crate) import_aliases: Vec<ImportAlias>,
     // Files, link tables and evaluation caches share the same snapshot-local
     // file numbers. Iterate the sorted files for deterministic source order.
-    pub(super) files: Vec<FileFacts>,
+    pub(crate) files: Vec<FileFacts>,
     // Lowered expressions are working state, separate from the public facts.
     // Sessions keep them for relinking namespace members and reevaluation.
     pub(super) recipes: Vec<BTreeMap<Span, evaluate::Expr>>,
-    pub(super) by_path: HashMap<PathBuf, usize>,
+    pub(crate) index: FileIndex,
     pub(super) links: Vec<FileLinks>,
-    pub(super) mdx_imports: HashMap<PathBuf, HashMap<String, Target>>,
+    pub(super) mdx_imports: HashMap<FileId, HashMap<String, Target>>,
     references: OnceLock<HashMap<Location, Vec<Location>>>,
     callers: OnceLock<HashMap<Location, Vec<(usize, usize)>>>,
 }
@@ -43,10 +73,10 @@ pub struct WorkspaceAnalysis {
 impl WorkspaceAnalysis {
     pub(crate) fn from_files(mut files: Vec<FileFacts>) -> Self {
         files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        let by_path = files
+        let paths = files
             .iter()
             .enumerate()
-            .map(|(i, f)| (f.path.clone(), i))
+            .map(|(i, f)| (f.path.clone(), FileId(i)))
             .collect();
         let links = files.iter().map(|_| FileLinks::default()).collect();
         let recipes = files
@@ -54,9 +84,12 @@ impl WorkspaceAnalysis {
             .map(|f| std::mem::take(&mut f.recipes))
             .collect();
         Self {
+            index: FileIndex {
+                paths,
+                modules: files.len(),
+            },
             files,
             recipes,
-            by_path,
             links,
             ..Self::default()
         }
@@ -68,12 +101,12 @@ impl WorkspaceAnalysis {
         self.files.iter()
     }
     pub fn file(&self, path: &Path) -> Option<&FileFacts> {
-        Some(&self.files[*self.by_path.get(path)?])
+        Some(&self.files[self.index.module(path)?])
     }
     /// Resolve an identifier, import binding, named export or opening tag name.
     pub fn resolve(&self, path: &Path, span: Span) -> Result<&Resolution, UnknownReason> {
-        let id = self.by_path.get(path).ok_or(UnknownReason::Unresolved)?;
-        self.links[*id]
+        let id = self.index.module(path).ok_or(UnknownReason::Unresolved)?;
+        self.links[id]
             .targets
             .get(&span)
             .ok_or(UnknownReason::Unresolved)?
@@ -130,13 +163,13 @@ impl WorkspaceAnalysis {
     }
     /// Missing entries are external imports. Keep failed local lookups so
     /// component rules can still account for unresolved bindings.
-    pub(crate) fn mdx_import(&self, path: &Path, source: &str) -> Option<&Target> {
-        self.mdx_imports.get(path)?.get(source)
+    pub(crate) fn mdx_import(&self, id: FileId, source: &str) -> Option<&Target> {
+        self.mdx_imports.get(&id)?.get(source)
     }
-    pub(crate) fn link(
+    pub(crate) fn link<'a>(
         &mut self,
         workspace: &Workspace,
-        mdx: Vec<(PathBuf, String)>,
+        mdx: impl Iterator<Item = (FileId, &'a Path, &'a str)>,
         r: &mut crate::profile::Recorder<'_>,
     ) {
         r.phase("resolve", |_| {
@@ -149,10 +182,10 @@ impl WorkspaceAnalysis {
         });
     }
 
-    pub(super) fn relink(
+    pub(super) fn relink<'a>(
         &mut self,
         workspace: &Workspace,
-        mdx: Vec<(PathBuf, String)>,
+        mdx: impl Iterator<Item = (FileId, &'a Path, &'a str)>,
         ids: impl Iterator<Item = usize>,
     ) {
         self.references.take();
@@ -160,7 +193,7 @@ impl WorkspaceAnalysis {
         let resolver = ModuleResolver {
             workspace,
             import_aliases: &self.import_aliases,
-            paths: &self.by_path,
+            paths: &self.index,
         };
         let mut linker = Linker {
             files: &self.files,
@@ -169,15 +202,15 @@ impl WorkspaceAnalysis {
             mdx_aliases: HashMap::new(),
             visiting: BTreeSet::new(),
         };
-        for (path, source) in mdx {
-            if !self.is_local_import(&path, &source) {
+        for (id, path, source) in mdx {
+            if !self.is_local_import(path, source) {
                 continue;
             }
-            let target = linker.mdx_default(&path, &source);
+            let target = linker.mdx_default(path, source);
             self.mdx_imports
-                .entry(path)
+                .entry(id)
                 .or_default()
-                .insert(source, target);
+                .insert(source.to_owned(), target);
         }
         for id in ids {
             let f = &self.files[id];
@@ -307,7 +340,7 @@ struct Linker<'a> {
 
 impl<'a> Linker<'a> {
     fn file(&self, path: &Path) -> Option<&'a FileFacts> {
-        Some(&self.files[*self.resolver.paths.get(path)?])
+        Some(&self.files[self.resolver.paths.module(path)?])
     }
 
     // Member access on ordinary imported constants stays in the evaluator.
