@@ -1,11 +1,154 @@
 use std::{
     fs,
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Child, ChildStdout, Command, Output, Stdio},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::Value;
+
+struct Session {
+    child: Child,
+    output: BufReader<ChildStdout>,
+}
+
+impl Session {
+    fn start(repo: &AstroRepo, args: &[&str]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_astro-diagnostics"))
+            .arg("session")
+            .arg(repo.path())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = BufReader::new(child.stdout.take().unwrap());
+        Self { child, output }
+    }
+
+    // Wait for each reply before editing the next file, with stdin still open.
+    fn send(&mut self, line: &str) -> Value {
+        writeln!(self.child.stdin.as_mut().unwrap(), "{line}").unwrap();
+        let mut reply = String::new();
+        self.output.read_line(&mut reply).unwrap();
+        serde_json::from_str(&reply).unwrap()
+    }
+
+    fn finish(mut self) {
+        drop(self.child.stdin.take());
+        assert!(self.child.wait().unwrap().success());
+        assert!(self.output.fill_buf().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn session_rechecks_changed_targets_and_matches_fresh_reports() {
+    let repo = AstroRepo::new("session");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file("src/guide.md", "# Hello");
+    repo.file("src/view.mdx", "[go](./guide.md#hello)");
+    let args = [
+        "--rule",
+        "broken-link-fragment",
+        "--fail-on",
+        "info",
+        "--include",
+        "src/view.mdx",
+    ];
+    let mut session = Session::start(&repo, &args);
+    let fresh = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_astro-diagnostics"))
+            .arg("check")
+            .arg(repo.path())
+            .args(args)
+            .args(["--json", "-"])
+            .output()
+            .unwrap();
+        stdout_json(&out)
+    };
+    let opened = session.send(r#"{"op":"refresh"}"#);
+    assert_eq!(opened["exit_code"], 0);
+    assert_eq!(opened["report"], fresh());
+    assert!(opened["update"].is_null());
+    repo.file("src/guide.md", "# Other");
+    let changed = session.send(r#"{"op":"update","paths":["src/guide.md","src/guide.md"]}"#);
+    assert_eq!(changed["exit_code"], 1);
+    assert_eq!(changed["report"], fresh());
+    assert_eq!(changed["update"]["reparsed"], 1);
+    assert_eq!(changed["update"]["rebuilt"], false);
+    repo.file("src/guide.md", "# Hello");
+    repo.file("src/added.md", "# New");
+    let refreshed = session.send(r#"{"op":"refresh"}"#);
+    assert_eq!(refreshed["update"]["rebuilt"], true);
+    assert_eq!(refreshed["report"], fresh());
+    assert_eq!(refreshed["exit_code"], 0);
+    session.finish();
+}
+
+#[test]
+fn session_recovers_from_invalid_requests_and_reloads_configuration() {
+    let repo = AstroRepo::new("session-retry");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file("src/content/page.mdx", "---\ntitle: OK\n---\n");
+    let mut session = Session::start(&repo, &[]);
+    let unchanged = r#"{"op":"update","paths":[]}"#;
+    assert_eq!(session.send(unchanged)["exit_code"], 0);
+    repo.file("src/content/page.mdx", "# Missing title");
+    for invalid in [
+        "{",
+        r#"{"op":"update"}"#,
+        r#"{"op":"refresh","extra":1}"#,
+        r#"{"op":"update","paths":["../page.mdx"]}"#,
+        r#"{"op":"update","paths":["/page.mdx"]}"#,
+    ] {
+        let reply = session.send(invalid);
+        assert_eq!(reply["exit_code"], 2);
+        assert!(reply["error"].is_string());
+    }
+    let recovered = session.send(unchanged);
+    assert!(recovered["update"].is_null());
+    assert_eq!(
+        recovered["report"]["diagnostics"][0]["rule"],
+        "frontmatter-missing-title"
+    );
+    repo.file("astro-diagnostics.toml", "fail-on = 'info'");
+    let configured = session.send(unchanged);
+    assert_eq!(configured["exit_code"], 1);
+    assert_eq!(configured["update"]["reparsed"], 0);
+    repo.file("astro-diagnostics.toml", "oops = [");
+    assert_eq!(session.send(unchanged)["exit_code"], 2);
+    repo.file(
+        "astro-diagnostics.toml",
+        "disabled-rules = ['frontmatter-missing-title']",
+    );
+    let fixed = session.send(unchanged);
+    assert_eq!(fixed["report"]["diagnostics"], serde_json::json!([]));
+    session.finish();
+}
+
+#[test]
+fn session_profile_records_only_the_current_request() {
+    let repo = AstroRepo::new("session-profile");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file("src/view.astro", "<h1>View</h1>");
+    repo.file("src/other.md", "# Hello");
+    let profile = repo.path().join("timings.json");
+    let mut session = Session::start(&repo, &["--profile-json", profile.to_str().unwrap()]);
+    let read = || serde_json::from_slice::<Value>(&fs::read(&profile).unwrap()).unwrap();
+    let opened = session.send(r#"{"op":"refresh"}"#);
+    assert_eq!(read()["root"]["children"][1]["name"], "open");
+    let next = session.send(r#"{"op":"update","paths":["src/view.astro"]}"#);
+    assert_eq!(opened["report"], next["report"]);
+    let data = read();
+    assert_eq!(data["root"]["name"], "cli_session");
+    let phases = data["root"]["children"].as_array().unwrap();
+    assert_eq!(phases[1]["name"], "update");
+    assert_eq!(phases[1]["children"][0]["counts"]["read"], 1);
+    assert_eq!(phases[1]["children"][0]["counts"]["reused"], 1);
+    assert_eq!(phases[2]["name"], "session_check");
+    session.finish();
+}
 
 #[test]
 fn check_json_stdout_reports_warning_without_failing_default_error_threshold() {

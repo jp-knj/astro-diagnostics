@@ -1,4 +1,4 @@
-//! Execution of the `check` and `diff` subcommands.
+//! CLI dispatch and one-shot report output.
 
 use std::{
     fs,
@@ -12,16 +12,19 @@ use astro_diagnostics::{
     Error, RuleFilter, Severity,
 };
 
-use crate::cli::{CheckCommand, Command, CommonOptions, DiffCommand, JsonOutputTarget};
+use crate::cli::{
+    AnalysisOptions, CheckCommand, Command, CommonOptions, DiffCommand, JsonOutputTarget,
+};
 use crate::profile::CommandTimer;
 
 const EXIT_DIAGNOSTICS: u8 = 1;
-const EXIT_INVOCATION_ERROR: u8 = 2;
+pub(crate) const EXIT_INVOCATION_ERROR: u8 = 2;
 
 pub(crate) fn run(command: Command) -> ExitCode {
     let result = match command {
         Command::Check(command) => run_check(command),
         Command::Diff(command) => run_diff(command),
+        Command::Session(command) => crate::session::run(&command),
     };
     result.unwrap_or_else(|error| {
         eprintln!("{error}");
@@ -36,8 +39,9 @@ fn run_check(command: CheckCommand) -> Result<ExitCode, Error> {
         baseline,
         options,
     } = command;
-    let mut timer = CommandTimer::new(&options, &[baseline.as_deref(), save_baseline.as_deref()])?;
-    let check_options = timer.phase("configuration", || load_options(&path, &options))?;
+    let mut timer =
+        CommandTimer::for_reports(&options, &[baseline.as_deref(), save_baseline.as_deref()])?;
+    let check_options = timer.phase("configuration", || load_options(&path, &options.analysis))?;
     let threshold = check_options.fail_on;
 
     if options.verbose {
@@ -49,8 +53,9 @@ fn run_check(command: CheckCommand) -> Result<ExitCode, Error> {
         options: check_options,
     };
     let report = timer.analyze(
-        || astro_diagnostics::check(&request),
-        || astro_diagnostics::profile::check(&request),
+        &request,
+        astro_diagnostics::check,
+        astro_diagnostics::profile::check,
     )?;
 
     if let Some(path) = save_baseline {
@@ -71,7 +76,7 @@ fn run_check(command: CheckCommand) -> Result<ExitCode, Error> {
     } else {
         timer.phase("report", || finish_check(&report, &options, threshold))?
     };
-    timer.finish(&options, "cli_check")?;
+    timer.finish(&options.analysis, "cli_check")?;
     Ok(code)
 }
 
@@ -82,8 +87,8 @@ fn run_diff(command: DiffCommand) -> Result<ExitCode, Error> {
         options,
     } = command;
     // The head checkout owns the config for both versions.
-    let mut timer = CommandTimer::new(&options, &[])?;
-    let check_options = timer.phase("configuration", || load_options(&head, &options))?;
+    let mut timer = CommandTimer::for_reports(&options, &[])?;
+    let check_options = timer.phase("configuration", || load_options(&head, &options.analysis))?;
     let threshold = check_options.fail_on;
 
     if options.verbose {
@@ -100,15 +105,16 @@ fn run_diff(command: DiffCommand) -> Result<ExitCode, Error> {
         options: check_options,
     };
     let report = timer.analyze(
-        || astro_diagnostics::diff(&request),
-        || astro_diagnostics::profile::diff(&request),
+        &request,
+        astro_diagnostics::diff,
+        astro_diagnostics::profile::diff,
     )?;
     let code = timer.phase("report", || finish_diff(&report, &options, threshold))?;
-    timer.finish(&options, "cli_diff")?;
+    timer.finish(&options.analysis, "cli_diff")?;
     Ok(code)
 }
 
-fn load_options(root: &Path, options: &CommonOptions) -> Result<CheckOptions, Error> {
+pub(crate) fn load_options(root: &Path, options: &AnalysisOptions) -> Result<CheckOptions, Error> {
     let config = Config::load(root)?.unwrap_or_default();
     let rules = if !options.rules.is_empty() {
         RuleFilter::Only(options.rules.clone())
@@ -160,11 +166,16 @@ fn finish_check(
         );
     }
 
-    let failed = report
-        .diagnostics
-        .iter()
-        .any(|diagnostic| diagnostic.severity.is_at_least(threshold));
-    Ok(diagnostic_exit_code(failed))
+    Ok(ExitCode::from(check_code(report, threshold)))
+}
+
+pub(crate) fn check_code(report: &CheckReport, threshold: Severity) -> u8 {
+    u8::from(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.severity.is_at_least(threshold)),
+    )
 }
 
 fn finish_diff(

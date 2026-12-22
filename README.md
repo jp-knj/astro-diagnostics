@@ -9,6 +9,7 @@ astro-diagnostics check .
 ```
 
 If your app has a fresh `dist/`, the same command also checks rendered links.
+For repeated checks from an editor or file watcher, [keep a session open](docs/cli.md#repeated-checks).
 
 ## Catch regressions in CI
 
