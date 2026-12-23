@@ -28,6 +28,7 @@ jobs:
   build:
     needs: targets
     strategy:
+      fail-fast: false
       matrix:
         runner: ${{ fromJSON(needs.targets.outputs.runners) }}
     runs-on: ${{ matrix.runner }}
@@ -38,6 +39,10 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: ${{ env.NODE_VERSION }}
+      # The pinned Oxc checkout includes snapshot paths over 260 characters.
+      - name: Allow long paths in Cargo's Git checkouts
+        if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
       - run: node npm/pack.mjs --stage target/native
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -71,6 +76,7 @@ jobs:
   verify:
     needs: [targets, bundle]
     strategy:
+      fail-fast: false
       matrix:
         runner: ${{ fromJSON(needs.targets.outputs.runners) }}
     runs-on: ${{ matrix.runner }}
