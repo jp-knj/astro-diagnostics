@@ -1260,6 +1260,86 @@ fn matches_lean_fragment_scopes_after_retargeting() {
 }
 
 #[test]
+fn matches_lean_title_scopes_across_pending_edits() {
+    const A: &str = "src/content/docs/a.md";
+    const B: &str = "src/content/docs/b.mdx";
+    const EXCLUDED: &str = "src/content/docs/excluded.md";
+    fn edit(app: &App, session: &mut WorkspaceSession, state: usize) {
+        let titles = ["# No title", "---\ntitle: X\n---", "---\ntitle: Y\n---"];
+        app.write(A, titles[state % 3]);
+        app.write(B, titles[state / 3]);
+        session.update([A, B]).unwrap();
+    }
+
+    let app = App::new();
+    for dir in ["docs", "other"] {
+        fs::create_dir_all(app.0.join("src/content").join(dir)).unwrap();
+    }
+    for path in [A, B, EXCLUDED, "src/content/docs/_partial.md"] {
+        app.write(path, "---\ntitle: X\n---");
+    }
+    for (path, title) in [
+        ("docs/c.md", "X"),
+        ("docs/d.mdx", "X"),
+        ("docs/e.md", "Y"),
+        ("docs/f.md", "Z"),
+        ("other/g.md", "X"),
+        ("other/h.md", "X"),
+    ] {
+        app.write(
+            &format!("src/content/{path}"),
+            &format!("---\ntitle: {title}\n---"),
+        );
+    }
+    let options = CheckOptions {
+        exclude: vec![EXCLUDED.into()],
+        rules: RuleFilter::Only(vec!["duplicate-frontmatter-title".into()]),
+        ..CheckOptions::default()
+    };
+    let mut session = WorkspaceSession::open(&app.0).unwrap();
+    let mut cases = 0;
+    for line in include_str!("../src/facts/incremental.txt")
+        .lines()
+        .filter_map(|l| l.strip_prefix("title "))
+    {
+        let [old, new, scope, findings]: [usize; 4] = line
+            .split_whitespace()
+            .map(|field| field.parse().unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        edit(&app, &mut session, old);
+        session.check(&options).unwrap();
+        // Neither transient Z nor a change in an excluded file should
+        // schedule the unchanged sibling f.md or the X group.
+        app.write(A, "---\ntitle: Z\n---");
+        app.write(
+            EXCLUDED,
+            if cases % 2 == 0 {
+                "# None"
+            } else {
+                "---\ntitle: X\n---"
+            },
+        );
+        session.update([A, EXCLUDED]).unwrap();
+        edit(&app, &mut session, new);
+        let result = session.check_profiled(&options).unwrap();
+        let rule = &phase(phase(&result.profile.root, "analysis"), "rules").rules[0];
+        assert_eq!(rule.scoped_pages, Some(scope), "{line}");
+        assert_eq!(rule.reused, scope == 0, "{line}");
+        assert_eq!(rule.findings, findings, "{line}");
+        let fresh = check(&CheckRequest {
+            root: app.0.clone(),
+            options: options.clone(),
+        })
+        .unwrap();
+        assert_eq!(render_json(&result.value), render_json(&fresh), "{line}");
+        cases += 1;
+    }
+    assert_eq!(cases, 81);
+}
+
+#[test]
 fn profiled_edits_measure_reuse_reevaluation_and_rediscovery() {
     let app = App::new();
     let mut session = WorkspaceSession::open(&app.0).unwrap();
@@ -1522,7 +1602,7 @@ fn batched_edits_update_siblings_and_replace_incoming_fragment_edges() {
     verify(&session, [0, 2, 1, 1], [2, 2, 2, 2]);
     app.write(a, "---\ntitle: A\n---\n# Hello");
     session.update([a]).unwrap();
-    verify(&session, [0, 2, 1, 1], [1, 2, 1, 1]);
+    verify(&session, [0, 2, 1, 1], [1, 1, 1, 1]);
     app.write(b, "---\ntitle: D\n---\n# Gone");
     session.refresh().unwrap();
     verify(&session, [0, 2, 2, 2], [1, 0, 2, 2]);

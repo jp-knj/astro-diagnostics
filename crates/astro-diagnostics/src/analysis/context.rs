@@ -20,7 +20,7 @@ use super::{
     files::{matches_filters, AnalysisFiles, AnalyzedFile},
     modules::ComponentIndex,
     paths::{is_content_markdown_file, posix_path},
-    registry::{known_rule, selected_rules, Dependency, Rule, BROKEN_BUILT_LINK},
+    registry::{known_rule, selected_rules, Dependency, Rule},
     routes::{config_permits_route_enumeration, RouteIndex},
     DiagnosticCache,
 };
@@ -83,6 +83,14 @@ impl AnalyzedFile<'_> {
 }
 
 impl CheckPlan {
+    pub(super) fn needs(&self, dependency: Dependency) -> bool {
+        self.rules.iter().any(|rule| rule.dependency == dependency)
+    }
+
+    pub(super) fn includes_page(&self, id: FileId) -> bool {
+        self.files.pages.binary_search(&id).is_ok()
+    }
+
     fn new(
         workspace: &Workspace,
         facts: &FactsStore,
@@ -133,7 +141,7 @@ pub(crate) fn build_context<'a>(
         .zip(&workspace.apps)
         .map(|(index, app)| index.is_some() && config_permits_route_enumeration(&app.root))
         .collect();
-    let built_sites = if plan.rules.iter().any(|rule| rule.id == BROKEN_BUILT_LINK) {
+    let built_sites = if plan.needs(Dependency::BuildOutput) {
         r.phase("built_sites", |_| {
             workspace
                 .apps
@@ -247,6 +255,12 @@ impl<'a> RuleContext<'a> {
 }
 
 impl AnalysisContext<'_> {
+    pub(super) fn title(&self, id: FileId) -> Option<&str> {
+        self.facts
+            .markdown(id)
+            .and_then(crate::astro::Facts::known_title)
+    }
+
     pub(super) fn route_index(&self, id: FileId) -> Option<&RouteIndex> {
         let app = self.facts.records[id.0].position.0;
         if self.routes_enabled[app] {

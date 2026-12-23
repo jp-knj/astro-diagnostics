@@ -10,8 +10,8 @@
 //! normalize         = collapse whitespace, trim, drop CR
 //! ```
 //!
-//! Counts per `(rule_id, path)` are derived in the diff layer by grouping
-//! fingerprints. See [`crate::diff`].
+//! [`crate::diff_reports`] pairs repeated occurrences of the same fingerprint
+//! across reports, starting with the most severe diagnostics.
 //!
 //! The wire format above survives serde round-tripping (`#[serde(into,
 //! try_from = "String")]`) so the JSON schema stays a plain string —

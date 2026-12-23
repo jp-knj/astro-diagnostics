@@ -48,6 +48,20 @@ private def fragments : IO Unit := do
         row := row ++ s!" {rerun}"
       IO.println row
 
+/- Two editable pages with titles absent, X or Y. Four siblings keep
+   X, X, Y and Z. Two pages in another directory share X. -/
+private def titles : IO Unit := do
+  let pages := List.range 8
+  let key := fun (state p : Nat) =>
+    let title := [state % 3, state / 3, 1, 1, 2, 3, 1, 1][p]?.getD 0
+    if title == 0 then none else some (decide (p ≥ 6), title)
+  for old in List.range 9 do
+    for new in List.range 9 do
+      -- Force all titles into the same bucket to exercise the exact-key check.
+      let scope := pages.filter (Titles.indexed (fun _ => 0) [0, 1] (key old) (key new))
+      let findings := pages.filter fun p => (Titles.finding pages (key new) p).isSome
+      IO.println s!"title {old} {new} {scope.length} {findings.length}"
+
 private def escapes : IO Unit := do
   for kept in List.range 3 do
     for removed in List.range 3 do
@@ -78,3 +92,4 @@ def main : IO Unit := do
   fragments
   escapes
   graphs
+  titles

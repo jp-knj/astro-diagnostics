@@ -1,8 +1,9 @@
 //! Rule execution over typed workspace facts.
 //!
-//! [`files`] selects source files once for [`context`]. The [`registry`]
-//! supplies the rules to run, with [`routes`], [`resolve`] and [`paths`]
-//! handling route enumeration, import resolution and path utilities.
+//! [`context`] selects pages and rules for a check. Each rule in the
+//! [`registry`] declares its dependency. In a session, [`incremental`]
+//! uses that dependency to choose the pages to recheck and [`findings`]
+//! keeps the results for all other pages.
 
 mod context;
 mod files;
@@ -36,15 +37,17 @@ fn run_rules(
     r: &mut Recorder<'_>,
 ) -> (Option<incremental::Scopes>, Vec<Vec<Diagnostic>>) {
     r.phase("rules", |r| {
-        let scopes = cache.as_mut().and_then(|cache| cache.prepare(context));
+        let scopes = cache
+            .as_mut()
+            .and_then(|cache| cache.recheck_scopes(context));
         let mut results = vec![Vec::new(); context.plan.rules.len()];
         let check = |rule: &registry::Rule,
                      findings: &mut Vec<Diagnostic>,
                      timing: Option<&mut RuleTiming>| {
             let start = timing.as_ref().map(|_| Instant::now());
-            let group = scopes.as_ref().and_then(|s| s.group(rule.dependency));
-            let pages = group.unwrap_or(&context.plan.files.pages);
-            let reused = group.is_some() && pages.is_empty();
+            let scope = scopes.as_ref().and_then(|s| s.pages_for(rule.dependency));
+            let pages = scope.unwrap_or(&context.plan.files.pages);
+            let reused = matches!(scope, Some([]));
             if !reused {
                 (rule.check)(
                     &RuleContext {
@@ -60,15 +63,15 @@ fn run_rules(
                 t.findings = findings.len();
                 t.reused = reused;
                 t.scoped_pages =
-                    (rule.dependency != registry::Dependency::External).then_some(pages.len());
+                    (rule.dependency != registry::Dependency::BuildOutput).then_some(pages.len());
             }
         };
         // A warm check with no affected source pages only needs the current
         // build output. Avoid waking a worker pool for skipped invocations.
-        let idle = scopes.as_ref().is_some_and(|scopes| {
+        let skip_page_rules = scopes.as_ref().is_some_and(|scopes| {
             context.plan.rules.iter().all(|rule| {
-                rule.dependency == registry::Dependency::External
-                    || scopes.group(rule.dependency).is_some_and(<[_]>::is_empty)
+                rule.dependency == registry::Dependency::BuildOutput
+                    || matches!(scopes.pages_for(rule.dependency), Some([]))
             })
         });
         if let Some(phase) = &mut r.0 {
@@ -85,7 +88,7 @@ fn run_rules(
                 })
                 .collect();
         }
-        if idle {
+        if skip_page_rules {
             for (i, (rule, findings)) in context.plan.rules.iter().zip(&mut results).enumerate() {
                 check(
                     rule,

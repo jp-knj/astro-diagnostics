@@ -80,8 +80,8 @@ impl Findings {
         r: &mut Recorder<'_>,
     ) {
         self.0.retain(|finding| {
-            let dep = cx.plan.rules[finding.slot].dependency;
-            let Some(pages) = scopes.group(dep) else {
+            let rule = cx.plan.rules[finding.slot];
+            let Some(pages) = scopes.pages_for(rule.dependency) else {
                 return false;
             };
             let keep = finding

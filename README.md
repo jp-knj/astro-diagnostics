@@ -25,4 +25,4 @@ astro-diagnostics check . --baseline baseline.json --fail-on warning
 
 This flags new or worsened warnings and errors. Existing findings can stay in the baseline.
 
-[CLI and rules](docs/cli.md) · [Rust library](crates/astro-diagnostics/README.md) · [Design](docs/design.md)
+[CLI and rules](docs/cli.md) · [Rust library](crates/astro-diagnostics/README.md) · [How checks work](docs/design.md#architecture) · [Incremental analysis](docs/design.md#incremental-analysis)
