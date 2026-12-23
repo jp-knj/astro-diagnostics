@@ -1,7 +1,19 @@
 # CLI guide
 
-Install with `cargo install astro-diagnostics-cli --locked`. Run commands
-from an Astro project or a workspace containing multiple Astro apps.
+Run commands from an Astro project or a workspace containing multiple
+Astro apps. [Try the examples](../examples/README.md) for a small project
+with a known regression.
+
+- Install the released CLI with `cargo install astro-diagnostics-cli --locked`.
+  Version `0.0.3` supports `check`, `diff` and saved baselines.
+- Use the [npm preview](../npm/README.md) with Node.js to try this checkout
+  without Rust. The preview and source builds support `--version` and default
+  to the current directory when you omit the path from `check` or `session`.
+- For `session` and profiling, build this checkout with
+  `cargo install --locked --path crates/astro-diagnostics-cli` from the
+  repository root. To run without installing, use
+  `cargo run --quiet --locked -- check examples/head` and replace the
+  arguments after `--` with the command you want.
 
 ## Checks and reports
 
@@ -164,12 +176,18 @@ for the fields and timing boundaries.
 | `duplicate-frontmatter-title` | Sibling content pages with the same title |
 | `oversized-frontmatter` | Too many non-empty frontmatter lines |
 | `heading-level-skipped` | A gap in heading levels |
-| `unused-local-import` | A local import never used in the file |
+| `unused-local-import` | A local import binding with no detected use in the file |
 | `unused-component-prop` | A declared prop that no known call site passes |
 | `parse-warning` | Unreadable source or syntax the parser recovered from |
 
 The island check looks for hooks, event handlers, and browser globals in
 imported components. See the [design notes](design.md) for analysis limits.
+
+`unused-local-import` checks individual names. In MDX it reads import
+declarations and looks for those names outside the declarations. Review
+the module before removing its last binding. For example, if a module
+registers a custom element at load time, keep `import './register.js'` so
+the registration still runs.
 
 ## Configuration
 
