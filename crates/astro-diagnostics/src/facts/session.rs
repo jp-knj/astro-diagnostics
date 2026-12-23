@@ -440,7 +440,7 @@ impl WorkspaceSession {
             .get()
             .map(|_| self.component_usage(edited.iter().copied()));
         let mut update = WorkspaceUpdate::default();
-        let mut changed_titles = Vec::new();
+        let cache = self.diagnostics.get_mut().unwrap();
         let mut modules = Vec::new();
         let mut mdx = Vec::new();
         for (id, (snapshot, page, source)) in changed {
@@ -452,10 +452,9 @@ impl WorkspaceSession {
             let old = std::mem::replace(&mut record.page, page);
             let before = old.as_ref().and_then(Page::markdown);
             let after = record.page.as_ref().and_then(Page::markdown);
-            if before.and_then(crate::astro::Facts::known_title)
-                != after.and_then(crate::astro::Facts::known_title)
-            {
-                changed_titles.push(id);
+            let previous_title = before.and_then(crate::astro::Facts::known_title);
+            if !relink && previous_title != after.and_then(crate::astro::Facts::known_title) {
+                cache.record_title_change(id, previous_title);
             }
             if !relink && file.kind == WorkspaceFileKind::Mdx {
                 let page = after.expect("MDX facts");
@@ -497,9 +496,8 @@ impl WorkspaceSession {
         if relink {
             *cache = DiagnosticCache::default();
         } else {
-            cache.invalidate(
+            cache.mark_dirty(
                 edited.into_iter().chain(ids.iter().copied().map(FileId)),
-                changed_titles,
                 self.store.components.get().is_none(),
             );
         }

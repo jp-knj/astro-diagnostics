@@ -4,15 +4,15 @@ use crate::{Diagnostic, Error, RuleFilter, RuleId};
 
 use super::{rules, RuleContext};
 
-/// Additional inputs beyond a page's own facts and a fixed inventory.
+/// Which inputs determine the pages a rule must recheck.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Dependency {
     Local,
-    Directory,
-    Fragment,
+    Titles,
+    Fragments,
     Components,
     Routes,
-    External,
+    BuildOutput,
 }
 
 pub(super) struct Rule {
@@ -22,7 +22,7 @@ pub(super) struct Rule {
     pub(super) check: fn(&RuleContext<'_>, &str, &mut Vec<Diagnostic>),
 }
 
-pub(super) const BROKEN_BUILT_LINK: &str = "broken-built-link";
+const BROKEN_BUILT_LINK: &str = "broken-built-link";
 
 static RULES: &[Rule] = &[
     Rule {
@@ -90,7 +90,7 @@ static RULES: &[Rule] = &[
     Rule {
         id: "duplicate-frontmatter-title",
         description: "Two or more pages share the same `title` value in frontmatter.",
-        dependency: Dependency::Directory,
+        dependency: Dependency::Titles,
         check: rules::frontmatter::duplicate_frontmatter_title,
     },
     Rule {
@@ -112,14 +112,14 @@ static RULES: &[Rule] = &[
         description: "Link fragment (`#…`) does not match any heading slug or explicit \
             anchor id in the target markdown page. Only reported when every \
             heading in the target could be confidently slugged.",
-        dependency: Dependency::Fragment,
+        dependency: Dependency::Fragments,
         check: rules::links::broken_link_fragment,
     },
     Rule {
         id: BROKEN_BUILT_LINK,
         description: "Rendered internal link does not match a page, asset, or fragment in \
             fresh Astro build output.",
-        dependency: Dependency::External,
+        dependency: Dependency::BuildOutput,
         check: rules::links::broken_built_link,
     },
     Rule {

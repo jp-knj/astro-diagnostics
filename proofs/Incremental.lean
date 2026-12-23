@@ -3,6 +3,7 @@ import Incremental.Escapes
 import Incremental.Dependencies
 import Incremental.Inventory
 import Incremental.Fragments
+import Incremental.Titles
 
 namespace Incremental
 

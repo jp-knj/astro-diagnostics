@@ -17,20 +17,22 @@ Out of scope, permanently:
 
 ## Architecture
 
-```
-astro-diagnostics-cli (clap, exit codes, astro-diagnostics.toml merge)
-  └─ astro-diagnostics (library)
-       pipeline:  load_workspace → collect_facts → build_context → run rules
-       repo:      app-root discovery (astro.config.*), monorepo-aware,
-                  file classification (Astro/Markdown/Mdx/Component/PublicAsset)
-       facts:     owned FileFacts, workspace resolution and static evaluation
-       astro:     Markdown and MDX extraction, borrowed page views
-       analysis:  AnalysisContext (path/alias resolution, thresholds,
-                  route index, suppression, component index), rule scopes and findings
-       diff:      fingerprint-indexed comparison of two CheckReports
-       report:    text / JSON (schema v1, stable) / HTML renderers
-       config:    astro-diagnostics.toml (fail-on, disabled-rules, thresholds)
-```
+The [CLI](../crates/astro-diagnostics-cli/src/commands.rs) merges flags with
+`astro-diagnostics.toml`, calls the library and sets the exit code.
+Follow a single `check` through [pipeline.rs](../crates/astro-diagnostics/src/pipeline.rs).
+
+| Step | Result | Where to look |
+| --- | --- | --- |
+| Discover files | `Workspace` lists each Astro app and the files it owns. | [repo.rs](../crates/astro-diagnostics/src/repo.rs) |
+| Collect facts | `FactsStore` holds parsed pages, resolved imports and evaluated values. | [astro/facts.rs](../crates/astro-diagnostics/src/astro/facts.rs) and [facts](../crates/astro-diagnostics/src/facts) |
+| Select rules and pages | `CheckPlan` records the selection. `AnalysisContext` binds it to current facts and app roots. | [analysis/context.rs](../crates/astro-diagnostics/src/analysis/context.rs) |
+| Run rules | Each rule reads its assigned pages and can look up targets across the workspace. Suppression and sorting produce the visible diagnostics. | [analysis.rs](../crates/astro-diagnostics/src/analysis.rs) |
+| Render the report | A `CheckReport` contains the workspace summary and diagnostics. Renderers produce text, JSON (schema v1) or HTML. | [report.rs](../crates/astro-diagnostics/src/report.rs) |
+
+A [session](#incremental-analysis) keeps the facts, plan and findings between
+checks. [Diff](#fingerprints-and-diffing) uses one session for both checkouts,
+then compares the two reports by fingerprint. With `check --baseline`, the
+first report comes from saved JSON.
 
 ### File facts and module resolution
 
@@ -258,6 +260,21 @@ Hash maps are used for lookup.
 
 ### Incremental analysis
 
+An update changes the facts. The next check decides which rules to rerun
+and returns a complete report.
+
+1. [`WorkspaceSession::apply`](../crates/astro-diagnostics/src/facts/session.rs)
+   records edits and reevaluated importers. Several updates can precede one check.
+2. [`DiagnosticCache::recheck_scopes`](../crates/astro-diagnostics/src/analysis/incremental.rs)
+   translates the accumulated edits into a list of pages for each
+   [rule dependency](../crates/astro-diagnostics/src/analysis/registry.rs).
+3. [`run_rules`](../crates/astro-diagnostics/src/analysis.rs) and
+   [`Findings::retain`](../crates/astro-diagnostics/src/analysis/findings.rs)
+   use the same `Scopes::pages_for` result. The runner rechecks those pages
+   and the cache drops their old findings, even if the rule now reports nothing.
+
+#### Updating facts
+
 `WorkspaceSession` retains source text and lowered expressions in memory.
 `update` reads the paths supplied by a watcher. `refresh` discovers the
 workspace again and compares bytes with the last readable source before
@@ -291,21 +308,50 @@ unsafe to evaluate. Removing the last one restores static evaluation.
 Moving the same use between two consumers keeps the count unchanged.
 A full relink rebuilds the counts.
 
+#### Which pages does each rule recheck?
+
 The session compiles filters, overrides and rule selection into a check
 plan. The plan retains selected file IDs, per-app counts and relative
 routes. Each check binds the IDs to current facts, sources and app roots.
 This also works across the two directories of a diff. A change in check
 options, inventory or import resolution discards the plan and starts a
-full pass. Edits accumulate until the next check.
+full pass. With the same plan, an empty page list skips the rule and
+keeps its findings. A rule with no page limit runs in full.
 
-| Dependency | Pages checked again |
+| `Dependency` | Pages checked again |
 | --- | --- |
-| Local | Reparsed pages and reevaluated importers |
-| Duplicate titles | Included siblings in directories where a known, trimmed title changed |
-| Link fragments | Edited Markdown or MDX pages and direct sources linking into edited targets, including excluded targets |
-| Components | Edited or reevaluated pages while the component index is valid, all selected pages when shared evidence is invalidated |
-| Absolute links | Edited Markdown or MDX sources in eligible apps. A change in route eligibility rechecks all selected Markdown and MDX sources in the affected app |
-| Rendered links | Read current build output on every call |
+| `Local` | Reparsed pages and reevaluated importers |
+| `Titles` | Selected content pages in either the old or the new title group, plus pages that lost their title |
+| `Fragments` | Edited Markdown or MDX pages and pages linking directly to edited targets, including excluded targets |
+| `Components` | Local changes while the component index is valid, all selected pages when shared evidence changes |
+| `Routes` | Edited Markdown or MDX sources in eligible apps. A change in route eligibility rechecks all selected Markdown and MDX sources in that app |
+| `BuildOutput` | Rendered links in the current build output on every call |
+
+#### How a title edit affects sibling pages
+
+Suppose three sibling pages have titles `A`, `A` and `B`. Changing the middle
+page to `B` clears the warning on the first page and creates a warning on
+the third. The rule must recheck all three. A page titled `A` in another
+directory belongs to a different group.
+
+For each selected page whose title changes, `old_titles` stores its trimmed
+title (or its absence) at the last check. If the middle page goes from
+`A` to `B` and back to `A` before the next check, the rule can reuse all
+three results. If the page loses its title, the rule must still clear its
+previous warning.
+
+The first effective title change builds an index of title hashes and
+file IDs from the current selected pages. Later batches update the index
+only for changed titles. The session checks the actual title, parent
+directory and content eligibility of each candidate against the current
+facts. A hash collision cannot merge groups. A new plan drops the index.
+
+The [Lean model](../proofs/Incremental/Titles.lean) separates two questions.
+`indexed_eq_scheduled` shows that the index selects the same pages as a scan.
+`incremental_eq_full` shows that rechecking those pages and keeping the other
+findings gives the same result for each page as a full check.
+
+#### Routes, fragments and components
 
 Only apps with selected Markdown or MDX sources need a route index.
 The index comes from the inventory, including unselected pages and public
@@ -319,6 +365,8 @@ target drops the set. Astro and MDX files compute unused import names on
 demand. The component index covers all callers, including excluded files.
 It is invalidated when an edit changes passed props, bindings or
 interactions, or when evaluation reaches additional modules.
+
+#### Reusing findings
 
 Each finding records its source ID, its position in the rule selection
 and its suppression status. The runner removes stale findings and merges
@@ -481,6 +529,7 @@ It builds separately from Cargo. The models cover the following decisions.
 | [Dependencies](../proofs/Incremental/Dependencies.lean) | The worklist terminates and returns exactly the nodes reachable from edits. Cycles, repeated edges and self imports are allowed. |
 | [Escapes](../proofs/Incremental/Escapes.lean) | Applying a balanced batch of removed and added references gives the same count as a recount. A change in whether the count is zero determines invalidation. |
 | [Fragments](../proofs/Incremental/Fragments.lean) | Replacing outgoing links updates the reverse index. A skipped owner keeps the same findings when its facts and all direct targets are unchanged, even if the targets are excluded from reporting. |
+| [Titles](../proofs/Incremental/Titles.lean) | Given a fixed selection and all pending title changes, filtering hash candidates by exact key schedules every affected group. The resulting per-page duplicate finding and count agree with a full check. |
 
 [`recheck_eq_full`](../proofs/Incremental.lean) connects reachability to
 diagnostic reuse. It assumes a fixed plan, a complete edit set and a graph
@@ -496,8 +545,11 @@ Cargo tests compare these tables to the production paths. In particular,
 `Cases.lean` emits every three-module graph without self loops and all eight
 edit subsets. Rust also varies the self loops and duplicates imports, for
 4,096 comparisons. Other rows exercise actual session reads, MDX record
-moves, fragment scopes and escape-count updates. These finite checks test
-agreement between the model and Rust.
+moves, fragment scopes and escape-count updates. For duplicate titles,
+Lean puts all keys in one hash bucket and emits 81 transitions for two
+editable pages. Rust checks the scope size and finding count and compares
+the JSON report with a fresh run after intermediate edits. These finite
+checks test agreement between the model and Rust.
 
 ```sh
 mkdir -p target
