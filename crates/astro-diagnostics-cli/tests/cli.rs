@@ -836,6 +836,37 @@ fn unused_import_checks_mdx_between_imports_and_after_a_stylesheet() {
 }
 
 #[test]
+fn unused_import_respects_mdx_comments_and_same_line_exports() {
+    let repo = AstroRepo::new("mdx-import-syntax");
+    repo.file("astro.config.mjs", "export default {};\n");
+    repo.file(
+        "src/pages/guide.mdx",
+        r"import { Card /* rendered */, Dead } from './ui';
+import Note from './Note.astro'; export const note = Note;
+import {
+    Box as Panel, // the component's alias
+    Badge
+} from './widgets';
+
+{/*
+import Hidden from './Hidden.astro';
+*/ }
+
+<Card /><Panel /><Badge />
+",
+    );
+
+    let json = check_json_for_rule(&repo, "unused-local-import");
+    let diagnostics = diagnostics_for_rule(&json, "unused-local-import");
+    assert_eq!(diagnostics.len(), 1, "{json:#?}");
+    assert_eq!(diagnostics[0]["line"], 1);
+    assert_eq!(
+        diagnostics[0]["message"],
+        "Local import `Dead` is never used."
+    );
+}
+
+#[test]
 fn island_rule_distinguishes_shadowed_globals_from_aliased_hooks() {
     let repo = AstroRepo::new("island-bindings");
     repo.file("astro.config.mjs", "export default {};");
@@ -2370,6 +2401,27 @@ fn props_supplied_by_jsx_callers_are_used() {
         .as_str()
         .unwrap()
         .contains("category"));
+}
+
+#[test]
+fn fragment_links_match_headings_with_nonbreaking_spaces() {
+    let repo = AstroRepo::new("fragment-spaces");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file(
+        "src/pages/guide.mdx",
+        "## Référence\u{a0}: Syntaxe Astro\n\n## Les balises «\u{202f}link\u{202f}»\n",
+    );
+    repo.file(
+        "src/pages/index.md",
+        "[Syntaxe](./guide/#référence-syntaxe-astro)\n\
+         [Balises](./guide/#les-balises-link)\n\
+         [Extra hyphen](./guide/#référence--syntaxe-astro)\n",
+    );
+
+    let json = check_json_for_rule(&repo, "broken-link-fragment");
+    let warnings = diagnostics_for_rule(&json, "broken-link-fragment");
+    assert_eq!(warnings.len(), 1, "{json:#?}");
+    assert_eq!(warnings[0]["line"], 3);
 }
 
 #[test]
