@@ -1,0 +1,7 @@
+{
+  "darwin-arm64": { "rust": "aarch64-apple-darwin", "runner": "macos-15" },
+  "darwin-x64": { "rust": "x86_64-apple-darwin", "runner": "macos-15-intel" },
+  "linux-arm64": { "rust": "aarch64-unknown-linux-gnu", "runner": "ubuntu-22.04-arm" },
+  "linux-x64": { "rust": "x86_64-unknown-linux-gnu", "runner": "ubuntu-22.04" },
+  "win32-x64": { "rust": "x86_64-pc-windows-msvc", "runner": "windows-2025" }
+}

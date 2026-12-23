@@ -113,14 +113,14 @@ impl AnchorSet {
 }
 
 /// github-slugger: lowercase, drop punctuation and emoji, keep
-/// letters/digits/`-`/`_`, spaces become hyphens (consecutive spaces stay
-/// consecutive hyphens).
+/// letters/digits/`-`/`_`. Each ASCII space becomes a hyphen. Other whitespace,
+/// including a nonbreaking space before French punctuation, disappears.
 fn github_slug(text: &str) -> String {
     let mut slug = String::with_capacity(text.len());
     for ch in text.chars() {
         if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
             slug.push(ch.to_ascii_lowercase());
-        } else if ch.is_whitespace() {
+        } else if ch == ' ' {
             slug.push('-');
         } else if ch.is_alphanumeric() || keeps_non_ascii(ch) {
             slug.extend(ch.to_lowercase());
@@ -134,7 +134,7 @@ fn github_slug(text: &str) -> String {
 /// viramas/matras, Arabic diacritics), which are part of the served anchor.
 /// Punctuation, symbol, and emoji blocks are dropped like ASCII punctuation.
 fn keeps_non_ascii(ch: char) -> bool {
-    if ch.is_ascii() {
+    if ch.is_ascii() || ch.is_whitespace() {
         return false;
     }
     !matches!(ch,
@@ -259,7 +259,9 @@ mod tests {
         assert_eq!(github_slug("Install Steps"), "install-steps");
         assert_eq!(github_slug("a  b"), "a--b");
         assert_eq!(github_slug("snake_case_name"), "snake_case_name");
-        assert_eq!(github_slug("API_v2-İ\t日本語"), "api_v2-i\u{307}-日本語");
+        assert_eq!(github_slug("API_v2-İ\t日本語"), "api_v2-i\u{307}日本語");
+        assert_eq!(github_slug("Référence\u{a0}: Astro"), "référence-astro");
+        assert_eq!(github_slug("A\u{202f}B\u{3000}C"), "abc");
         assert_eq!(github_slug("Émigré Café"), "émigré-café");
         assert_eq!(github_slug("v2.0 (beta)"), "v20-beta");
         // Combining marks (virama, matras) are part of the served anchor.

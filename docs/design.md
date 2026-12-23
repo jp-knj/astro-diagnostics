@@ -125,8 +125,11 @@ equal-length whitespace to keep offsets in the same coordinate system.
 The Markdown scanner builds one buffer for the full file. During that pass
 it tracks fences, reads ATX headings from the original lines and passes
 masked MDX lines to the import collector. This keeps inline code in heading
-text and skips code examples when extracting imports. A multiline import
-retains its starting line and spans through the end of its last line.
+text and skips code examples when extracting imports. Oxc reads MDX import
+declarations from the masked buffer so aliases and comments preserve their
+original coordinates. Import spans include trailing whitespace up to the
+end of the line. A subsequent statement on the same line stays visible to
+the unused import check.
 Inside a fence, the scanner checks only lines containing a run of at least
 three matching markers. A closing line must still satisfy the opening run
 length and whitespace rules. The scanner blanks the entire block in fixed

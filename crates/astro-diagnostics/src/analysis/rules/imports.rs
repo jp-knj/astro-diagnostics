@@ -24,7 +24,7 @@ pub(crate) fn unused_local_import(
                 line,
                 span,
                 format!("Local import `{local_name}` is never used."),
-                "Remove the unused import or use it in the template.",
+                "Use or remove this binding. Keep a side-effect import if the module must still run.",
             ));
         };
         match entry.facts {

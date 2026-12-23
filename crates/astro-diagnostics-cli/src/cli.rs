@@ -6,7 +6,7 @@ use astro_diagnostics::{GlobPattern, RuleId, Severity};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Debug, Parser)]
-#[command(name = "astro-diagnostics")]
+#[command(name = "astro-diagnostics", version)]
 #[command(bin_name = "astro-diagnostics")]
 #[command(about = "Astro-specific site diagnostics and PR regression reports")]
 pub(crate) struct Cli {
@@ -16,7 +16,9 @@ pub(crate) struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
+    /// Check an Astro project or workspace.
     Check(CheckCommand),
+    /// Compare two workspaces and report regressions.
     Diff(DiffCommand),
     /// Keep a workspace open and check one JSON request per line on stdin.
     Session(SessionCommand),
@@ -24,6 +26,7 @@ pub(crate) enum Command {
 
 #[derive(Debug, Args)]
 pub(crate) struct CheckCommand {
+    #[arg(default_value = ".")]
     pub(crate) path: PathBuf,
 
     /// Write the check report JSON to this path for use as a future baseline.
@@ -54,6 +57,7 @@ pub(crate) struct DiffCommand {
 
 #[derive(Debug, Args)]
 pub(crate) struct SessionCommand {
+    #[arg(default_value = ".")]
     pub(crate) path: PathBuf,
 
     #[command(flatten)]

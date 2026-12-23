@@ -1,4 +1,4 @@
-//! Fenced and inline code masking.
+//! Mask fenced code, inline code and standalone MDX comments.
 //!
 //! Code spans are blanked (preserving byte length) before fact
 //! extraction so markup that only *looks* like a tag or link inside a
@@ -20,11 +20,10 @@ pub(super) struct MarkdownBody {
 pub(super) fn scan_markdown(source: &str, body: &str, mdx: bool) -> MarkdownBody {
     let (mut masked, mut number) = mask_prefix(source, body.len());
     let mut headings = Vec::new();
-    let mut imports = Vec::new();
-    let mut collector = ImportCollector::default();
+    let mut imports = ImportCollector::default();
 
-    // A step consumes one prose line or a whole fenced block. In both
-    // cases the output length is the absolute offset of the next line.
+    // A step consumes a prose line, a fence or an MDX comment. The output
+    // length is always the absolute offset of the next byte to scan.
     while masked.len() < source.len() {
         let remaining = &source[masked.len()..];
         if remaining.starts_with('\n') {
@@ -35,9 +34,8 @@ pub(super) fn scan_markdown(source: &str, body: &str, mdx: bool) -> MarkdownBody
         let end = memchr::memchr(b'\n', remaining.as_bytes()).map_or(remaining.len(), |i| i + 1);
         let line = &remaining[..end];
         let trimmed = line.trim_start();
-        if let Some((marker, length)) = opening_fence(trimmed) {
-            let block_end = end + fence_end(&remaining[end..], marker, length);
-            number += push_masked_lines(&mut masked, &remaining[..block_end]);
+        if let Some(end) = masked_block_end(remaining, trimmed, end, mdx) {
+            number += push_masked_lines(&mut masked, &remaining[..end]);
             continue;
         }
 
@@ -53,17 +51,26 @@ pub(super) fn scan_markdown(source: &str, body: &str, mdx: bool) -> MarkdownBody
             }
         }
         if mdx {
-            if let Some(import) = collector.push(&masked[start..], start, number) {
-                imports.push(import);
-            }
+            imports.push(&masked, start, number);
         }
     }
     debug_assert_eq!(masked.len(), source.len());
     MarkdownBody {
         masked,
         headings,
-        imports,
+        imports: imports.finish(),
     }
+}
+
+fn masked_block_end(remaining: &str, trimmed: &str, line_end: usize, mdx: bool) -> Option<usize> {
+    if mdx && trimmed.starts_with("{/*") {
+        // Leave any markup after the closing delimiter for the next scan.
+        let (_, after) = remaining.split_once("*/")?;
+        let tail = after.trim_start().strip_prefix('}')?;
+        return Some(remaining.len() - tail.len());
+    }
+    let (marker, length) = opening_fence(trimmed)?;
+    Some(line_end + fence_end(&remaining[line_end..], marker, length))
 }
 
 /// Blanks inline code spans, keeping the backticks and byte length so
@@ -191,6 +198,17 @@ mod tests {
 
     fn mask_fenced_code_blocks(source: &str) -> String {
         scan_markdown(source, source, false).masked
+    }
+
+    #[test]
+    fn mdx_comment_masks_only_through_its_closing_brace() {
+        let source = "  {/* 日本語\r\nimport Hidden from './x';\r\n*/ }<Visible />\r\n# Title";
+        let page = scan_markdown(source, source, true);
+        assert!(page.imports.is_empty());
+        assert_eq!(page.masked.trim_start(), "<Visible />\r\n# Title");
+        assert_eq!(page.masked.len(), source.len());
+        assert_eq!(page.headings[0].line.unwrap().get(), 4);
+        assert_eq!(scan_markdown(source, source, false).masked, source);
     }
 
     #[test]
