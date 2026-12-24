@@ -338,6 +338,111 @@ fn rechecks_excluded_anchor_targets_and_mdx_import_uses_across_filters() {
 }
 
 #[test]
+fn mdx_named_links_follow_reexports_and_namespace_member_edits() {
+    let app = App::new();
+    let page = "src/view.mdx";
+    let barrel = "src/barrel.ts";
+    let options = CheckOptions {
+        rules: RuleFilter::Only(vec!["unused-component-prop".into()]),
+        ..CheckOptions::default()
+    };
+    let card = "export { default as Widget } from './Card.astro';";
+    let other = "export { default as Widget } from './other.astro';";
+    app.write(barrel, card);
+    app.write(
+        page,
+        "import { Widget as Item } from './barrel';\n\n<Item title='OK' />",
+    );
+    let mut session = WorkspaceSession::open(&app.0).unwrap();
+    assert!(app.verify_rules(&session, &options).is_empty());
+    app.write(barrel, other);
+    session.update([barrel]).unwrap();
+    assert_eq!(
+        app.verify_rules(&session, &options),
+        ["unused-component-prop"]
+    );
+
+    app.write(
+        barrel,
+        &format!("{card}\nexport {{ default as Other }} from './other.astro';"),
+    );
+    session.update([barrel]).unwrap();
+    assert!(app.verify_rules(&session, &options).is_empty());
+    for member in ["Other", "Widget", "Other"] {
+        app.write(
+            page,
+            &format!("import * as UI from './barrel';\n\n<UI.{member} title='OK' />"),
+        );
+        session.update([page]).unwrap();
+        let rules = app.verify_rules(&session, &options);
+        assert_eq!(rules.is_empty(), member == "Widget", "{member}: {rules:?}");
+    }
+}
+
+#[test]
+fn mdx_expression_edits_refresh_component_props_and_namespace_links() {
+    let app = App::new();
+    let page = "src/view.mdx";
+    let write = |body: &str| {
+        app.write(page, &format!("import * as UI from './ui';\n\n{body}"));
+    };
+    write("{items.map(x => <UI.Card title={x} />)}");
+    let mut session = WorkspaceSession::open(&app.0).unwrap();
+    let options = CheckOptions {
+        rules: RuleFilter::Only(vec!["unused-component-prop".into()]),
+        ..CheckOptions::default()
+    };
+    assert!(app.verify_rules(&session, &options).is_empty());
+    for (body, unused) in [
+        ("{items.map(UI => <UI.Card title='shadowed' />)}", true),
+        ("{ok && <UI.Card {...props} />}", false),
+        ("{ok && <UI.Card />}", true),
+        ("<Wrapper slot={<UI.Card title='ok' />} />", false),
+        ("{ok && <UI.Other title='other' />}", true),
+    ] {
+        write(body);
+        session.update([page]).unwrap();
+        let rules = app.verify_rules(&session, &options);
+        assert_eq!(rules.len(), usize::from(unused), "{body}: {rules:?}");
+    }
+}
+
+#[test]
+fn mdx_expression_edits_recompute_references_without_changing_imports() {
+    let app = App::new();
+    let page = "src/view.mdx";
+    let write = |body: &str| {
+        app.write(page, &format!("import Item from './Card.astro';\n\n{body}"));
+    };
+    write("<Item />");
+    let mut session = WorkspaceSession::open(&app.0).unwrap();
+    let options = CheckOptions {
+        rules: RuleFilter::Only(vec!["unused-local-import".into()]),
+        ..CheckOptions::default()
+    };
+    assert!(app.verify_rules(&session, &options).is_empty());
+    for (body, used) in [
+        ("{xs.map(Item => <Item />)}", false),
+        ("{xs.map(x => <Item value={x} />)}", true),
+        (
+            "export function render(Item) {\n  return <Item />;\n}",
+            false,
+        ),
+        ("export const render = () => <Item />;", true),
+        ("<div title='Item'/>", false),
+        ("<div title={`value: ${Item}`}/>", true),
+    ] {
+        write(body);
+        session.update([page]).unwrap();
+        assert_eq!(
+            app.verify_rules(&session, &options).is_empty(),
+            used,
+            "{body}"
+        );
+    }
+}
+
+#[test]
 fn mdx_usage_includes_gaps_before_and_between_imports() {
     let app = App::new();
     let file = "src/uses.mdx";

@@ -21,7 +21,7 @@ pub(crate) use files::AnalyzedFile;
 pub use findings::SharedDiagnostic;
 pub(crate) use incremental::DiagnosticCache;
 pub(crate) use modules::ComponentIndex;
-pub(crate) use paths::{contains_identifier_token, has_file_derived_route};
+pub(crate) use paths::has_file_derived_route;
 pub(crate) use registry::describe_rule;
 
 use crate::{

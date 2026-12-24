@@ -53,16 +53,14 @@ impl ComponentIndex {
                 };
                 let mut targets = BTreeMap::new();
                 for (import, target) in ws.local_mdx_imports(id, &page.imports) {
-                    for local in &import.local_names {
-                        if let Ok(target) = target {
-                            targets.insert(local.as_ref(), target);
-                        } else {
-                            index.unresolved(app_root, &import.source, local, "default");
-                        }
+                    if let Ok(target) = target {
+                        targets.insert((import.binding, import.local), target);
+                    } else {
+                        index.unresolved(app_root, import.source, import.local, import.exported);
                     }
                 }
                 for call in &page.mdx_calls {
-                    if let Some(&target) = targets.get(call.name.as_ref()) {
+                    if let Some(&target) = targets.get(&(call.binding, call.name.as_ref())) {
                         index.record(
                             ws,
                             id,

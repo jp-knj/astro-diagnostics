@@ -63,8 +63,10 @@ pub(crate) struct Facts {
     pub(crate) frontmatter: BTreeMap<Box<str>, Box<str>>,
     pub(crate) frontmatter_non_empty_lines: usize,
     pub(crate) imports: Vec<ImportFact>,
+    pub(super) exports: Vec<crate::Span>,
+    pub(super) expressions: Vec<crate::Span>,
     /// These depend only on this page. Replacing it drops both caches.
-    pub(crate) unused_imports: OnceLock<BTreeSet<Box<str>>>,
+    pub(crate) unused_imports: OnceLock<BTreeSet<crate::Span>>,
     pub(crate) anchors: OnceLock<Box<super::AnchorSet>>,
     pub(crate) headings: Vec<HeadingFact>,
     pub(crate) islands: Vec<IslandUse>,
@@ -514,9 +516,9 @@ mod tests {
                     "{} <- [{}]",
                     import.source,
                     import
-                        .local_names
+                        .bindings
                         .iter()
-                        .map(Box::as_ref)
+                        .map(|b| b.name.as_str())
                         .collect::<Vec<_>>()
                         .join(", ")
                 )

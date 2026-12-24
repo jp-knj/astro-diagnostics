@@ -1,8 +1,8 @@
 //! Borrow evaluated Astro facts. Only syntax recovery and derived caches live beside the snapshot.
 use super::*;
-use crate::facts::FileFacts;
+use crate::{facts::FileFacts, Span};
 
-pub(crate) fn unused(f: &FileFacts) -> BTreeSet<Box<str>> {
+pub(crate) fn unused(f: &FileFacts) -> BTreeSet<Span> {
     let used = f
         .module
         .references
@@ -21,7 +21,7 @@ pub(crate) fn unused(f: &FileFacts) -> BTreeSet<Box<str>> {
                     .iter()
                     .any(|e| e.binding.is_none() && e.name == b.name)
         })
-        .map(|b| b.name.as_str().into())
+        .map(|b| b.span)
         .collect()
 }
 
@@ -29,7 +29,7 @@ pub(crate) fn unused(f: &FileFacts) -> BTreeSet<Box<str>> {
 pub(crate) struct Metadata {
     pub(crate) warnings: Vec<ParseWarning>,
     pub(crate) suppressions: Vec<suppress::Suppression>,
-    pub(crate) unused_imports: std::sync::OnceLock<BTreeSet<Box<str>>>,
+    pub(crate) unused_imports: std::sync::OnceLock<BTreeSet<Span>>,
 }
 
 pub(super) fn metadata(source: &str, f: &FileFacts) -> Metadata {
@@ -80,7 +80,9 @@ import { color, count, raw } from './props';
 <div class=`text-${color}`></div>
 <script define:vars={{count}}>console.log(count)</script>
 <code is:raw>{raw}</code>";
-        assert_eq!(unused(&parse(source).unwrap()), ["raw".into()].into());
+        let unused = unused(&parse(source).unwrap());
+        assert_eq!(unused.len(), 1);
+        assert_eq!(unused.first().unwrap().slice(source), "raw");
     }
 
     #[test]

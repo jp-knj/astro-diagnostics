@@ -866,6 +866,131 @@ import Hidden from './Hidden.astro';
     );
 }
 
+fn reported_names<'a>(json: &'a Value, rule: &str) -> Vec<&'a str> {
+    let mut names: Vec<_> = diagnostics_for_rule(json, rule)
+        .iter()
+        .map(|d| d["message"].as_str().unwrap().split('`').nth(1).unwrap())
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+#[test]
+fn mdx_hydration_uses_the_requested_export_per_binding() {
+    let repo = AstroRepo::new("mdx-binding-targets");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file(
+        "src/ui.tsx",
+        concat!(
+            "export function Label() { return <span>Label</span> }\n",
+            "export function Counter() { return <button onClick={() => alert('ok')}/> }\n",
+            "export default Counter;\n",
+        ),
+    );
+    repo.file(
+        "src/barrel.ts",
+        "export { Label as default, Counter as Action } from './ui';",
+    );
+    repo.file(
+        "src/page.mdx",
+        r"import Main, { Label as Static, Counter as Active } from './ui';
+import Plain, { Action as Click } from './barrel';
+import * as UI from './ui';
+import type { Counter as TypeOnly } from './ui';
+
+<Main /><Static /><Active /><Plain /><Click /><UI.Label /><UI.Counter /><TypeOnly />
+<Click client:load />
+",
+    );
+    let rule = "island-without-client-directive";
+    let json = check_json_for_rule_with_exit(&repo, rule, 1);
+    assert_eq!(
+        reported_names(&json, rule),
+        ["Active", "Click", "Main", "UI.Counter"],
+        "{json:#?}"
+    );
+}
+
+#[test]
+fn mdx_expression_islands_resolve_imports_in_their_lexical_scope() {
+    let repo = AstroRepo::new("mdx-expression-islands");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file(
+        "src/ui.tsx",
+        "export function Counter() { return <button onClick={() => alert('ok')}/> }",
+    );
+    repo.file(
+        "src/page.mdx",
+        r#"import { Counter as Hit, Counter as Shadow } from './ui';
+import * as UI from './ui';
+import type { Counter as TypeOnly } from './ui';
+
+日本語 {[1].map(x => <Hit value={x} />)}
+{[1].map(Shadow => <Shadow />)}
+{[1].map(UI => <UI.Counter />)}
+{ok && <UI.Counter client:visible />}
+<Wrapper slot={<UI.Counter />} />
+{ok && <TypeOnly />}
+{"<Hit />"} {/* <Hit /> */}
+`{ok && <Hit />}`
+"#,
+    );
+    let rule = "island-without-client-directive";
+    let json = check_json_for_rule_with_exit(&repo, rule, 1);
+    assert_eq!(
+        reported_names(&json, rule),
+        ["Hit", "UI.Counter"],
+        "{json:#?}"
+    );
+    let warnings = diagnostics_for_rule(&json, rule);
+    assert_eq!(warnings[0]["line"], 5);
+    assert_eq!(warnings[1]["line"], 9);
+    let rule = "unused-local-import";
+    let json = check_json_for_rule(&repo, rule);
+    // A value reference in JSX cannot use a type-only binding.
+    assert_eq!(
+        reported_names(&json, rule),
+        ["Shadow", "TypeOnly"],
+        "{json:#?}"
+    );
+}
+
+#[test]
+fn mdx_unused_import_requires_a_reference_to_the_imported_binding() {
+    let repo = AstroRepo::new("mdx-usage");
+    repo.file("astro.config.mjs", "export default {};");
+    repo.file(
+        "src/page.mdx",
+        r#"---
+title: Front
+---
+import { Front, Text, Comment, Shadow, Quoted, Code, Prop, Key } from './unused';
+import { Card as Panel, data, attrs, inner, external, nested, exposed, Inside } from './used';
+
+export const value = external;
+export { exposed as publicValue };
+
+Text and `Code` {/* <Comment /> */}
+
+```jsx
+<Code />
+```
+
+<Panel Prop="Quoted" value={data.Key} {...attrs} />
+{[1].map(Shadow => <span>{Shadow}</span>)}
+{[1].map(x => <Inside value={nested(x)} />)}
+{({Key: inner, label: "Quoted"})}
+"#,
+    );
+    let rule = "unused-local-import";
+    let json = check_json_for_rule(&repo, rule);
+    assert_eq!(
+        reported_names(&json, rule),
+        ["Code", "Comment", "Front", "Key", "Prop", "Quoted", "Shadow", "Text"],
+        "{json:#?}"
+    );
+}
+
 #[test]
 fn island_rule_distinguishes_shadowed_globals_from_aliased_hooks() {
     let repo = AstroRepo::new("island-bindings");

@@ -10,6 +10,7 @@ mod islands;
 mod lexer;
 mod links;
 mod masking;
+mod mdx;
 pub(crate) mod native;
 mod offset;
 pub(crate) mod props;
@@ -76,25 +77,56 @@ pub(crate) fn parse_rendered_html(source: &str) -> RenderedHtmlFacts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MdxCall {
     pub(crate) name: Box<str>,
+    pub(crate) binding: crate::Span,
     pub(crate) opening: crate::Span,
     pub(crate) props: Vec<Box<str>>,
     pub(crate) spread: bool,
 }
 
+impl MdxCall {
+    /// Both markup and JSX expose named props and unknown spreads.
+    fn new<'a>(
+        name: &str,
+        binding: crate::Span,
+        opening: crate::Span,
+        attributes: impl ExactSizeIterator<Item = Option<&'a str>>,
+    ) -> Self {
+        let mut props = Vec::with_capacity(attributes.len());
+        let mut spread = false;
+        for attr in attributes {
+            match attr {
+                Some(name) => props.push(name.into()),
+                None => spread = true,
+            }
+        }
+        Self {
+            name: name.into(),
+            binding,
+            opening,
+            props,
+            spread,
+        }
+    }
+}
+
 fn scan_mdx(source: &str, masked: &str, facts: &mut Facts) {
     let mut cursor = LineCursor::new(masked);
     let mut headings = MdxHeadings::new(source, std::mem::take(&mut facts.headings));
-    // The same local name may occur in several imports in malformed MDX.
-    // Keep image detection independent of which import resolves after linking.
     let mut locals = BTreeMap::new();
     for import in &facts.imports {
-        for name in &import.local_names {
-            *locals.entry(name.as_ref()).or_insert(false) |=
-                import.source.as_ref() == "astro:assets";
+        for b in import.bindings.iter().filter(|b| !b.type_only) {
+            let asset = import.source.as_ref() == "astro:assets";
+            // Retain image evidence even for duplicate names in invalid MDX.
+            let entry = locals.entry(b.name.as_str()).or_insert((b.span, false));
+            entry.1 |= asset;
         }
     }
     template::scan_markup(masked, &mut facts.parse_warnings, |span, event| {
         headings.visit(span, event, &mut cursor);
+        if mdx::in_module(span.start, &facts.imports, &facts.exports) {
+            return;
+        }
+        mdx::expressions(event, span, masked, &mut facts.expressions);
         let template::Markup::Open(tag) = event else {
             return;
         };
@@ -102,26 +134,26 @@ fn scan_mdx(source: &str, masked: &str, facts: &mut Facts) {
             facts.images.push(images::mdx_image_fact(tag, &mut cursor));
         }
         facts.islands.extend(islands::island(tag, &mut cursor));
-        if let Some(&asset) = locals.get(tag.name) {
-            if asset {
+        let (root, member) = tag
+            .name
+            .split_once('.')
+            .map_or((tag.name, false), |(root, _)| (root, true));
+        if let Some(&(binding, asset)) = locals.get(root) {
+            if asset && !member {
                 facts
                     .component_images
                     .push(images::component_image_fact(tag, &mut cursor));
             }
-            let mut call = MdxCall {
-                name: tag.name.into(),
-                opening: tag.open_tag_span,
-                props: Vec::with_capacity(tag.attributes.len()),
-                spread: false,
-            };
-            for attr in &tag.attributes {
-                match attr {
-                    template::AttributeOrSpread::Attribute(a) => call.props.push(a.name.into()),
-                    template::AttributeOrSpread::Shorthand(s) => call.props.push(s.raw.into()),
-                    template::AttributeOrSpread::Spread(_) => call.spread = true,
-                }
-            }
-            facts.mdx_calls.push(call);
+            facts.mdx_calls.push(MdxCall::new(
+                tag.name,
+                binding,
+                tag.open_tag_span,
+                tag.attributes.iter().map(|attr| match attr {
+                    template::AttributeOrSpread::Attribute(a) => Some(a.name),
+                    template::AttributeOrSpread::Shorthand(s) => Some(s.raw),
+                    template::AttributeOrSpread::Spread(_) => None,
+                }),
+            ));
         }
         links::collect_link_attributes(
             tag,
@@ -131,6 +163,10 @@ fn scan_mdx(source: &str, masked: &str, facts: &mut Facts) {
         );
     });
     facts.headings = headings.finish();
+    facts.collect_mdx_jsx(source);
+    for import in &mut facts.imports {
+        import.collect_members(&facts.mdx_calls);
+    }
 }
 
 /// Placeholder facts for a page file that could not be read (missing, IO
@@ -141,6 +177,8 @@ fn unreadable_file_facts(message: &str) -> Facts {
         frontmatter: BTreeMap::new(),
         frontmatter_non_empty_lines: 0,
         imports: Vec::new(),
+        exports: Vec::new(),
+        expressions: Vec::new(),
         unused_imports: std::sync::OnceLock::new(),
         anchors: std::sync::OnceLock::new(),
         headings: Vec::new(),
@@ -163,6 +201,7 @@ fn parse_markdown_file(file: &WorkspaceFile, source: &str, timer: &mut FileClock
         masked,
         headings,
         imports,
+        exports,
     } = timer.time(
         |t| &mut t.mask_ns,
         || scan_markdown(source, parsed.body, mdx),
@@ -172,6 +211,8 @@ fn parse_markdown_file(file: &WorkspaceFile, source: &str, timer: &mut FileClock
         frontmatter: parsed.frontmatter,
         frontmatter_non_empty_lines: parsed.frontmatter_non_empty_lines,
         imports,
+        exports,
+        expressions: Vec::new(),
         unused_imports: std::sync::OnceLock::new(),
         anchors: std::sync::OnceLock::new(),
         headings,
@@ -311,13 +352,20 @@ mod tests {
         assert_eq!(facts.imports.len(), 2);
         let import = &facts.imports[0];
         assert_eq!(import.line.unwrap().get(), 10);
-        assert_eq!(import.local_names, [Box::from("B"), Box::from("C")]);
+        assert_eq!(
+            import
+                .bindings
+                .iter()
+                .map(|b| b.name.as_str())
+                .collect::<Vec<_>>(),
+            ["B", "C"]
+        );
         assert_eq!(
             import.span.slice(source),
             "import {\r\n\r\n    A as B,\r\n    C\r\n  } from './ui';  \r\n"
         );
         assert_eq!(facts.imports[1].line.unwrap().get(), 15);
-        assert!(facts.imports[1].local_names.is_empty());
+        assert!(facts.imports[1].bindings.is_empty());
         assert_eq!(facts.islands.len(), 2);
         assert!(facts.islands.iter().all(|i| i.line.unwrap().get() == 16));
     }
@@ -357,6 +405,52 @@ mod tests {
         assert_eq!(calls[2].opening.slice(source), "<Card/>");
         assert!(calls[2].props.is_empty());
         assert_eq!(facts.islands.len(), 4);
+    }
+
+    #[test]
+    fn mdx_expression_calls_keep_source_spans_props_and_order() {
+        let source = concat!(
+            "import Card from './Card.astro';\r\n",
+            "import * as UI from './ui';\r\n",
+            "export const example = <Card example />;\r\n\r\n",
+            "<Card />\r\n",
+            "日本語 {items.map(x => <><UI.Badge label={x} {...rest} client:idle />",
+            "<Card title={x}>text</Card></>)}\r\n",
+            "<Panel slot={<Card highlighted />} />\r\n",
+            "{items.map(Card => <Card shadowed />)}\r\n",
+            "{\"<Card inString />\"}\r\n",
+            "<Card last />",
+        );
+        let facts = mdx(source);
+        let calls = &facts.mdx_calls;
+        assert_eq!(
+            calls
+                .iter()
+                .map(|c| c.opening.slice(source))
+                .collect::<Vec<_>>(),
+            [
+                "<Card />",
+                "<UI.Badge label={x} {...rest} client:idle />",
+                "<Card title={x}>",
+                "<Card highlighted />",
+                "<Card last />",
+            ]
+        );
+        assert_eq!(calls[1].binding.slice(source), "UI");
+        assert_eq!(
+            calls[1].props,
+            [Box::from("label"), Box::from("client:idle")]
+        );
+        assert!(calls[1].spread);
+        assert_eq!(calls[2].binding, calls[0].binding);
+        assert!(!calls[2].spread);
+        assert_eq!(facts.islands[1].span, calls[1].opening);
+        assert_eq!(
+            facts.islands[1].client_directive,
+            Some(ClientDirective::Idle)
+        );
+        assert_eq!(facts.islands[1].line.unwrap().get(), 6);
+        assert_eq!(facts.islands[4].span, calls[3].opening);
     }
 
     #[test]
@@ -523,10 +617,14 @@ mod tests {
 
     #[test]
     fn mdx_extracts_islands_without_requiring_an_import() {
-        let source = "---\ntitle: Hi\n---\n\n# Heading\n\n<Counter client:load />";
+        let source = "---\ntitle: Hi\n---\n\n# Heading\n\n<Counter client:load />\n{ok && <Badge client:visible />}";
         let facts = mdx(source);
         assert!(facts.mdx_calls.is_empty());
         assert_eq!(facts.islands[0].component_name.as_ref(), "Counter");
+        assert_eq!(
+            facts.islands[1].client_directive,
+            Some(ClientDirective::Visible)
+        );
     }
 
     #[test]

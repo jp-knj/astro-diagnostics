@@ -1,8 +1,4 @@
-use crate::{
-    analysis::{contains_identifier_token, RuleContext},
-    astro::{view::PageView, Facts},
-    Diagnostic, Severity,
-};
+use crate::{analysis::RuleContext, astro::view::PageView, Diagnostic, Severity};
 
 pub(crate) fn unused_local_import(
     context: &RuleContext<'_>,
@@ -40,48 +36,24 @@ pub(crate) fn unused_local_import(
                         crate::astro::native::unused(file)
                     });
                     for binding in &import.bindings {
-                        if unused.contains(binding.name.as_str()) {
+                        if unused.contains(&binding.span) {
                             report(&binding.name, file.line(import.span.start), import.span);
                         }
                     }
                 }
             }
             PageView::Markdown(page) => {
-                for (import, _) in context
-                    .facts
-                    .analysis
-                    .local_mdx_imports(entry.id, &page.imports)
-                {
+                for import in page.imports.iter().filter(|i| local(&i.source)) {
                     let unused = crate::profile::cached(&page.unused_imports, counter, || {
-                        page.imports
-                            .iter()
-                            .flat_map(|i| &i.local_names)
-                            .filter(|name| !identifier_is_used(page, entry.source, name))
-                            .cloned()
-                            .collect()
+                        page.unused_mdx_imports(entry.source)
                     });
-                    for name in &import.local_names {
-                        if unused.contains(name) {
-                            report(name, import.line, import.span);
+                    for binding in &import.bindings {
+                        if unused.contains(&binding.span) {
+                            report(&binding.name, import.line, import.span);
                         }
                     }
                 }
             }
         }
     }
-}
-
-fn identifier_is_used(page: &Facts, source: &str, identifier: &str) -> bool {
-    // Import spans are source-absolute and ordered. Skip only those ranges:
-    // a side-effect import can end without a semicolon or a "from" clause.
-    // Try the body after the last import first. Most component uses
-    // are there, so a hit avoids a separate search per preceding gap.
-    let mut end = source.len();
-    for import in page.imports.iter().rev() {
-        if contains_identifier_token(&source[import.span.end..end], identifier) {
-            return true;
-        }
-        end = import.span.start;
-    }
-    contains_identifier_token(&source[..end], identifier)
 }

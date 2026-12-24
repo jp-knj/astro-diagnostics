@@ -6,13 +6,14 @@
 
 use super::{
     headings::{markdown_heading, HeadingFact},
-    imports::{ImportCollector, ImportFact},
+    imports::{ImportFact, ModuleCollector},
 };
 
 pub(super) struct MarkdownBody {
     pub(super) masked: String,
     pub(super) headings: Vec<HeadingFact>,
     pub(super) imports: Vec<ImportFact>,
+    pub(super) exports: Vec<crate::Span>,
 }
 
 /// Make one full-length buffer and collect line-based facts while the fence
@@ -20,7 +21,7 @@ pub(super) struct MarkdownBody {
 pub(super) fn scan_markdown(source: &str, body: &str, mdx: bool) -> MarkdownBody {
     let (mut masked, mut number) = mask_prefix(source, body.len());
     let mut headings = Vec::new();
-    let mut imports = ImportCollector::default();
+    let mut module = ModuleCollector::default();
 
     // A step consumes a prose line, a fence or an MDX comment. The output
     // length is always the absolute offset of the next byte to scan.
@@ -51,14 +52,16 @@ pub(super) fn scan_markdown(source: &str, body: &str, mdx: bool) -> MarkdownBody
             }
         }
         if mdx {
-            imports.push(&masked, start, number);
+            module.push(&masked, source, start, number);
         }
     }
     debug_assert_eq!(masked.len(), source.len());
+    let (imports, exports) = module.finish();
     MarkdownBody {
         masked,
         headings,
-        imports: imports.finish(),
+        imports,
+        exports,
     }
 }
 
