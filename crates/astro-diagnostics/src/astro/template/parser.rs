@@ -273,7 +273,7 @@ pub(crate) fn scan_markup<'s>(
             continue;
         }
         if bytes[start] == b'{' {
-            if let Some(end) = match_braced(bytes, start) {
+            if let Some(end) = expression_end(source, start) {
                 visit(Span::new(start, end), Markup::Opaque);
                 cursor = end;
             }
@@ -360,9 +360,46 @@ fn parse_brace_expression(source: &str, cursor: usize) -> Option<(&str, Span, us
     if bytes.get(cursor)? != &b'{' {
         return None;
     }
-    let end = match_braced(bytes, cursor)?;
+    let end = expression_end(source, cursor)?;
     let content = &source[cursor + 1..end - 1];
     Some((content, Span::new(cursor, end), end))
+}
+
+/// In JSX text, an apostrophe or URL can make a JS scanner skip the
+/// closing brace as part of a string or comment. Only ask the TSX parser
+/// for a boundary when an earlier brace might have closed a paired tag's
+/// expression. It stops at the first token outside the expression.
+fn expression_end(source: &str, open: usize) -> Option<usize> {
+    use oxc_allocator::Allocator;
+    use oxc_parser::Parser;
+    use oxc_span::{GetSpan, SourceType};
+
+    let bytes = source.as_bytes();
+    let end = match_braced(bytes, open);
+    let limit = end.map_or(source.len(), |i| i - 1);
+    let inner = &source[open + 1..limit];
+    if !inner
+        .split_once("</")
+        .is_some_and(|(_, tail)| tail.contains('}'))
+    {
+        return end;
+    }
+    let expr = inner.trim_start();
+    let expr = expr.strip_prefix("...").unwrap_or(expr);
+    let arena = Allocator::default();
+    let Ok(parsed) = Parser::new(&arena, expr, SourceType::tsx()).parse_expression() else {
+        return end;
+    };
+    let mut cursor = limit - expr.len() + parsed.span().end as usize;
+    loop {
+        cursor = skip_attr_whitespace(bytes, cursor);
+        match &bytes[cursor..] {
+            [b'}', ..] => return Some(cursor + 1),
+            [b'/', b'/', ..] => cursor = skip_line_comment(bytes, cursor),
+            [b'/', b'*', ..] => cursor = skip_block_comment(bytes, cursor),
+            _ => return end,
+        }
+    }
 }
 
 /// `open` points at `{`; returns the index just past the matching `}`.
@@ -632,6 +669,25 @@ mod tests {
     fn visits_nested_tags_and_siblings_in_source_order() {
         let src = "<section><h1>Title</h1><p>body</p></section><Footer />";
         assert_eq!(openings(src), ["<section>", "<h1>", "<p>", "<Footer />"]);
+    }
+
+    #[test]
+    fn jsx_text_does_not_hide_the_end_of_a_braced_expression() {
+        let src = concat!(
+            "{xs.map(Card => <Card>I'm here</Card>)}",
+            "<Next />",
+            "<Box slot={xs.map(Card => <Card>It's fine</Card>)} />",
+            "{xs.map(Card => <Card>https://example.com</Card>) /* end */ }",
+            "<Last />",
+        );
+        assert_eq!(
+            openings(src),
+            [
+                "<Next />",
+                "<Box slot={xs.map(Card => <Card>It's fine</Card>)} />",
+                "<Last />"
+            ]
+        );
     }
 
     #[test]

@@ -222,11 +222,24 @@ It expires at the end of the pass, so a newly added file can resolve a
 missing import or make a previous match ambiguous. Export resolution
 tracks cycles by file ID and export name.
 
-Each MDX page keeps one link per import in source order. A local link
-holds the definition's file ID and span or a resolution error. External
-imports keep their slot empty. Component usage and unused-import checks
-read these links alongside the parsed imports. Replacing the imports
-replaces the whole list, including when the last import disappears.
+MDX and native modules use the same `ImportBinding` records. Each binding
+keeps the local name, exported name, identifier span and type-only flag.
+Each MDX page keeps one link per runtime binding or static namespace member
+such as `UI.Counter`. The linker follows the requested export through
+re-exports. A local link holds the definition's file ID and span or a
+resolution error. External imports keep their slot empty. Changing a
+namespace member in the markup also invalidates the page's links.
+
+The MDX scanner associates direct tags with the original binding spans.
+When a body or attribute expression may contain JSX, Oxc resolves the
+page's imports, exports and expressions together in a temporary TSX module
+before linking. Each JSX opening tag maps back to its byte range in the
+original expression. Its root symbol identifies the import, so a callback
+parameter named `Card` cannot supply props to an imported `Card`. Tags in
+export declarations can use imports but do not count as page calls.
+The scanner merges calls and islands in source order and discards the
+module. If parsing fails, it keeps direct tags and skips nested calls and
+unused-import warnings for that page.
 
 `callers` and `references_to` each build a reverse index on the first query.
 The indexes belong to one immutable snapshot. Calls return elements in
@@ -364,8 +377,9 @@ findings are removed even when no sources changed.
 
 The fragment index stores both directions so retargeting a link removes
 the previous dependency. A target owns its anchor set. Replacing that
-target drops the set. Astro and MDX files compute unused import names on
-demand. The component index covers all callers, including excluded files.
+target drops the set. MDX pages that needed JSX analysis reuse its unused
+import set. Other pages compute unused imports on demand. The component
+index covers all callers, including excluded files.
 It is invalidated when an edit changes passed props, bindings or
 interactions, or when evaluation reaches additional modules.
 
@@ -501,7 +515,8 @@ False negatives are acceptable; false positives erode trust in a CI gate.
 
 ## Known gaps (accepted for now)
 
-- MDX template expressions are opaque to the markup parser.
+- MDX expressions contribute component calls and islands. Heading, image
+  and link extraction still skips markup inside expressions.
 - Dynamic imports and runtime re-exports are outside the module graph.
 - `.astro` frontmatter is not parsed into key/values (frontmatter rules are
   effectively md/mdx-only).

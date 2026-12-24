@@ -141,6 +141,31 @@ fn binding(id: &IdentifierReference<'_>, scopes: &Scoping) -> Option<Span> {
     Some(range(scopes.symbol_span(symbol)))
 }
 
+/// Lower an import in a whole module or in an MDX fragment at a byte offset.
+pub(crate) fn import_binding(
+    spec: &ImportDeclarationSpecifier<'_>,
+    type_only: bool,
+    offset: usize,
+    escapes: bool,
+) -> ImportBinding {
+    let local = spec.local();
+    let (exported, specifier_type) = match spec {
+        ImportDeclarationSpecifier::ImportSpecifier(s) => {
+            (s.imported.name().to_string(), s.import_kind.is_type())
+        }
+        ImportDeclarationSpecifier::ImportDefaultSpecifier(_) => ("default".into(), false),
+        ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => ("*".into(), false),
+    };
+    let span = range(local.span);
+    ImportBinding {
+        name: local.name.to_string(),
+        exported,
+        span: Span::new(offset + span.start, offset + span.end),
+        type_only: type_only || specifier_type,
+        escapes,
+    }
+}
+
 fn lower_program(file: &mut FileFacts, program: &Program<'_>, semantic: &Semantic<'_>) {
     let module = &mut file.module;
     let scopes = semantic.scoping();
@@ -151,17 +176,6 @@ fn lower_program(file: &mut FileFacts, program: &Program<'_>, semantic: &Semanti
                 let mut bindings = vec![];
                 for spec in import.specifiers.iter().flatten() {
                     let local = spec.local();
-                    let (exported, is_type) = match spec {
-                        ImportDeclarationSpecifier::ImportSpecifier(s) => {
-                            (s.imported.name().to_string(), s.import_kind.is_type())
-                        }
-                        ImportDeclarationSpecifier::ImportDefaultSpecifier(_) => {
-                            ("default".into(), false)
-                        }
-                        ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => {
-                            ("*".into(), false)
-                        }
-                    };
                     let escapes = local.symbol_id.get().is_some_and(|id| {
                         scopes.get_resolved_references(id).any(|r| {
                             r.is_value()
@@ -175,13 +189,12 @@ fn lower_program(file: &mut FileFacts, program: &Program<'_>, semantic: &Semanti
                                 )
                         })
                     });
-                    bindings.push(ImportBinding {
-                        name: local.name.to_string(),
-                        exported,
-                        span: range(local.span),
-                        type_only: is_type || import.import_kind.is_type(),
+                    bindings.push(import_binding(
+                        spec,
+                        import.import_kind.is_type(),
+                        0,
                         escapes,
-                    });
+                    ));
                 }
                 module.imports.push(Import {
                     source: import.source.value.to_string(),

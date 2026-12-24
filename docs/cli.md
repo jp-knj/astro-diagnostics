@@ -181,10 +181,15 @@ for the fields and timing boundaries.
 | `parse-warning` | Unreadable source or syntax the parser recovered from |
 
 The island check looks for hooks, event handlers, and browser globals in
-imported components. See the [design notes](design.md) for analysis limits.
+imported components. In MDX, the island and component prop checks also
+inspect JSX inside expressions such as `{items.map(x => <Card title={x} />)}`
+and `<Layout header={<Menu client:idle />} />`. Each tag counts once,
+regardless of how many items the loop renders. See the
+[design notes](design.md) for analysis limits.
 
-`unused-local-import` checks individual names. In MDX it reads import
-declarations and looks for those names outside the declarations. Review
+`unused-local-import` checks individual bindings. In MDX, a component tag,
+an export or a JavaScript expression can use an import. Prose, code examples,
+comments and a callback parameter with the same name do not count. Review
 the module before removing its last binding. For example, if a module
 registers a custom element at load time, keep `import './register.js'` so
 the registration still runs.

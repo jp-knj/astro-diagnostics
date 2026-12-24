@@ -10,11 +10,13 @@ fn check_ignores_links_islands_and_images_inside_fenced_code_blocks() {
     })
     .expect("workspace should check");
 
-    assert!(
-        report.diagnostics.is_empty(),
-        "unexpected diagnostics: {:?}",
-        report.diagnostics
-    );
+    // The only occurrence of ExampleIsland after the import is in a code
+    // fence. It neither creates an island nor consumes the binding.
+    assert_eq!(report.diagnostics.len(), 1, "{:?}", report.diagnostics);
+    let diagnostic = &report.diagnostics[0];
+    assert_eq!(diagnostic.rule.as_str(), "unused-local-import");
+    assert_eq!(diagnostic.line.unwrap().get(), 5);
+    assert!(diagnostic.message.contains("ExampleIsland"));
 }
 
 #[test]

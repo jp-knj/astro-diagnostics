@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     analysis::resolve::{collect_import_aliases, ImportAlias, ModuleResolver},
-    astro::imports::ImportFact,
+    astro::imports::{runtime_imports, ImportFact, RuntimeImport},
     repo::{load_workspace, Workspace},
 };
 use std::{
@@ -80,7 +80,7 @@ pub struct WorkspaceAnalysis {
     pub(super) escapes: evaluate::EscapeIndex,
     pub(crate) index: FileIndex,
     pub(super) links: Vec<FileLinks>,
-    // One entry per import in source order. External imports have no target,
+    // One slot per runtime binding or static namespace member. External imports have no target,
     // while failed local lookups retain the reason for conservative diagnostics.
     mdx_imports: Vec<Box<[Option<MdxTarget>]>>,
     references: OnceLock<HashMap<Location, Vec<Location>>>,
@@ -210,11 +210,10 @@ impl WorkspaceAnalysis {
         &'a self,
         id: FileId,
         imports: &'a [ImportFact],
-    ) -> impl Iterator<Item = (&'a ImportFact, MdxTarget)> {
+    ) -> impl Iterator<Item = (RuntimeImport<'a>, MdxTarget)> {
         let targets = self.mdx_imports.get(id.0).map_or(&[][..], AsRef::as_ref);
-        debug_assert_eq!(imports.len(), targets.len());
-        imports
-            .iter()
+        debug_assert_eq!(runtime_imports(imports).count(), targets.len());
+        runtime_imports(imports)
             .zip(targets)
             .filter_map(|(import, &target)| target.map(|result| (import, result)))
     }
@@ -256,11 +255,10 @@ impl WorkspaceAnalysis {
                 self.mdx_imports
                     .resize_with(self.index.paths.len(), Box::default);
             }
-            self.mdx_imports[id.0] = imports
-                .iter()
+            self.mdx_imports[id.0] = runtime_imports(imports)
                 .map(|import| {
-                    self.is_local_import(path, &import.source)
-                        .then(|| linker.mdx_default(path, &import.source))
+                    self.is_local_import(path, import.source)
+                        .then(|| linker.mdx_target(path, import.source, import.exported))
                 })
                 .collect();
         }
@@ -429,12 +427,16 @@ impl<'a> Linker<'a> {
     }
 
     // MDX consumers only need the definition, not the full re-export chain.
-    fn mdx_default(&mut self, path: &'a Path, source: &'a str) -> MdxTarget {
+    fn mdx_target(&mut self, path: &'a Path, source: &'a str, exported: &str) -> MdxTarget {
         let module = self.resolver.resolve_module(path, source)?;
-        if let Some(&target) = self.defaults.get(&module) {
-            return target;
+        // The compact cache is only for default imports. Named exports use
+        // resolve's (module, export name) cache.
+        if exported == "default" {
+            if let Some(&target) = self.defaults.get(&module) {
+                return target;
+            }
         }
-        let target = self.resolve(module, "default").map(|r| {
+        let target = self.resolve(module, exported).map(|r| {
             let def = r.definition;
             (
                 self.resolver
@@ -444,7 +446,9 @@ impl<'a> Linker<'a> {
                 def.span,
             )
         });
-        if !matches!(target, Err(UnknownReason::Cycle | UnknownReason::Limit)) {
+        if exported == "default"
+            && !matches!(target, Err(UnknownReason::Cycle | UnknownReason::Limit))
+        {
             self.defaults.insert(module, target);
         }
         target
